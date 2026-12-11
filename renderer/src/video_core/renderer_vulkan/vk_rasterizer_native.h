@@ -2200,6 +2200,7 @@ private:
     static bool BufferOrderOn(); ///< PERF-SGT-120
     static u64 BufferOrderHash(const std::array<u64, 3>& key);
     void BufferOrderFrame(); ///< PERF-SGT-120: at the frame's end
+    void BufferOrderFrame(RecordContext& c); ///< FEAT-SGT-079: one context's
     const RecordContext& Ctx() const {
         return *current_context;
     }

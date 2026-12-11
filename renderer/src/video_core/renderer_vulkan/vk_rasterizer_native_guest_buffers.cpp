@@ -404,7 +404,14 @@ u64 NativeRenderer::BufferOrderHash(const std::array<u64, 3>& key) {
 
 void NativeRenderer::BufferOrderFrame() {
     if (!BufferOrderOn()) return;
-    auto& c = Ctx();
+    // FEAT-SGT-079: every context's, whichever is current as the frame ends (one never rotated
+    // would grow its list every frame).
+    for (RecordContext* const context : {&main_record_context, b_record_context.get()}) {
+        if (context) BufferOrderFrame(*context);
+    }
+}
+
+void NativeRenderer::BufferOrderFrame(RecordContext& c) {
     c.order_last.swap(c.order_now);
     c.order_now.clear();
     c.order_now.reserve(c.order_last.size() + c.order_last.size() / 4);
