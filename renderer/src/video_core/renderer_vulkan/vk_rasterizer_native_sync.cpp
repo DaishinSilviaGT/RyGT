@@ -377,6 +377,15 @@ u64 NativeRenderer::WholeVersion(Native::ImageEntry& source) {
 }
 
 void NativeRenderer::RefreshSources(Native::ImageEntry& texture) {
+    // PERF-SGT-062: while binding queues, this is queued when the flag is set, and also when
+    // anything is queued ahead of it: a rewrite or a depth-twin copy of one of its sources may
+    // set the flag. The commit tests and clears it in order. With nothing queued ahead the flag
+    // is as current as it is without the switch, and the tests below stand.
+    if (auto& c = Ctx().commit;
+        c.queueing && (!c.ops.empty() || texture.sources_dirty.load(std::memory_order_relaxed))) {
+        QueueCommit(CommitKind::RefreshSources, &texture);
+        return;
+    }
     if (read_clean_sources && !texture.sources_dirty.load(std::memory_order_relaxed) &&
         !Native::OrderedTiming::Enabled() &&
         !(Common::DiagnosticsBuilt && Rasterizer::Traced(texture.info.guest_address, texture.info.guest_size))) {
@@ -717,6 +726,11 @@ void NativeRenderer::SyncDepthTwin(Native::ImageEntry& entry) {
         info.props.has_stencil ||
         (!info.props.is_depth && !LiverpoolToVK::IsFormatDepthCompatible(info.pixel_format)) ||
         !entry.possible_depth_twin.load(std::memory_order_acquire)) {
+        return;
+    }
+    // PERF-SGT-062: queued before the version check: a rewrite queued before it may change
+    // either picture's version. The commit runs the whole check in order.
+    if (QueueCommit(CommitKind::SyncDepthTwin, &entry)) {
         return;
     }
     Native::ImageEntry* twin =

@@ -540,6 +540,11 @@ bool NativeRenderer::RefreshMirror(Mirror& mirror) {
     if (mirror.dirty_pages.empty()) {
         return true;
     }
+    // PERF-SGT-062: with a list open (no Begin() that could make or drop mirrors), the pages are
+    // copied at the commit; a failure there binds the work again at once.
+    if (Ctx().stream.list && QueueCommit(CommitKind::RefreshMirror, &mirror)) {
+        return true;
+    }
     const VAddr mirror_begin = mirror.begin, mirror_end = mirror.end;
     Mirror* const original = &mirror;
     auto* direct = r.buffer_cache.GetDirectMemory();
@@ -1393,6 +1398,9 @@ void NativeRenderer::RefreshRegion(Region& region, VAddr address, u64 size) {
     auto& dirty = region.dirty_pages;
     if (dirty.empty() || size == 0) {
         return;
+    }
+    if (QueueCommit(CommitKind::RefreshRegion, &region, address, size)) {
+        return; // PERF-SGT-062: copied at the commit (the pages stay dirty until then)
     }
     if (!region.dirty_sorted) {
         std::ranges::sort(dirty);

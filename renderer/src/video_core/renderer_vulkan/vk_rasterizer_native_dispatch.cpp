@@ -352,6 +352,9 @@ void NativeRenderer::ApplyRewrite(Native::ImageEntry& entry) {
         entry.image && entry.image->Desc().dim == Native::Rhi::ImageDim::D3) {
         return;
     }
+    if (QueueCommit(CommitKind::ApplyRewrite, &entry)) {
+        return; // PERF-SGT-062: the rewrite stays pending until the commit
+    }
     auto claim = registry->ClaimRememberedFill(entry);
     bool fill_pending = false; // FIX-SGT-072 (review): the fill is tried again at the next use
     const auto retire_claim = [&] {

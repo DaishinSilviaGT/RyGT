@@ -604,8 +604,139 @@ void NativeRenderer::BindStagesStable(std::span<const Shader::Info* const> stage
     LOG_WARNING(Render_Vulkan, "FIX-GT7-090: region bindings did not stabilize");
 }
 
+// PERF-SGT-062 (SHADGT_BIND_COMMIT, off by default): binding, then a commit of what binding asked
+// to change, on the one recorder thread. Binding queues the work that only changes contents (a
+// region's or mirror's dirty pages copied in, a picture's pending rewrite, a depth twin's or a
+// texture's sources copied in) instead of doing it: the handles and views bound do not depend on
+// it, and the flags that ask for it (dirty pages, `rewrite`, `sources_dirty`) stay set until the
+// commit does it. The commit runs right after binding, before anything records the work's
+// commands, in the order binding asked, so the GPU sees what it sees today. Work that makes or
+// drops something (regions, mirrors, pictures, snapshots) is still done where binding asks: it
+// gives the handles binding returns. If any of it happened after the first queued op (a
+// generation moved), the queue is dropped and the work binds again with everything done at once.
+// This is what a second recorder needs: binding that only reads, a commit list in GPU order, and
+// a check of the generations it was bound under.
+// 1 = on; 2 = on and off in turns every 2 s at a frame boundary (an A/B within one drive).
+static int BindCommitMode() {
+    static const int mode = [] {
+        const char* env = std::getenv("SHADGT_BIND_COMMIT");
+        return env && (env[0] == '1' || env[0] == '2') ? env[0] - '0' : 0;
+    }();
+    return mode;
+}
+
+bool NativeRenderer::BindCommitOn() {
+    const int mode = BindCommitMode();
+    if (mode != 2) {
+        return mode == 1;
+    }
+    static u64 seen_frame = ~u64{0};
+    static bool on = false;
+    static auto since = std::chrono::steady_clock::now();
+    if (seen_frame != frame) {
+        seen_frame = frame;
+        const auto now = std::chrono::steady_clock::now();
+        if (now - since >= std::chrono::seconds{2}) {
+            on = !on;
+            since = now;
+        }
+    }
+    return on;
+}
+
+bool NativeRenderer::QueueCommit(CommitKind kind, void* target, VAddr address, u64 size) {
+    auto& c = Ctx().commit;
+    if (!c.queueing) {
+        return false;
+    }
+    if (!c.armed) {
+        c.armed = true;
+        c.buffer_generation = buffer_generation;
+        c.hard_generation = buffer_hard_generation;
+        c.registry_generation = registry->Generation();
+        c.unmap_generation = unmap_generation.load(std::memory_order_relaxed);
+    }
+    c.ops.push_back({kind, target, address, size});
+    return true;
+}
+
 void NativeRenderer::BindStages(std::span<const Shader::Info* const> stages,
                                 const AmdGpu::Regs& regs, bool compute, DrawBindings& b) {
+    if (BindCommitOn()) {
+        BindStagesCommitted(stages, regs, compute, b);
+    } else {
+        BindStagesNow(stages, regs, compute, b);
+    }
+}
+
+void NativeRenderer::BindStagesCommitted(std::span<const Shader::Info* const> stages,
+                                         const AmdGpu::Regs& regs, bool compute,
+                                         DrawBindings& b) {
+    auto& c = Ctx().commit;
+    // An earlier bind left by an exception queued nothing it consumed: its flags are still set.
+    c.ops.clear();
+    c.armed = false;
+    c.queueing = true;
+    struct Stop {
+        RecordContext::BindCommit& c;
+        ~Stop() {
+            c.queueing = false;
+        }
+    } stop{c};
+    BindStagesNow(stages, regs, compute, b);
+    c.queueing = false;
+    if (c.ops.empty()) {
+        return;
+    }
+    // The check: nothing was made or dropped since the first queued op (the pointers queued are
+    // live and the work's order against what was made is today's).
+    const auto changed = [&] {
+        return c.buffer_generation != buffer_generation ||
+               c.hard_generation != buffer_hard_generation ||
+               c.registry_generation != registry->Generation() ||
+               c.unmap_generation != unmap_generation.load(std::memory_order_relaxed);
+    };
+    bool ok = true;
+    for (const auto& op : c.ops) {
+        // A copy may start a list (Begin makes the pending mirrors): checked before each.
+        if (changed()) {
+            ok = false;
+            break;
+        }
+        switch (op.kind) {
+        case CommitKind::RefreshRegion:
+            RefreshRegion(*static_cast<Region*>(op.target), op.address, op.size);
+            break;
+        case CommitKind::RefreshMirror:
+            ok = RefreshMirror(*static_cast<Mirror*>(op.target));
+            break;
+        case CommitKind::ApplyRewrite:
+            ApplyRewrite(*static_cast<Native::ImageEntry*>(op.target));
+            break;
+        case CommitKind::SyncDepthTwin:
+            SyncDepthTwin(*static_cast<Native::ImageEntry*>(op.target));
+            break;
+        case CommitKind::RefreshSources:
+            RefreshSources(*static_cast<Native::ImageEntry*>(op.target));
+            break;
+        }
+        if (!ok) {
+            break;
+        }
+    }
+    c.ops.clear();
+    c.armed = false;
+    if (!ok) {
+        // What was not committed is still flagged: binding again does it at once, in today's
+        // order.
+        b.Clear();
+        b.push = UserData(regs);
+        BindStagesNow(stages, regs, compute, b);
+    }
+}
+
+void NativeRenderer::BindStagesNow(std::span<const Shader::Info* const> stages,
+                                   const AmdGpu::Regs& regs, bool compute, DrawBindings& b) {
     const u64 nulls_before = stats.null_images; // DIAG-170
     const auto reasons_before = stats.null_reasons;
     size_t total = 0;

@@ -994,7 +994,10 @@ void NativeRenderer::BindTextures(const Shader::Info& stage, const AmdGpu::Regs&
                              !Common::DiagnosticsBuilt && !Native::OrderedTiming::Enabled() &&
                              entry->rewrite == Native::ImageEntry::Rewrite::None &&
                              !entry->stencil_clear_pending &&
-                             !entry->sources_dirty.load(std::memory_order_relaxed);
+                             !entry->sources_dirty.load(std::memory_order_relaxed) &&
+                             // PERF-SGT-062: work queued ahead in this bind may still set
+                             // one of these flags when it is committed.
+                             !Ctx().commit.Pending();
                 if (quiet && entry->from_cpu) {
                     quiet = !entry->needs_upload.load(std::memory_order_acquire) &&
                             entry->gpu_rewritten.load(std::memory_order_relaxed) <=
