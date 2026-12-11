@@ -112,6 +112,19 @@ static bool RecorderBOwnRing() {
     return on;
 }
 
+// FEAT-SGT-079 (SHADGT_RECORDER_B_CHUNK=<draws>): the deal inside passes. A pass's first draw and
+// every dispatch stay with the main context (GT7's paused Tokyo cockpit frame: 92% of the draws
+// that record ordered work are a pass's first); after it, chunks of that many draws go to the
+// main and the second context in turns. Each hand-over ends a list and the next one resumes
+// the pass. Without it: runs of 4 passes.
+static u32 RecorderBChunk() {
+    static const u32 chunk = [] {
+        const char* env = std::getenv("SHADGT_RECORDER_B_CHUNK");
+        return env && *env ? u32(std::min<unsigned long>(std::strtoul(env, nullptr, 10), 65536)) : 0u;
+    }();
+    return chunk;
+}
+
 bool NativeRenderer::RecorderBOn() {
     const int mode = RecorderBMode();
     if (mode != 2) {
@@ -149,15 +162,24 @@ void NativeRenderer::RecorderBDeal(bool dispatch, const AmdGpu::Regs& regs) {
             d.frame = frame;
             d.pass = 0;
             d.key = key;
+            d.index = 0;
         } else if (key != d.key) {
             ++d.pass;
             d.key = key;
+            d.index = 0;
+        } else {
+            ++d.index;
         }
-        if ((d.pass / 4) % 2 == 1) {
+        const u32 chunk = RecorderBChunk();
+        const bool second = chunk != 0
+                                ? !dispatch && d.index != 0 && ((d.index - 1) / chunk) % 2 == 1
+                                : (d.pass / 4) % 2 == 1;
+        if (second) {
             if (!b_record_context) {
                 b_record_context = std::make_unique<RecordContext>();
-                LOG_WARNING(Render_Vulkan, "FEAT-SGT-079: runs of passes are recorded in a "
-                                           "second context{}",
+                LOG_WARNING(Render_Vulkan, "FEAT-SGT-079: {} are recorded in a second context{}",
+                            chunk != 0 ? fmt::format("chunks of {} draws inside passes", chunk)
+                                       : std::string{"runs of passes"},
                             RecorderBOwnRing() ? ", through its own command ring" : "");
             }
             want = b_record_context.get();

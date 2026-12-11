@@ -2140,6 +2140,7 @@ private:
         u64 frame = ~u64{0};
         u64 pass = 0;
         u64 key = 0;
+        u64 index = 0; ///< the work's place in its pass
     } b_deal;
     /// FEAT-SGT-079: whether the deal runs for this frame (the switch, or its arm in the
     /// alternating mode).
