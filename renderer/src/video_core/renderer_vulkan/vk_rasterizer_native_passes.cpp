@@ -175,7 +175,10 @@ void NativeRenderer::RecorderBDeal(bool dispatch, const AmdGpu::Regs& regs) {
     if (from.stream.list) {
         Splice();
     }
+    DrainBinder(); // no bind job still reads the context being left
     current_context = want;
+    // The context taken up last recorded several passes ago: its targets are looked up again.
+    want->targets_memo.valid = false;
 }
 
 void NativeRenderer::AcquireList(Stream& s) {
