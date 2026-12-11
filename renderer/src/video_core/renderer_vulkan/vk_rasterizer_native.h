@@ -2121,9 +2121,12 @@ private:
             }
         } commit;
     };
-    /// A plain member, not behind a pointer: Ctx() then compiles to what the members did (a
-    /// unique_ptr adds a load on every access and keeps the members out of registers).
+    /// A plain member: the context every draw is recorded into unless a second one is dealt
+    /// work (FEAT-SGT-079).
     RecordContext main_record_context;
+    /// FEAT-SGT-079: the context the recorder records into (changed only under `mutex`, by the
+    /// thread that records). Ctx() reads through it: one more load than the plain member was.
+    RecordContext* current_context = &main_record_context;
     /// FEAT-SGT-022: the bindings scratch for the next draw or dispatch (a slot no binder job
     /// still reads).
     DrawBindings& NextBindings();
@@ -2155,13 +2158,13 @@ private:
     /// a wrong hand-off from a race), 0 off.
     int binder_mode = 0;
     RecordContext& Ctx() {
-        return main_record_context;
+        return *current_context;
     }
     static bool BufferOrderOn(); ///< PERF-SGT-120
     static u64 BufferOrderHash(const std::array<u64, 3>& key);
     void BufferOrderFrame(); ///< PERF-SGT-120: at the frame's end
     const RecordContext& Ctx() const {
-        return main_record_context;
+        return *current_context;
     }
     bool center_wide_menu = false;
     u64 frame = 0;
