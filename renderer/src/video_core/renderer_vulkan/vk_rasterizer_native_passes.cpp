@@ -85,7 +85,112 @@ CmdBuf NativeRenderer::StreamCmdOf(Native::Rhi::CommandList& list) const {
     return CmdBuf{vk::CommandBuffer{Handle<VkCommandBuffer_T>(list.NativeHandle())}};
 }
 
+// FEAT-SGT-079 (SHADGT_RECORDER_B, off by default; the plumbing of shadGT PR 92): runs of 4
+// passes go in turns to the main record context and to a second one, on the recorder thread. A
+// pass starts where a draw's colour and depth targets differ from the draw before (a run of
+// dispatches is one pass). Every hand-over splices the open list, so lists run in recording
+// order and at most one is open. This checks that a second context records draws as the main
+// one does (its own streams, pipelines and dynamic state, bindings scratch, memos and binder);
+// nothing runs on a second thread yet. 2 = on and off in turns every 2 s at a frame boundary.
+static int RecorderBMode() {
+    static const int mode = [] {
+        const char* env = std::getenv("SHADGT_RECORDER_B");
+        return env && (env[0] == '1' || env[0] == '2') ? env[0] - '0' : 0;
+    }();
+    return mode;
+}
+
+// FEAT-SGT-079 (SHADGT_RECORDER_B_RING=1): the second context records its lists through a
+// command ring of its own (and their deferred-list pool is that ring's). At each of its splices
+// the main ring replays that ring up to there in place (Scheduler::RecordChunk, on the command
+// thread), then runs the list.
+static bool RecorderBOwnRing() {
+    static const bool on = [] {
+        const char* env = std::getenv("SHADGT_RECORDER_B_RING");
+        return env && env[0] == '1';
+    }();
+    return on;
+}
+
+bool NativeRenderer::RecorderBOn() {
+    const int mode = RecorderBMode();
+    if (mode != 2) {
+        return mode == 1;
+    }
+    static u64 seen_frame = ~u64{0};
+    static bool on = false;
+    static auto since = std::chrono::steady_clock::now();
+    if (seen_frame != frame) {
+        seen_frame = frame;
+        const auto now = std::chrono::steady_clock::now();
+        if (now - since >= std::chrono::seconds{2}) {
+            on = !on;
+            since = now;
+        }
+    }
+    return on;
+}
+
+void NativeRenderer::RecorderBDeal(bool dispatch, const AmdGpu::Regs& regs) {
+    if (RecorderBMode() == 0) {
+        return;
+    }
+    RecordContext* want = &main_record_context;
+    // Not with parallel recording (its lists are taken to be the command thread's ring's) nor
+    // with snapshot leases (kept per context, released for the current one only).
+    if (RecorderBOn() && !ParallelRecordingRequested() && !SnapshotLease::Requested()) {
+        u64 key = 1;
+        if (!dispatch) {
+            key = XXH3_64bits(&regs.color_buffers, sizeof(regs.color_buffers));
+            key = XXH3_64bits_withSeed(&regs.depth_buffer, sizeof(regs.depth_buffer), key) | 2;
+        }
+        auto& d = b_deal;
+        if (d.frame != frame) {
+            d.frame = frame;
+            d.pass = 0;
+            d.key = key;
+        } else if (key != d.key) {
+            ++d.pass;
+            d.key = key;
+        }
+        if ((d.pass / 4) % 2 == 1) {
+            if (!b_record_context) {
+                b_record_context = std::make_unique<RecordContext>();
+                LOG_WARNING(Render_Vulkan, "FEAT-SGT-079: runs of passes are recorded in a "
+                                           "second context{}",
+                            RecorderBOwnRing() ? ", through its own command ring" : "");
+            }
+            want = b_record_context.get();
+        }
+    }
+    if (want == current_context) {
+        return;
+    }
+    RecordContext& from = *current_context;
+    // HUD lists open without a main list run at the main list's next splice: the hand-over
+    // waits for it.
+    if (!from.stream.list && (from.hud_stream.list || from.hud_black_stream.list)) {
+        return;
+    }
+    if (from.stream.list) {
+        Splice();
+    }
+    current_context = want;
+}
+
 void NativeRenderer::AcquireList(Stream& s) {
+    if (current_context != &main_record_context && RecorderBOwnRing() && RingEnabled() &&
+        r.scheduler.CommandThreadRing() && !Native::GpuCheckpoints::Requested() &&
+        !Scheduler::ThreadRing()) { // FEAT-SGT-079
+        if (!b_ring) b_ring = r.scheduler.NewWorkerRing();
+        if (auto* list = device->AcquireDeferredCommandList(b_ring.get())) {
+            s.list = list;
+            list->Begin();
+            s.cmd = CmdBuf{b_ring.get(),
+                           reinterpret_cast<const vk::CommandBuffer*>(list->NativeHandleSlot())};
+            return;
+        }
+    }
     const bool enabled = RingEnabled();
     static const bool logged = [enabled] {
         if (enabled && ParallelRecordingRequested())
@@ -624,7 +729,7 @@ void NativeRenderer::BindGraphics(Stream& s, const GraphicsPipeline& pipeline,
             return value == "keep" ? 0 : value == "change" ? 1 : 2;
         }();
         if (so_bindings == 2 || (so_bindings == 1 && !(known && shaders == pipeline.ShaderObjects()))) {
-            if (binder) {
+            if (AnyBinder()) {
                 s.binding_commands_stale = true; // FEAT-SGT-022: the binder may be using them
             } else {
                 s.binding_commands.Invalidate();

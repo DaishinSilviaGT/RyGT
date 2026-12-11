@@ -1612,7 +1612,7 @@ void NativeRenderer::LongSetsUpkeep() {
         return;
     }
     std::unique_lock<std::mutex> lock{long_sets_mutex, std::defer_lock};
-    if (ParallelRecordingRequested() || binder) lock.lock(); // FEAT-SGT-022: the binder's too
+    if (ParallelRecordingRequested() || AnyBinder()) lock.lock(); // FEAT-SGT-022: the binder's too
     if (some) DropLongSets(dead);
     if (long_sets.entries.Size() > LongSetLimit || long_sets.unused_sets > 20000) FlushLongSets();
     if (skip_empty_long_sets_upkeep) long_sets_over_limit.store(false, std::memory_order_release);
@@ -1917,6 +1917,7 @@ static int RecorderBinderWanted() {
 
 NativeRenderer::DrawBindings& NativeRenderer::NextBindings() {
     RecordContext& c = Ctx();
+    auto* const binder = CtxBinder(); // FEAT-SGT-079: this context's
     if (!binder) {
         return c.binding_slots[0];
     }
@@ -1955,6 +1956,8 @@ void NativeRenderer::PushBindings(const Pipeline& pipeline, vk::PipelineBindPoin
     LongSetsUpkeep();
     Stream& s = Ctx().stream;
     RecordContext& c = Ctx();
+    const u8 binder_index = ContextIndex();
+    auto& binder = binders[binder_index]; // FEAT-SGT-079: this context's
     if (!binder && RecorderBinderWanted() != 0 && s.cmd.Ring()) {
         binder = std::make_unique<Native::RecorderBinder<BindJob>>(this, &RunBindJob);
         binder_mode = RecorderBinderWanted();
@@ -1986,6 +1989,7 @@ void NativeRenderer::PushBindings(const Pipeline& pipeline, vk::PipelineBindPoin
             c.binding_jobs[&b - c.binding_slots.data()] = seq;
         } else {
             binding_prepared->binder_job = seq;
+            binding_prepared->binder_index = binder_index;
         }
         auto* const owner = binder.get();
         s.cmd.Control([owner, seq](Scheduler& scheduler) {
@@ -2014,7 +2018,7 @@ void NativeRenderer::PushBindingsWith(const Pipeline& pipeline, vk::PipelineBind
     // PERF-GTS-398: with parallel recording the table is the pass workers' too.
     static const bool long_sets_shared = ParallelRecordingRequested();
     // FEAT-SGT-022: and the binder's (locked as it is shared, without changing what is kept).
-    const bool long_sets_locked = long_sets_shared || binder != nullptr;
+    const bool long_sets_locked = long_sets_shared || AnyBinder();
     auto* pending_owner = inputs.on_binder ? nullptr : FindParallelRuntime(this);
     if(!parallel_binding_capture && pending_owner)
         pending_owner->descriptor_updates.Flush(r.instance.GetDevice(),PendingDescriptorUpdates::Serial);

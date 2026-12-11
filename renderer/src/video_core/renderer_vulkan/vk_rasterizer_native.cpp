@@ -949,8 +949,8 @@ NativeRenderer::NativeRenderer(Rasterizer& rasterizer)
 }
 
 NativeRenderer::~NativeRenderer() {
-    if (binder) { // FEAT-SGT-022: every job made before anything its jobs use goes
-        binder->Drain();
+    for (auto& binder : binders) { // FEAT-SGT-022: every job made before anything its jobs use goes
+        if (binder) binder->Drain();
     }
     g_lds_owned_epoch.fetch_add(1, std::memory_order_acq_rel); // PERF-GT7-133
     auto expected_observer = one_off_observer;
@@ -965,7 +965,8 @@ NativeRenderer::~NativeRenderer() {
         r.scheduler.Finish();
         r.scheduler.SyncCommandThread();
     }
-    if (binder) { // FEAT-SGT-022: its placeholders replayed, nothing points at it any more
+    for (auto& binder : binders) { // FEAT-SGT-022: its placeholders replayed, nothing points at it any more
+        if (!binder) continue;
         binder->WaitReplayed();
         binder.reset();
     }
@@ -1157,7 +1158,7 @@ void NativeRenderer::SpliceStream(Stream& s, u64 tick) {
         s.rendering = false;
     }
     s.list->End();
-    r.scheduler.CommandBuffer().executeCommands(s.cmd);
+    ExecuteList(s.cmd); // FEAT-SGT-079
     device->MarkExecuted(s.list, {timeline.get(), tick});
     {
         std::scoped_lock chunk_lock{chunk_mutex};

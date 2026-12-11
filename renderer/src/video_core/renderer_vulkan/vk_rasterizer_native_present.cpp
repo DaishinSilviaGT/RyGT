@@ -16,6 +16,20 @@ static bool Gt7TitlePageAfter(u64 finished) {
     return g_gt7_title_frame + 2 >= finished;
 }
 
+void NativeRenderer::ExecuteList(const CmdBuf& list) {
+    if (CommandRing* own = list.Ring(); own && own == b_ring.get()) {
+        // FEAT-SGT-079: the second context's ring up to here (the list's commands, its binds'
+        // placeholders and its end) goes into the command order first.
+        own->PublishHeld();
+        const u64 end = own->Recorded();
+        r.scheduler.RecordChunk(own, b_ring_handed, end);
+        b_ring_handed = end;
+        r.scheduler.CommandBuffer().executeCommandsAfterChunk(list);
+        return;
+    }
+    r.scheduler.CommandBuffer().executeCommands(list);
+}
+
 void NativeRenderer::Splice(std::source_location where) {
     Native::OrderedTiming::Scope ordered_timing{Native::OrderedTiming::Splice}; // DIAG-SGT-023
     std::scoped_lock lock{mutex};
@@ -72,7 +86,7 @@ void NativeRenderer::Splice(std::source_location where) {
         }
     }
     if (!wrapped) {
-        r.scheduler.CommandBuffer().executeCommands(s.cmd);
+        ExecuteList(s.cmd); // FEAT-SGT-079
     }
     // PERF-GTS-398: every pass of the list has been recorded: its packets' prepared draws go
     // (at the next draw: a draw that is being recorded may have asked for this splice).

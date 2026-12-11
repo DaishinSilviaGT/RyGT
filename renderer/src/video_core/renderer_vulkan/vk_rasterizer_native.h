@@ -1744,6 +1744,7 @@ private:
         /// FEAT-SGT-022: the last binder job binding from this draw's bindings (0: none); the
         /// draw is given back only once that job has run.
         u64 binder_job = 0;
+        u8 binder_index = 0; ///< FEAT-SGT-079: which context's binder took that job
         const GraphicsPipeline* pipeline = nullptr;
         std::shared_ptr<const void> pipeline_keepalive;
         std::atomic<std::shared_ptr<void>> ahead_descriptor_lease;
@@ -2127,6 +2128,28 @@ private:
     /// FEAT-SGT-079: the context the recorder records into (changed only under `mutex`, by the
     /// thread that records). Ctx() reads through it: one more load than the plain member was.
     RecordContext* current_context = &main_record_context;
+    /// FEAT-SGT-079 (SHADGT_RECORDER_B): a second context (streams, lists, bindings scratch,
+    /// memos), made at its first use. On the recorder thread for now: runs of passes are dealt
+    /// to it and each hand-over splices the open list, so lists run in recording order.
+    std::unique_ptr<RecordContext> b_record_context;
+    /// FEAT-SGT-079 (SHADGT_RECORDER_B_RING): the second context's own command ring for its
+    /// lists, and how far of it has been put into the command order (at its splices).
+    std::unique_ptr<CommandRing> b_ring;
+    u64 b_ring_handed = 0;
+    struct RecorderBDealState {
+        u64 frame = ~u64{0};
+        u64 pass = 0;
+        u64 key = 0;
+    } b_deal;
+    /// FEAT-SGT-079: whether the deal runs for this frame (the switch, or its arm in the
+    /// alternating mode).
+    bool RecorderBOn();
+    /// FEAT-SGT-079: at a draw's or dispatch's start, before anything is recorded for it: the
+    /// context its run of passes is dealt to (a hand-over splices the open list first).
+    void RecorderBDeal(bool dispatch, const AmdGpu::Regs& regs);
+    /// FEAT-SGT-079: runs an ended list in the command order; one recorded through the second
+    /// context's ring has that ring replayed up to here first.
+    void ExecuteList(const CmdBuf& list);
     /// FEAT-SGT-022: the bindings scratch for the next draw or dispatch (a slot no binder job
     /// still reads).
     DrawBindings& NextBindings();
@@ -2140,15 +2163,29 @@ private:
         BindInputs inputs{};
     };
     static void RunBindJob(void* owner, BindJob& job, CommandRing& ring);
-    /// FEAT-SGT-022 (SHADGT_RECORDER_BINDER=1): the binder thread; null when off.
-    std::unique_ptr<Native::RecorderBinder<BindJob>> binder;
+    /// FEAT-SGT-022 (SHADGT_RECORDER_BINDER=1): the binder threads; null when off.
+    /// FEAT-SGT-079: one per record context (0: the main one, 1: the second). A binder has one
+    /// producer, and its placeholders replay in its jobs' order from its context's lists.
+    std::array<std::unique_ptr<Native::RecorderBinder<BindJob>>, 2> binders;
+    u8 ContextIndex() const {
+        return current_context == &main_record_context ? 0 : 1;
+    }
+    Native::RecorderBinder<BindJob>* CtxBinder() const {
+        return binders[ContextIndex()].get();
+    }
+    bool AnyBinder() const {
+        return binders[0] || binders[1];
+    }
     /// FEAT-SGT-022: waits until the binder made every bind handed to it (before the recorder
     /// changes what its jobs read: splices, stream swaps, evictions, dropped samplers).
+    /// FEAT-SGT-079: every context's binder.
     void DrainBinder() const {
-        if (!binder) return;
+        if (!AnyBinder()) return;
         namespace OT = Native::OrderedTiming;
         const std::uint64_t from = OT::Enabled() ? OT::Ticks() : 0;
-        binder->Drain();
+        for (const auto& binder : binders) {
+            if (binder) binder->Drain();
+        }
         if (OT::Enabled()) {
             OT::NoteBinder(OT::BinderDrains);
             OT::NoteBinder(OT::BinderWaitTicks, OT::Ticks() - from);
