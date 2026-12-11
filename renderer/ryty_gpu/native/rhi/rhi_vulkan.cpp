@@ -614,7 +614,31 @@ public:
         const u64 now = external_current ? external_current()
                                          : submitted.load(std::memory_order_relaxed);
         std::scoped_lock lock{retire_mutex};
+        if (hold_retires) { // FEAT-SGT-079
+            held_new.push_back(std::move(destroy));
+            return;
+        }
         retired.push_back({now + 2, std::move(destroy)});
+    }
+    void HoldRetires(bool on) override { // FEAT-SGT-079
+        {
+            std::scoped_lock lock{retire_mutex};
+            hold_retires = on;
+        }
+        if (!on) {
+            RotateRetires();
+            RotateRetires();
+        }
+    }
+    void RotateRetires() override { // FEAT-SGT-079
+        const u64 now = external_current ? external_current()
+                                         : submitted.load(std::memory_order_relaxed);
+        std::scoped_lock lock{retire_mutex};
+        for (auto& destroy : held_old) {
+            retired.push_back({now + 2, std::move(destroy)});
+        }
+        held_old.clear();
+        held_old.swap(held_new);
     }
     u64 CompletedTick() const {
         if (external_fence) {
@@ -652,6 +676,8 @@ public:
     std::atomic<u64> submitted{0};    // ticks handed out
     std::mutex retire_mutex;
     std::deque<Retired> retired;
+    bool hold_retires = false; // FEAT-SGT-079; guarded by retire_mutex, as the two below
+    std::vector<std::function<void()>> held_old, held_new;
     CompletedResourceWorker completed_resources;
     std::mutex pools_mutex;
     std::unordered_map<std::thread::id, std::unique_ptr<ThreadPool>> pools;
@@ -860,6 +886,9 @@ VulkanDevice::~VulkanDevice() {
     completed_resources.DrainAndStop();
     for (auto& retired_object : retired) {
         retired_object.destroy();
+    }
+    for (auto* held : {&held_old, &held_new}) { // FEAT-SGT-079
+        for (auto& destroy : *held) destroy();
     }
     DropRecycled(); // PERF-GTS-362: after the retired buffers above returned to the pool
     if (upload_reserve) { // PERF-GTS-364: only once nothing is left in it

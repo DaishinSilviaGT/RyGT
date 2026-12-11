@@ -2190,6 +2190,8 @@ private:
         std::chrono::steady_clock::time_point reported{};
     } chunk_gate;
     static bool ChunkGateWanted();
+    u64 retire_rotated_frame = ~0ULL; ///< FEAT-SGT-079: the frame RotateRetires last ran for
+    bool retires_held = false;
     std::array<u64, 4> ChunkGateGenerations() const {
         return {u64(buffer_generation), u64(buffer_hard_generation),
                 unmap_generation.load(std::memory_order_acquire), registry->Generation()};

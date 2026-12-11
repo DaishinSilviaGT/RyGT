@@ -256,6 +256,18 @@ void NativeRenderer::RecorderBDeal(bool dispatch, const AmdGpu::Regs& regs) {
     if (RecorderBMode() == 0) {
         return;
     }
+    // FEAT-SGT-079: with chunks dealt to two contexts, what one chunk gives up is freed only
+    // after the chunk beside it was published (and at the latest two frames on).
+    if (RecorderBChunk() != 0) {
+        if (!retires_held) {
+            retires_held = true;
+            device->HoldRetires(true);
+        }
+        if (retire_rotated_frame != frame) {
+            retire_rotated_frame = frame;
+            device->RotateRetires();
+        }
+    }
     if (ChunkGateWanted()) { // FEAT-SGT-079: the gate's books
         auto& g = chunk_gate;
         ++g.works[current_context != &main_record_context];
@@ -325,6 +337,7 @@ void NativeRenderer::RecorderBDeal(bool dispatch, const AmdGpu::Regs& regs) {
         }
     }
     DrainBinder(); // no bind job still reads the context being left
+    if (retires_held) device->RotateRetires(); // FEAT-SGT-079: the chunk left is published
     if (ChunkGateWanted()) ChunkGateClose(RecorderBOn());
     current_context = want;
     // The context taken up last recorded several passes ago: its targets are looked up again.

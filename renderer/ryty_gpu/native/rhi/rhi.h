@@ -571,6 +571,14 @@ public:
     /// Recycles command lists and frees objects the GPU has finished with.
     virtual void Collect() = 0;
 
+    /// FEAT-SGT-079 (two recorders): while on, an object given up is not timed for freeing at
+    /// once. It waits until RotateRetires() has been called twice, i.e. until the chunk that
+    /// was open beside the one that gave it up has been published, and is timed then. A chunk
+    /// recorded at the same time may so keep a bind to a buffer the other chunk dropped.
+    virtual void HoldRetires(bool) {}
+    /// FEAT-SGT-079: a chunk was published (or the frame ended).
+    virtual void RotateRetires() {}
+
     /// For lists another renderer submits (secondary lists run in its command buffers): GPU
     /// progress is read from `fence`, and `current` gives the value the work recorded now will
     /// signal. Deferred destruction then follows that timeline instead of Queue::Submit's.
