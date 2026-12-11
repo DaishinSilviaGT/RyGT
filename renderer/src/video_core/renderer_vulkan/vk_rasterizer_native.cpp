@@ -1007,7 +1007,8 @@ NativeRenderer::~NativeRenderer() {
         r.scheduler.SyncCommandThread();
     }
     ClearTemporalPictures();
-    retired_pipeline_owners.ClearAfterGpuIdle();
+    main_record_context.retired_pipeline_owners.ClearAfterGpuIdle();
+    if (b_record_context) b_record_context->retired_pipeline_owners.ClearAfterGpuIdle();
     Ctx().stream.writeback_plan_leases.clear();
     retired_writeback_plans.ClearAfterGpuIdle();
     if (auto* direct = r.buffer_cache.GetDirectMemory()) {

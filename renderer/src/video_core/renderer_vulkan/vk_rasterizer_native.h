@@ -2089,6 +2089,9 @@ private:
         std::vector<u32> order_index;
         std::array<TextureMemo, 16384> texture_memos{}; ///< OPT-006
         TargetsMemo targets_memo;
+        /// The pipelines this context's open list draws with, kept until the list has run on
+        /// the GPU. Per context (FEAT-SGT-079): a list is retired with its own owners.
+        PipelineOwnerRetirement retired_pipeline_owners;
         /// FEAT-SGT-079: what a draw sets for itself before it reads it, so each context
         /// has its own. A menu 3D draw's widened cameras (WIDE-030) and narrowed viewport
         /// (WIDE-031); whether the draw goes into a display buffer (DLSS-GT7-001); and for
@@ -2256,7 +2259,6 @@ private:
     size_t free_chunks_low = 0; // FIX-GT7-046: the fewest free since the last trim
     Native::RetiredSnapshotPool<Native::Rhi::Buffer> snapshot_pool;
     Native::RetiredWritebackPlans retired_writeback_plans;
-    PipelineOwnerRetirement retired_pipeline_owners;
     std::deque<Chunk> retiring_chunks;
     std::vector<vk::DescriptorPool> free_pools;
     std::deque<std::pair<u64, vk::DescriptorPool>> retiring_pools;

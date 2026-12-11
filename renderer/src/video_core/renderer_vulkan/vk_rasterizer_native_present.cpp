@@ -113,9 +113,13 @@ void NativeRenderer::Splice(std::source_location where) {
     const u64 retire_tick = std::max(tick, boundary_signal);
     SealTemporalPictures(retire_tick);
     CollectTemporalPictures(r.scheduler.GetWorkSemaphore()->KnownGpuTick());
-    retired_pipeline_owners.Retire(retire_tick);
-    retired_pipeline_owners.Collect(r.scheduler.GetWorkSemaphore()->KnownGpuTick(),
-        [&](auto owners) { r.pipeline_cache.ReleaseCompletedPipelineOwners(std::move(owners)); });
+    Ctx().retired_pipeline_owners.Retire(retire_tick);
+    for (RecordContext* c : {&main_record_context, b_record_context.get()}) {
+        if (c) {
+            c->retired_pipeline_owners.Collect(r.scheduler.GetWorkSemaphore()->KnownGpuTick(),
+                [&](auto owners) { r.pipeline_cache.ReleaseCompletedPipelineOwners(std::move(owners)); });
+        }
+    }
     retired_writeback_plans.Retire(s.writeback_plan_leases, retire_tick);
     retired_writeback_plans.Collect(r.scheduler.GetWorkSemaphore()->KnownGpuTick());
     if (auto* direct = r.buffer_cache.GetDirectMemory()) {

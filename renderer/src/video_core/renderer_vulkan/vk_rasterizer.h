@@ -527,11 +527,13 @@ private:
         BufferPlan* buffer_plan{};             ///< PERF-067
     };
     RecorderStages main_recorder_stages;
+    /// FEAT-SGT-079: a second recorder thread's own stages, set by that thread; none today.
+    static inline thread_local RecorderStages* t_recorder_stages = nullptr;
     RecorderStages& Rec() {
-        return main_recorder_stages;
+        return t_recorder_stages ? *t_recorder_stages : main_recorder_stages;
     }
     const RecorderStages& Rec() const {
-        return main_recorder_stages;
+        return t_recorder_stages ? *t_recorder_stages : main_recorder_stages;
     }
     // FIX-077 (under the lookup lock): the identity each cache info was last seeded with.
     tsl::robin_map<const Shader::Info*, u64, Common::PointerHash> seeded_infos; ///< PERF-SGT-026
