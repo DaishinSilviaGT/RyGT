@@ -772,6 +772,22 @@ void NativeRenderer::PrepareImages(const DrawBindings& b) {
     PrepareImages(std::span<const Native::ImageEntry* const>{bound.data(), bound.size()});
 }
 
+u32 NativeRenderer::FeedGpuMin() {
+    static const u32 feed_min = [] {
+        const char* on = std::getenv("SHADGT_FEED_GPU");
+        if (on && on[0] == '0') {
+            return 0u;
+        }
+        const char* env = std::getenv("SHADGT_FEED_GPU_MIN");
+        if (!env || !*env) return 128u;
+        char* end = nullptr;
+        const auto value = std::strtoull(env, &end, 10);
+        if (*env == '-' || end == env || *end || value > UINT32_MAX) return 128u;
+        return std::max<u32>(u32(value), 1u);
+    }();
+    return feed_min;
+}
+
 void NativeRenderer::ChunkFlushCheck() {
     // Long lists are run and submitted as they grow, so the GPU starts on them (as the old
     // path's SubmitChunkIfNeeded does).
@@ -785,18 +801,7 @@ void NativeRenderer::ChunkFlushCheck() {
     // (~3,000 draws a frame, the recorder the bottleneck) ~80 a frame, now ~15 (~70 fewer list
     // starts and full barriers a frame). Tokyo replay, RTX 4070 laptop, in-run A/B over 4 min:
     // frame time -0.6 +- 0.6 ms, GPU busy -0.9 +- 0.4 ms. SHADGT_FEED_GPU_MIN=32: as before.
-    static const u32 feed_min = [] {
-        const char* on = std::getenv("SHADGT_FEED_GPU");
-        if (on && on[0] == '0') {
-            return 0u;
-        }
-        const char* env = std::getenv("SHADGT_FEED_GPU_MIN");
-        if (!env || !*env) return 128u;
-        char* end = nullptr;
-        const auto value = std::strtoull(env, &end, 10);
-        if (*env == '-' || end == env || *end || value > UINT32_MAX) return 128u;
-        return std::max<u32>(u32(value), 1u);
-    }();
+    const u32 feed_min = FeedGpuMin();
     if (feed_min == 0 || Ctx().stream.commands < feed_min || (Ctx().stream.commands & 15) != 0) {
         return;
     }

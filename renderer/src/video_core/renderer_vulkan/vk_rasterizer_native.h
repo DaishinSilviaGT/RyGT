@@ -633,6 +633,8 @@ private:
     void CopyDisplayCrop(const Native::ImageEntry& source, Native::ImageEntry& crop,
                          vk::Extent2D visible);
     void ChunkFlushCheck();
+    /// PERF-SGT-450: the list length at which an idle GPU is fed (0: never).
+    static u32 FeedGpuMin();
 
     /// Upload memory of the stream's list: (buffer, offset, CPU pointer).
     /// FIX-SGT-140: may_fail, a null buffer and pointer when device memory has run out.
@@ -2141,6 +2143,7 @@ private:
         u64 pass = 0;
         u64 key = 0;
         u64 index = 0; ///< the work's place in its pass
+        u32 unfed = 0; ///< commands spliced at hand-overs since the GPU was last fed
     } b_deal;
     /// FEAT-SGT-079: whether the deal runs for this frame (the switch, or its arm in the
     /// alternating mode).

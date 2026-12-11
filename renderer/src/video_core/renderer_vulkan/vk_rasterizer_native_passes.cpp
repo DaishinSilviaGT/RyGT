@@ -195,7 +195,17 @@ void NativeRenderer::RecorderBDeal(bool dispatch, const AmdGpu::Regs& regs) {
         return;
     }
     if (from.stream.list) {
+        // A hand-over's list never grows to the length at which ChunkFlushCheck feeds an idle
+        // GPU, so the hand-over feeds it by the same rule (PERF-SGT-450).
+        b_deal.unfed += u32(from.stream.commands);
         Splice();
+        if (const u32 feed_min = FeedGpuMin(); feed_min != 0 && b_deal.unfed >= feed_min) {
+            const u64 tick = r.scheduler.CurrentTick();
+            if (tick > 1 && r.scheduler.IsFree(tick - 1)) {
+                r.scheduler.Flush();
+                b_deal.unfed = 0;
+            }
+        }
     }
     DrainBinder(); // no bind job still reads the context being left
     current_context = want;
