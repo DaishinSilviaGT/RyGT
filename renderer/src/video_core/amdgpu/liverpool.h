@@ -117,6 +117,15 @@ public:
         recorder_state = state;
     }
 
+    /// FEAT-SGT-079 (SHADGT_RECORDER_B_REGS): the recorder thread reads the second copy of the
+    /// draw registers while it records into the second record context, the first otherwise.
+    /// Both are brought up to date by every job. Nothing on other threads or without the copy.
+    void SelectRecorderCopy(bool second) {
+        if (recorder_b && (recorder_state == recorder.get() || recorder_state == recorder_b.get())) {
+            recorder_state = second ? recorder_b.get() : recorder.get();
+        }
+    }
+
     /// PERF-031: the registers of the draw or dispatch being recorded. On the recorder thread
     /// of the draw pipe these are its copy, up to date with that draw; otherwise the live ones.
     const Regs& DrawRegs() const {
@@ -415,6 +424,9 @@ private:
     // in submission order, with the registers brought up to date from regs_dirty.
     static inline thread_local RecorderState* recorder_state = nullptr;
     std::unique_ptr<RecorderState> recorder;
+    std::unique_ptr<RecorderState> recorder_b; ///< FEAT-SGT-079: a second recorder's copy
+    u32 recorder_b_check = 0;                  ///< compare the copies every that many jobs (0: never)
+    u32 recorder_b_jobs = 0;
     std::unique_ptr<DrawPipe> draw_pipe;
     // PERF-063: early fences. The work queued since the last fence ("window") reads guest
     // memory through a capture taken at decode; when all of it does, the fence that ends the

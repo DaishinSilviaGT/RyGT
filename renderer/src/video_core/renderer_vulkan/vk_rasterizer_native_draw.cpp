@@ -782,6 +782,7 @@ void NativeRenderer::RecordDraw(bool is_indexed, u32 index_offset, const Indirec
         }
     } stream_unwind_guard{*this};
     RecorderBDeal(false, r.liverpool->DrawRegs()); // FEAT-SGT-079
+    r.liverpool->SelectRecorderCopy(current_context != &main_record_context);
     if (ParallelRecordingRequested() && !parallel_sidecar_init_failed.load(std::memory_order_relaxed) && RytyGtsInRace() && !r.instance.IsIntel() && !FindParallelRuntime(this)) {
         try {
             auto sidecar=std::make_unique<ParallelRuntime>();

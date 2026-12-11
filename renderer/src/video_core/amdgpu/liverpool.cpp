@@ -450,6 +450,15 @@ void Liverpool::StartDrawPipe() {
     // Dispatches carry their queue's compute registers; there is no current queue here.
     recorder->cb_extent = last_cb_extent;
     recorder->db_extent = last_db_extent;
+    // FEAT-SGT-079 (SHADGT_RECORDER_B_REGS=1; 2 also compares the copies every 256 jobs): a second
+    // copy of the recorder's registers, kept up to date by the same deltas, which the second
+    // record context's work reads. What a second recorder thread would have for itself.
+    if (const char* env = std::getenv("SHADGT_RECORDER_B_REGS"); env && (env[0] == '1' || env[0] == '2')) {
+        recorder_b = std::make_unique<RecorderState>(*recorder);
+        recorder_b_check = env[0] == '2' ? 256 : 0;
+        LOG_WARNING(Render, "FEAT-SGT-079: the second record context reads its own copy of the "
+                            "draw registers{}", recorder_b_check ? ", compared every 256 jobs" : "");
+    }
     regs_dirty = {};
     // PERF-034: the pipeline read-ahead goes on with the draw pipe; -DisablePerf 49 (or 19)
     // turns it off.
@@ -1070,6 +1079,22 @@ void Liverpool::RecordDraw(Common::UniqueFunction<void>&& draw, bool compute, bo
         if (expected) {
             VerifyRecorderRegs(*expected);
         }
+        if (recorder_b) { // FEAT-SGT-079
+            auto& second = *recorder_b;
+            RegsDelta<Regs::NumRegs>::Apply(delta, std::span<u32, Regs::NumRegs>{second.regs.reg_array});
+            if (cs) {
+                second.cs = *cs;
+            }
+            second.cb_extent = cb_extent;
+            second.db_extent = db_extent;
+            if (recorder_b_check && ++recorder_b_jobs % recorder_b_check == 0 &&
+                std::memcmp(&second.regs, &state.regs, sizeof(Regs)) != 0) {
+                static u32 reports = 0;
+                if (reports++ < 20) {
+                    LOG_ERROR(Render, "FEAT-SGT-079: the second copy of the draw registers differs");
+                }
+            }
+        }
         rasterizer->SetSelectedPipeline(sel.get());
         rasterizer->SetDrawEpoch(sel && !indirect_selected ? decode_epoch : 0);
         rasterizer->SetReadCapture(capture.get());
@@ -1352,6 +1377,7 @@ void Liverpool::VerifyRecorderRegs(const Regs& expected) {
                           actual[i], expected.reg_array[i]);
             }
             recorder->regs = expected;
+            if (recorder_b) recorder_b->regs = expected; // FEAT-SGT-079
             return;
         }
     }
