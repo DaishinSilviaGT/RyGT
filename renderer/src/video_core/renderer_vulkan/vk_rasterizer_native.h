@@ -2152,6 +2152,63 @@ private:
         u64 index = 0; ///< the work's place in its pass
         u32 unfed = 0; ///< commands spliced at hand-overs since the GPU was last fed
     } b_deal;
+    /// FEAT-SGT-079 (SHADGT_RECORDER_B_GATE=1, with the chunk deal): the books of the commit gate
+    /// two recorders need, kept on one thread. A chunk notes the buffer ranges it binds; every
+    /// range made, dropped or taken in is logged with its chunk. When a chunk ends, it is checked
+    /// as if it had been recorded while the chunk before it (the other context's) still ran: did
+    /// the generations move in that chunk, and if so, does a range it changed overlap one this
+    /// chunk bound. Nothing is done about a hit yet; it is counted (the 10 s line).
+    struct ChunkGate {
+        struct Range {
+            VAddr begin, end;
+        };
+        struct Change {
+            VAddr begin, end;
+            u64 chunk;
+        };
+        static constexpr size_t Cap = 8192; ///< a chunk with more is closed early and counted
+        bool on = false;
+        std::thread::id owner{};  ///< the thread that records: only it keeps the books
+        u64 chunk = 0;            ///< the open chunk's number
+        std::array<u64, 4> generation{}; ///< buffer, hard, unmap, pictures at its start
+        std::array<bool, 4> prev_moved{}; ///< which of them moved during the chunk before
+        bool changed = false;     ///< the open chunk changed a range itself
+        u32 bound_clean = 0;      ///< ranges it bound before that: all a re-record would redo
+        std::vector<Range> bound;
+        std::vector<Change> changes; ///< of the chunk before and of the open one
+        // per kind of chunk that ended: 0 the main context's, 1 the second context's
+        std::array<u64, 2> chunks{}, works{}, binds{}, moved{}, moved_unlogged{}, compared{},
+            hits{}, hits_clean{};
+        std::array<u64, 4> moved_by{};
+        u64 logged = 0, overflows = 0;
+        std::atomic<u64> foreign{0}; ///< binds and changes from other threads: not in the books
+        std::chrono::steady_clock::time_point reported{};
+    } chunk_gate;
+    static bool ChunkGateWanted();
+    std::array<u64, 4> ChunkGateGenerations() const {
+        return {u64(buffer_generation), u64(buffer_hard_generation),
+                unmap_generation.load(std::memory_order_acquire), registry->Generation()};
+    }
+    bool ChunkGateMine() {
+        if (std::this_thread::get_id() == chunk_gate.owner) return true;
+        chunk_gate.foreign.fetch_add(1, std::memory_order_relaxed);
+        return false;
+    }
+    void ChunkGateBind(VAddr address, u64 size) {
+        auto& g = chunk_gate;
+        if (!g.on || !ChunkGateMine() || g.bound.size() >= ChunkGate::Cap) return;
+        g.bound.push_back({address, address + size});
+        if (!g.changed) g.bound_clean = u32(g.bound.size());
+    }
+    void ChunkGateChange(VAddr begin, VAddr end) {
+        auto& g = chunk_gate;
+        if (!g.on || !ChunkGateMine() || g.changes.size() >= ChunkGate::Cap) return;
+        g.changes.push_back({begin, end, g.chunk});
+        g.changed = true;
+        ++g.logged;
+    }
+    /// At a hand-over: checks the chunk that ends, then opens the next (`next_on`: the deal runs).
+    void ChunkGateClose(bool next_on);
     /// FEAT-SGT-079: whether the deal runs for this frame (the switch, or its arm in the
     /// alternating mode).
     bool RecorderBOn();

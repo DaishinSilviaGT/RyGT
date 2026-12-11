@@ -52,6 +52,7 @@ NativeRenderer::Region* NativeRenderer::MakeRegion(VAddr address, u64 size, bool
     // The new region takes in every region it overlaps (their GPU-written contents kept).
     VAddr begin = Common::AlignDown(address, 4096);
     VAddr end = Common::AlignUp(address + size, 4096);
+    ChunkGateChange(begin, end); // FEAT-SGT-079: a range made
     std::vector<Region> merged;
     static_assert(std::is_nothrow_move_constructible_v<Region>);
     Region region;
@@ -114,6 +115,7 @@ NativeRenderer::Region* NativeRenderer::MakeRegion(VAddr address, u64 size, bool
             return bool(region.buffer);
         }, [&](Region&& old) {
                 retired_watch_ranges.emplace_back(old.begin, old.end);
+                ChunkGateChange(old.begin, old.end); // FEAT-SGT-079
                 merged.push_back(std::move(old));
                 ++regions_taken_in;
         }, RegionGrowSlack());
@@ -327,6 +329,7 @@ void NativeRenderer::SortRegionWrites() {
             if (dynamic) {
                 if(mirror_diag)NoteMirrorDiagnostic(MirrorCpuDrop,begin,end,mirror.begin,mirror.end,unmap_generation.load(),blocked_granule,blocked_age);
                 mirror_bytes -= mirror.end - mirror.begin;
+                ChunkGateChange(mirror.begin, mirror.end); // FEAT-SGT-079
                 NATIVE_DIAGNOSTIC(++stats.mirrors_dropped);
                 ++buffer_generation; // OPT-003
                 buffer_log.Note(mirror.begin, mirror.end, true); // OPT-010
@@ -446,6 +449,7 @@ bool NativeRenderer::IsDynamic(VAddr begin, VAddr end, u64* blocked_granule, u64
 std::optional<std::pair<vk::Buffer, u64>> NativeRenderer::MirrorBuffer(VAddr address, u64 size) {
     Native::OrderedTiming::Scope ordered_timing{Native::OrderedTiming::MirrorBuffer}; // DIAG-SGT-023
     g_mirror_miss = 0;
+    ChunkGateBind(address, size); // FEAT-SGT-079
     static const bool enabled = [] {
         const char* env = std::getenv("SHADGT_NATIVE_MIRRORS");
         return !(env && env[0] == '0');
@@ -814,6 +818,7 @@ void NativeRenderer::MakePendingMirrors() {
                 if (it->second.used_frame + 120 < frame &&
                     !(it->second.begin < end && it->second.end > begin)) {
                     mirror_bytes -= it->second.end - it->second.begin;
+                    ChunkGateChange(it->second.begin, it->second.end); // FEAT-SGT-079
                     NATIVE_DIAGNOSTIC(++stats.mirrors_evicted);
                     ++buffer_generation;
                     buffer_log.Note(it->second.begin, it->second.end, true);
@@ -949,6 +954,7 @@ void NativeRenderer::DropMirrors(VAddr address, u64 size, u32 diagnostic_reason)
         if(diagnostic_reason!=~u32{0} && MirrorDiagnosticEnabled())
             NoteMirrorDiagnostic(diagnostic_reason,address,address+size,it->second.begin,it->second.end,unmap_generation.load());
         mirror_bytes -= it->second.end - it->second.begin;
+        ChunkGateChange(it->second.begin, it->second.end); // FEAT-SGT-079
         ++buffer_generation; // OPT-003
         buffer_log.Note(it->second.begin, it->second.end, true); // OPT-010
         retired_watch_ranges.emplace_back(it->second.begin, it->second.end);

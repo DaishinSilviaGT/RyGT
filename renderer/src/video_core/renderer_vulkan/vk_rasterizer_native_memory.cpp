@@ -341,6 +341,7 @@ u32 NativeRenderer::DropRegionsOver(VAddr address, u64 size, u32 mirror_reason) 
             if (it->second.begin < address + size && it->second.end > address) {
                 buffer_log.Note(it->second.begin, it->second.end);
                 retired_watch_ranges.emplace_back(it->second.begin, it->second.end);
+                ChunkGateChange(it->second.begin, it->second.end); // FEAT-SGT-079
                 NoteHistory(it->second.begin, it->second.end - it->second.begin, 11,
                             0); // DIAG-187 (diagnosis)
                 NoteOwnedMapChange(); // PERF-GT7-133

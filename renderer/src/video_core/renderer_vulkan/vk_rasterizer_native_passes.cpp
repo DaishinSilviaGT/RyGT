@@ -125,6 +125,77 @@ static u32 RecorderBChunk() {
     return chunk;
 }
 
+bool NativeRenderer::ChunkGateWanted() {
+    static const bool on = [] {
+        const char* env = std::getenv("SHADGT_RECORDER_B_GATE");
+        return env && env[0] == '1' && RecorderBMode() != 0 && RecorderBChunk() != 0;
+    }();
+    return on;
+}
+
+void NativeRenderer::ChunkGateClose(bool next_on) {
+    auto& g = chunk_gate;
+    const auto generation = ChunkGateGenerations();
+    const u32 kind = current_context != &main_record_context;
+    if (g.on) {
+        ++g.chunks[kind];
+        g.binds[kind] += g.bound.size();
+        if (g.prev_moved != std::array<bool, 4>{}) {
+            ++g.moved[kind];
+            for (u32 i = 0; i < 4; ++i) g.moved_by[i] += g.prev_moved[i];
+            bool any_change = false, hit = false, hit_clean = false;
+            for (const auto& change : g.changes) {
+                if (change.chunk + 1 != g.chunk) continue;
+                any_change = true;
+                for (u32 i = 0; i < g.bound.size() && !hit_clean; ++i) {
+                    if (change.begin < g.bound[i].end && change.end > g.bound[i].begin) {
+                        hit = true;
+                        hit_clean = i < g.bound_clean;
+                    }
+                }
+            }
+            g.moved_unlogged[kind] += !any_change;
+            g.compared[kind] += any_change;
+            g.hits[kind] += hit;
+            g.hits_clean[kind] += hit_clean;
+        }
+        for (u32 i = 0; i < 4; ++i) g.prev_moved[i] = generation[i] != g.generation[i];
+        std::erase_if(g.changes, [&](const ChunkGate::Change& change) { return change.chunk != g.chunk; });
+        const auto now = std::chrono::steady_clock::now();
+        if (now - g.reported >= std::chrono::seconds{10}) {
+            if (g.reported != std::chrono::steady_clock::time_point{}) {
+                std::string text;
+                for (u32 k = 0; k < 2; ++k) {
+                    text += fmt::format(" | {} context: {} chunks, {} works, {} binds noted, generations "
+                                        "moved in the chunk before {} ({} with no logged range), compared {}, "
+                                        "hits {} ({} in the part before the chunk's own first change)",
+                                        k ? "second" : "main", g.chunks[k], g.works[k], g.binds[k], g.moved[k],
+                                        g.moved_unlogged[k], g.compared[k], g.hits[k], g.hits_clean[k]);
+                }
+                LOG_WARNING(Render_Vulkan,
+                            "FEAT-SGT-079 gate in 10 s:{} | moved by: buffers {}, hard {}, unmap {}, pictures {}"
+                            "; {} ranges logged, {} chunks closed early, {} calls from other threads",
+                            text, g.moved_by[0], g.moved_by[1], g.moved_by[2], g.moved_by[3], g.logged,
+                            g.overflows, g.foreign.exchange(0));
+            }
+            g.reported = now;
+            g.chunks = {}; g.works = {}; g.binds = {}; g.moved = {}; g.moved_unlogged = {};
+            g.compared = {}; g.hits = {}; g.hits_clean = {}; g.moved_by = {};
+            g.logged = g.overflows = 0;
+        }
+    } else {
+        g.prev_moved = {};
+        g.changes.clear();
+    }
+    ++g.chunk;
+    g.on = next_on;
+    g.owner = std::this_thread::get_id();
+    g.generation = generation;
+    g.changed = false;
+    g.bound_clean = 0;
+    g.bound.clear();
+}
+
 bool NativeRenderer::RecorderBOn() {
     const int mode = RecorderBMode();
     if (mode != 2) {
@@ -147,6 +218,14 @@ bool NativeRenderer::RecorderBOn() {
 void NativeRenderer::RecorderBDeal(bool dispatch, const AmdGpu::Regs& regs) {
     if (RecorderBMode() == 0) {
         return;
+    }
+    if (ChunkGateWanted()) { // FEAT-SGT-079: the gate's books
+        auto& g = chunk_gate;
+        ++g.works[current_context != &main_record_context];
+        if (g.bound.size() >= ChunkGate::Cap || g.changes.size() >= ChunkGate::Cap) {
+            ++g.overflows; // no hand-over for a long while (menus, loading): start afresh
+            ChunkGateClose(g.on);
+        }
     }
     RecordContext* want = &main_record_context;
     // Not with parallel recording (its lists are taken to be the command thread's ring's) nor
@@ -208,6 +287,7 @@ void NativeRenderer::RecorderBDeal(bool dispatch, const AmdGpu::Regs& regs) {
         }
     }
     DrainBinder(); // no bind job still reads the context being left
+    if (ChunkGateWanted()) ChunkGateClose(RecorderBOn());
     current_context = want;
     // The context taken up last recorded several passes ago: its targets are looked up again.
     want->targets_memo.valid = false;
