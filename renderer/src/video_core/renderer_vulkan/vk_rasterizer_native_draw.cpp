@@ -888,10 +888,10 @@ void NativeRenderer::RecordDraw(bool is_indexed, u32 index_offset, const Indirec
         ~DisplayDraw() {
             flag = false;
         }
-    } display_draw{temporal.display_draw_now};
+    } display_draw{Ctx().display_draw_now};
     if (Gt7TemporalRequested()) { // (a static: nothing a draw without the prototype)
         const auto& cb0 = r.liverpool->DrawRegs().color_buffers[0];
-        temporal.display_draw_now = cb0 && IsDisplayAddress(cb0.Address());
+        Ctx().display_draw_now = cb0 && IsDisplayAddress(cb0.Address());
     }
     AmdGpu::RecorderParts::Scope recorder_part{AmdGpu::RecorderParts::Part::Draws}; // DIAG-GT7-005
 #if !defined(NDEBUG)
@@ -1767,8 +1767,8 @@ void NativeRenderer::RecordDraw(bool is_indexed, u32 index_offset, const Indirec
     // reliably; instead each 3D draw into the scene is drawn into a viewport narrowed around its
     // centre by 16:9 / the screen's aspect, which is the same as a camera that wide. A 3D draw:
     // into the scene's depth buffer (its size) with more than 6 vertices.
-    widen_flat = false;
-    widen_3d = false;
+    Ctx().widen_flat = false;
+    Ctx().widen_3d = false;
     if (targets.depth && RytyWideViews() &&
         (RytyGtsMenuScreen() == 2 || RytyGtsMenuScreen() == 3)) {
         static const auto scene = RytySceneSize();
@@ -1781,7 +1781,7 @@ void NativeRenderer::RecordDraw(bool is_indexed, u32 index_offset, const Indirec
             // (black sides); the cameras themselves are widened instead, where the shader reads
             // them: in guest memory (its constant buffers and what its user data points at) and
             // in the flattened copy the bindings are made from (here, not the job thread's).
-            widen_3d = false;
+            Ctx().widen_3d = false;
             // WIDE-037: off. None of WIDE-023..036 changed what the menus' 3D views show (the
             // cameras the GPU draws with are not these copies); widening some of them only
             // broke the pictures (black lines, smears, wings). Home and the livery editor are
@@ -1794,13 +1794,13 @@ void NativeRenderer::RecordDraw(bool is_indexed, u32 index_offset, const Indirec
                 };
                 WidenUserDataCameras(*vs, note);
                 WidenCameraMatrices(*vs, note);
-                widen_flat = true;
+                Ctx().widen_flat = true;
             }
             static std::mutex mutex;
             static std::unordered_set<u64> seen;
             const auto* fs_stage = pipeline->GetStages()[u32(Shader::SwStage::Fragment)];
             const u64 key = (vs->pgm_hash << 8) ^ (fs_stage ? fs_stage->pgm_hash : 0) ^
-                            (u64(widen_3d) << 63) ^ (u64(RytyGtsMenuScreen()) << 60) ^
+                            (u64(Ctx().widen_3d) << 63) ^ (u64(RytyGtsMenuScreen()) << 60) ^
                             (u64(shape) << 56);
             std::scoped_lock lock{mutex};
             if (seen.size() < 400 && seen.insert(key).second) {
@@ -1810,7 +1810,7 @@ void NativeRenderer::RecordDraw(bool is_indexed, u32 index_offset, const Indirec
                              static_cast<unsigned long long>(fs_stage ? fs_stage->pgm_hash : 0),
                              u32(regs.num_indices),
                              shape == 1 ? "16:9" : shape == 2 ? "already wide" : "none found",
-                             widen_flat ? "camera widened" : "as the game drew it");
+                             Ctx().widen_flat ? "camera widened" : "as the game drew it");
             }
         }
     }
@@ -1818,7 +1818,7 @@ void NativeRenderer::RecordDraw(bool is_indexed, u32 index_offset, const Indirec
     bool from_prepared = false;
     bool buffer_freshness_certified = false;
     u64 buffer_freshness_seq = 0;
-    if (prepared && !widen_flat) {
+    if (prepared && !Ctx().widen_flat) {
         PhaseClock clock{stats.phase_ns[2]};
         from_prepared = CommitPrepared(*prepared, *pipeline, regs, trusted);
         if (from_prepared) {
@@ -3516,7 +3516,7 @@ void NativeRenderer::RecordDraw(bool is_indexed, u32 index_offset, const Indirec
         // immutable slot becomes visible to the recording worker.
         // WIDE-008/031/060: the 32:9 draws set their own viewports and scissors around the
         // draw (record_wide_draw), which a worker's captured draw does not replay.
-        const bool wide_draw=hud_spread || widen_3d || widen_flat || RytyGtsPhotoMode();
+        const bool wide_draw=hud_spread || Ctx().widen_3d || Ctx().widen_flat || RytyGtsPhotoMode();
         const bool eligible=!wide_draw && !pipeline->UsesShaderObjects() && descriptor_safe && parallel_descriptor_bytes<=
             Native::Parallel::PassCoordinator::StreamDescriptorBytesPerDraw;
         if(eligible) {NATIVE_DIAGNOSTIC(++parallel->eligible);
@@ -4457,7 +4457,7 @@ void NativeRenderer::RecordDraw(bool is_indexed, u32 index_offset, const Indirec
                 if (logged.fetch_add(1, std::memory_order_relaxed) == 0) {
                     std::fprintf(stderr, "[wide] race HUD spread to the screen's edges\n");
                 }
-            } else if (widen_3d && !s.dynamic.viewports.empty()) {
+            } else if (Ctx().widen_3d && !s.dynamic.viewports.empty()) {
                 // WIDE-031: the 3D draw narrowed around its viewport's centre.
                 const auto viewports = s.dynamic.viewports;
                 auto vps = viewports;

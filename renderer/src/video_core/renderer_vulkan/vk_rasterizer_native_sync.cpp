@@ -1071,22 +1071,22 @@ void NativeRenderer::NoteWrites(const Targets* targets, const DrawBindings& b) {
             for (const auto* color : targets->colors) {
                 if (color) {
                     NoteHistory(color->info.guest_address, color->info.guest_size, 0,
-                                history_program);
+                                Ctx().history_program);
                 }
             }
             if (targets->depth) {
                 NoteHistory(targets->depth->info.guest_address, targets->depth->info.guest_size,
-                            1, history_program);
+                            1, Ctx().history_program);
             }
         }
         for (const auto* stored : b.stored) {
             if (stored) {
                 NoteHistory(stored->info.guest_address, stored->info.guest_size, 2,
-                            history_program);
+                            Ctx().history_program);
             }
         }
         for (const auto& [address, size] : b.gpu_writes) {
-            NoteHistory(address, size, 3, history_program);
+            NoteHistory(address, size, 3, Ctx().history_program);
         }
     }
     Stream& s = Ctx().stream;

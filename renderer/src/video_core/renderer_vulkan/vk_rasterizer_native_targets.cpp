@@ -785,11 +785,11 @@ void NativeRenderer::BindStagesNow(std::span<const Shader::Info* const> stages,
         }
         return list;
     }();
-    probe_buffers.clear();
-    probe_bound_hashes.clear();
+    Ctx().probe_buffers.clear();
+    Ctx().probe_bound_hashes.clear();
     for (const auto* stage : stages) {
         if (stage) {
-            history_program = stage->pgm_hash; // DIAG-187: the last stage's
+            Ctx().history_program = stage->pgm_hash; // DIAG-187: the last stage's
         }
     }
     for (const auto* stage : stages) {
@@ -925,9 +925,9 @@ void NativeRenderer::BindStagesNow(std::span<const Shader::Info* const> stages,
                                         buffer_index, VAddr(vsharp.base_address),
                                         vsharp.GetSize(), in_region ? " region" : "",
                                         read_all ? XXH3_64bits(all.data(), whole) : 0);
-                    if (read && probe_buffers.size() < 2) {
-                        probe_buffers.emplace_back(VAddr(vsharp.base_address), size); // DIAG-170
-                        probe_bound_hashes += fmt::format(
+                    if (read && Ctx().probe_buffers.size() < 2) {
+                        Ctx().probe_buffers.emplace_back(VAddr(vsharp.base_address), size); // DIAG-170
+                        Ctx().probe_bound_hashes += fmt::format(
                             " {:016x}", XXH3_64bits(words.data(), size));
                     }
                     for (u64 w = 0; read && w < std::min<u64>(size, 64) / 4; ++w) {

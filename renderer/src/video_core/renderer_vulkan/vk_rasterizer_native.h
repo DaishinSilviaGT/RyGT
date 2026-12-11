@@ -536,7 +536,6 @@ private:
         u32 ui_scene_slot = 0;        ///< which
         VAddr ui_scene_address = 0;   ///< the display buffer it was taken from
         bool hud_batch_open = false;  ///< HUD records wait in the HUD lists
-        bool display_draw_now = false; ///< the draw being recorded goes into a display buffer
         u64 batches = 0;              ///< batches closed
         u64 batched_draws = 0;        ///< HUD draws recorded so
         u64 mirror_frame = ~u64{0}; ///< the last such frame
@@ -1279,8 +1278,6 @@ private:
     /// WIDE-005: this draw is race HUD drawn in pieces; the 16:9 HUD rectangle in the proxy.
     bool hud_spread = false;
     bool menu_ui = false; // WIDE-019 (diagnosis): a menu UI draw, outside races
-    bool widen_flat = false; // WIDE-030: a menu 3D draw, its flattened cameras widened
-    bool widen_3d = false; // WIDE-031: a menu 3D draw, drawn into a narrowed viewport
     vk::Rect2D hud_rect{};
     vk::Image hud_image{};      // WIDE-022: the proxy a menu draw goes into (null: the UI layer)
     vk::Extent2D hud_size{};
@@ -1515,8 +1512,6 @@ private:
     };
     std::vector<ProbeVertex> probe_vertices; ///< DIAG-170: the draw's vertex buffers
     std::string probe_bound;
-    std::vector<std::pair<VAddr, u64>> probe_buffers; ///< DIAG-170: the draw's buffers
-    std::string probe_bound_hashes;
     std::vector<DrawProbe> draw_probes;
     const Native::ImageEntry* probe_sampled = nullptr; ///< DIAG-169's match for this draw
     u32 probe_draw = 0;
@@ -1633,7 +1628,6 @@ private:
     std::vector<WriteNote> kept_history; ///< over SHADGT_DIAG_HISTORY_RANGES, from the start
     u64 write_history_count = 0;
     std::mutex write_history_mutex;
-    u64 history_program = 0;
     void NoteHistory(VAddr begin, u64 size, u32 kind, u64 program);
     void PrintHistory(VAddr begin, u64 size);
     static const std::vector<std::pair<VAddr, VAddr>>& HistoryRanges();
@@ -2095,6 +2089,16 @@ private:
         std::vector<u32> order_index;
         std::array<TextureMemo, 16384> texture_memos{}; ///< OPT-006
         TargetsMemo targets_memo;
+        /// FEAT-SGT-079: what a draw sets for itself before it reads it, so each context
+        /// has its own. A menu 3D draw's widened cameras (WIDE-030) and narrowed viewport
+        /// (WIDE-031); whether the draw goes into a display buffer (DLSS-GT7-001); and for
+        /// diagnosis the last stage's program (DIAG-187) and the draw's buffers (DIAG-170).
+        bool widen_flat = false;
+        bool widen_3d = false;
+        bool display_draw_now = false;
+        u64 history_program = 0;
+        std::vector<std::pair<VAddr, u64>> probe_buffers;
+        std::string probe_bound_hashes;
         Bound last_bound = Bound::InPlace;
         MemoKind memo_kind = MemoKind::None;
         Region* memo_region = nullptr;

@@ -150,7 +150,7 @@ void NativeRenderer::BindBuffers(const Shader::Info& stage, const AmdGpu::Regs& 
                 if (size != 0) {
                     const auto [buffer, offset, data] = Allocate(size, alignment);
                     std::memcpy(data, stage.flattened_ud_buf.data(), size);
-                    if (widen_flat && stage.sw_stage == Shader::SwStage::Vertex) {
+                    if (Ctx().widen_flat && stage.sw_stage == Shader::SwStage::Vertex) {
                         WidenFlattened(stage.pgm_hash, reinterpret_cast<u8*>(data), size); // WIDE-030
                     }
                     info = {buffer, offset, size};
