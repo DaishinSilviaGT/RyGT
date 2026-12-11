@@ -285,8 +285,60 @@ bool FreeSupersededOn() {
 }
 } // namespace
 
+// FEAT-SGT-079: the lookups one thread notes for the commit gate (off: one test of a pointer).
+static std::atomic<u64> g_lookup_note_epoch{0};
+static thread_local u64 t_lookup_note_epoch = 0;
+static thread_local std::vector<std::pair<VAddr, VAddr>>* t_lookup_note = nullptr;
+static inline void NoteLookup(VAddr begin, VAddr end) {
+    if (t_lookup_note && t_lookup_note_epoch == g_lookup_note_epoch.load(std::memory_order_relaxed) &&
+        t_lookup_note->size() < 8192) {
+        t_lookup_note->emplace_back(begin, end);
+    }
+}
+
+void ImageRegistry::NoteLookupsInto(std::vector<std::pair<VAddr, VAddr>>* into) {
+    if (into == t_lookup_note &&
+        t_lookup_note_epoch == g_lookup_note_epoch.load(std::memory_order_relaxed)) {
+        return;
+    }
+    t_lookup_note = into;
+    t_lookup_note_epoch = g_lookup_note_epoch.fetch_add(1, std::memory_order_acq_rel) + 1;
+}
+
+u32 ImageRegistry::ChangedBetween(u64 from, u64 to, std::span<const std::pair<VAddr, VAddr>> ranges,
+                                  u32 clean, u32& clean_kinds) {
+    clean_kinds = 0;
+    if (from == to) return 0;
+    std::scoped_lock lock{changes_mutex};
+    const u64 kept = std::min<u64>(change_count, changes.size());
+    bool reached = false;
+    u32 kinds = 0;
+    for (u64 i = 0; i < kept; ++i) {
+        const Change& change = changes[(change_count - 1 - i) % changes.size()];
+        if (change.generation > to) continue;
+        if (change.generation <= from) {
+            reached = true;
+            break;
+        }
+        const u32 bit = 1u << (change.kind >= 1 && change.kind <= 3 ? change.kind : 2);
+        if ((clean_kinds & bit) != 0) continue; // nothing more to learn from this kind
+        for (u32 r = 0; r < ranges.size(); ++r) {
+            if (change.begin < ranges[r].second && change.end > ranges[r].first) {
+                kinds |= bit;
+                if (r < clean) {
+                    clean_kinds |= bit;
+                    break;
+                }
+            }
+        }
+    }
+    if (!reached && change_count > changes.size()) kinds |= 1u << 8;
+    return kinds;
+}
+
 ImageEntry* ImageRegistry::Find(const VideoCore::ImageInfo& info, bool render_target, u64 frame,
                                 bool create, bool exact_format) {
+    NoteLookup(info.guest_address, info.guest_address + std::max<u64>(info.guest_size, 1)); // FEAT-SGT-079
     Native::OrderedTiming::Scope ordered_timing{Native::OrderedTiming::RegistryFind}; // DIAG-SGT-023
     const bool require_format = exact_format || (render_target && info.num_samples > 1);
 #ifndef NDEBUG
@@ -758,6 +810,7 @@ void ImageRegistry::NoteChanges(std::span<const std::pair<VAddr, VAddr>> ranges,
 }
 
 bool ImageRegistry::Untouched(u64 since, std::span<const std::pair<VAddr, VAddr>> ranges) {
+    if (t_lookup_note) for (const auto& [begin, end] : ranges) NoteLookup(begin, end); // FEAT-SGT-079
     if (generation.load(std::memory_order_acquire) == since) {
         return true;
     }
@@ -802,6 +855,7 @@ bool ImageRegistry::Untouched(u64 since, std::span<const std::pair<VAddr, VAddr>
 
 bool ImageRegistry::UntouchedHolding(u64 since, std::span<const std::pair<VAddr, VAddr>> ranges,
                                      std::span<const std::pair<VAddr, VAddr>> held) {
+    if (t_lookup_note) for (const auto& [begin, end] : ranges) NoteLookup(begin, end); // FEAT-SGT-079
     if (generation.load(std::memory_order_acquire) == since) {
         return true;
     }
@@ -847,6 +901,7 @@ bool ImageRegistry::HasImageAt(VAddr address) {
 ImageEntry* ImageRegistry::FindExisting(VAddr address,
                                         const std::function<bool(const ImageEntry&)>& accept,
                                         bool prefer_written) {
+    NoteLookup(address, address + 1); // FEAT-SGT-079
     Shard& shard = ShardOf(address);
     std::shared_lock lock{shard.mutex};
     const auto [first, last] = shard.images.equal_range(address);

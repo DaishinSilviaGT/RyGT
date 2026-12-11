@@ -905,6 +905,7 @@ void NativeRenderer::MakePendingMirrors() {
         if(mirror_diag)NoteMirrorDiagnostic(MirrorPromotionSuccess,~u64{0},~u64{0},begin,end,unmap_generation.load());
         promotion_trace.Next(3);
         ++buffer_generation; // Only actual map changes invalidate prepared draws.
+        ChunkGateChange(begin, end); // FEAT-SGT-079: a mirror takes over the range
         {
             for (auto it = FirstMirror(begin); it != mirrors.end() && it->second.begin < end;) {
                 mirror_bytes -= it->second.end - it->second.begin;

@@ -2176,9 +2176,14 @@ private:
         u32 bound_clean = 0;      ///< ranges it bound before that: all a re-record would redo
         std::vector<Range> bound;
         std::vector<Change> changes; ///< of the chunk before and of the open one
+        std::vector<std::pair<VAddr, VAddr>> pictures; ///< ranges it looked pictures up over
+        u32 pictures_clean = 0;   ///< as bound_clean
+        u64 before_pictures = 0;  ///< the picture generation when the chunk before began
         // per kind of chunk that ended: 0 the main context's, 1 the second context's
         std::array<u64, 2> chunks{}, works{}, binds{}, moved{}, moved_unlogged{}, compared{},
-            hits{}, hits_clean{};
+            hits{}, hits_clean{}, lookups{}, picture_compared{}, picture_hits{},
+            picture_hits_clean{}, picture_lost{}, again{}, again_clean{}, picture_made_only{},
+            picture_evicted{}, picture_reused{};
         std::array<u64, 4> moved_by{};
         u64 logged = 0, overflows = 0;
         std::atomic<u64> foreign{0}; ///< binds and changes from other threads: not in the books
@@ -2204,6 +2209,7 @@ private:
         auto& g = chunk_gate;
         if (!g.on || !ChunkGateMine() || g.changes.size() >= ChunkGate::Cap) return;
         g.changes.push_back({begin, end, g.chunk});
+        if (!g.changed) g.pictures_clean = u32(g.pictures.size());
         g.changed = true;
         ++g.logged;
     }

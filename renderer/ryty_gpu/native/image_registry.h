@@ -331,6 +331,16 @@ public:
     bool UntouchedHolding(u64 since, std::span<const std::pair<VAddr, VAddr>> ranges,
                           std::span<const std::pair<VAddr, VAddr>> held);
 
+    /// FEAT-SGT-079 (the two recorders' commit gate): from now on, the ranges this thread looks
+    /// pictures up over (Find, FindExisting, Untouched) are also added to `into`; null stops it.
+    /// One thread at a time: a later call from another thread ends the earlier one's notes.
+    static void NoteLookupsInto(std::vector<std::pair<VAddr, VAddr>>* into);
+    /// FEAT-SGT-079: which kinds of change touched any of `ranges` in the generations after
+    /// `from` up to `to`: bit 1 a picture made, bit 2 pictures evicted, bit 3 a picture reused
+    /// (what a lookup returns moved to another picture), bit 8 the log no longer reaches back.
+    /// `clean_kinds`: the same bits for the first `clean` ranges only.
+    u32 ChangedBetween(u64 from, u64 to, std::span<const std::pair<VAddr, VAddr>> ranges, u32 clean,
+                       u32& clean_kinds);
     /// OPT-002: changes whenever a picture is made or dropped (what Find returns may change).
     u64 Generation() const {
         return generation.load(std::memory_order_acquire);

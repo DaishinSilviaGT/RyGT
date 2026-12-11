@@ -138,8 +138,10 @@ void NativeRenderer::ChunkGateClose(bool next_on) {
     const auto generation = ChunkGateGenerations();
     const u32 kind = current_context != &main_record_context;
     if (g.on) {
+        if (!g.changed) g.pictures_clean = u32(g.pictures.size());
         ++g.chunks[kind];
         g.binds[kind] += g.bound.size();
+        g.lookups[kind] += g.pictures.size();
         if (g.prev_moved != std::array<bool, 4>{}) {
             ++g.moved[kind];
             for (u32 i = 0; i < 4; ++i) g.moved_by[i] += g.prev_moved[i];
@@ -154,10 +156,33 @@ void NativeRenderer::ChunkGateClose(bool next_on) {
                     }
                 }
             }
-            g.moved_unlogged[kind] += !any_change;
+            const bool buffers_moved = g.prev_moved[0] || g.prev_moved[1] || g.prev_moved[2];
+            g.moved_unlogged[kind] += buffers_moved && !any_change;
             g.compared[kind] += any_change;
             g.hits[kind] += hit;
             g.hits_clean[kind] += hit_clean;
+            // A picture made over a range this chunk looks up is no conflict: both recorders ask
+            // the registry, which makes it once. One evicted or reused is.
+            bool picture_hit = false, picture_clean = false;
+            if (g.prev_moved[3]) {
+                ++g.picture_compared[kind];
+                u32 clean_kinds = 0;
+                const u32 kinds = registry->ChangedBetween(g.before_pictures, g.generation[3], g.pictures,
+                                                           g.pictures_clean, clean_kinds);
+                const u32 real = (1u << 2) | (1u << 3) | (1u << 8);
+                picture_hit = (kinds & real) != 0;
+                picture_clean = (clean_kinds & real) != 0;
+                g.picture_hits[kind] += (kinds & 0xff) != 0;
+                g.picture_made_only[kind] += (kinds & 0xff) == (1u << 1);
+                g.picture_evicted[kind] += (kinds & (1u << 2)) != 0;
+                g.picture_reused[kind] += (kinds & (1u << 3)) != 0;
+                g.picture_hits_clean[kind] += picture_clean;
+                g.picture_lost[kind] += (kinds & (1u << 8)) != 0;
+            }
+            // What two recorders would do: record the chunk again (possible when the hit is in
+            // its clean part), or have recorded it in turn.
+            g.again[kind] += hit || picture_hit || (buffers_moved && !any_change);
+            g.again_clean[kind] += hit_clean || picture_clean;
         }
         for (u32 i = 0; i < 4; ++i) g.prev_moved[i] = generation[i] != g.generation[i];
         std::erase_if(g.changes, [&](const ChunkGate::Change& change) { return change.chunk != g.chunk; });
@@ -166,11 +191,16 @@ void NativeRenderer::ChunkGateClose(bool next_on) {
             if (g.reported != std::chrono::steady_clock::time_point{}) {
                 std::string text;
                 for (u32 k = 0; k < 2; ++k) {
-                    text += fmt::format(" | {} context: {} chunks, {} works, {} binds noted, generations "
-                                        "moved in the chunk before {} ({} with no logged range), compared {}, "
-                                        "hits {} ({} in the part before the chunk's own first change)",
-                                        k ? "second" : "main", g.chunks[k], g.works[k], g.binds[k], g.moved[k],
-                                        g.moved_unlogged[k], g.compared[k], g.hits[k], g.hits_clean[k]);
+                    text += fmt::format(
+                        " | {} context: {} chunks, {} works, {} binds and {} picture lookups noted, a generation "
+                        "moved in the chunk before {}; buffers: {} moved with no logged range, compared {}, hits "
+                        "{} ({} clean); pictures: compared {}, touched {} (only made {}, evicted {}, reused {}; "
+                        "{} real in the clean part), log too short {}; to record again {} ({} of them clean)",
+                        k ? "second" : "main", g.chunks[k], g.works[k], g.binds[k], g.lookups[k], g.moved[k],
+                        g.moved_unlogged[k], g.compared[k], g.hits[k], g.hits_clean[k], g.picture_compared[k],
+                        g.picture_hits[k], g.picture_made_only[k], g.picture_evicted[k], g.picture_reused[k],
+                        g.picture_hits_clean[k], g.picture_lost[k], g.again[k],
+                        g.again_clean[k]);
                 }
                 LOG_WARNING(Render_Vulkan,
                             "FEAT-SGT-079 gate in 10 s:{} | moved by: buffers {}, hard {}, unmap {}, pictures {}"
@@ -181,6 +211,9 @@ void NativeRenderer::ChunkGateClose(bool next_on) {
             g.reported = now;
             g.chunks = {}; g.works = {}; g.binds = {}; g.moved = {}; g.moved_unlogged = {};
             g.compared = {}; g.hits = {}; g.hits_clean = {}; g.moved_by = {};
+            g.lookups = {}; g.picture_compared = {}; g.picture_hits = {}; g.picture_hits_clean = {};
+            g.picture_lost = {}; g.again = {}; g.again_clean = {};
+            g.picture_made_only = {}; g.picture_evicted = {}; g.picture_reused = {};
             g.logged = g.overflows = 0;
         }
     } else {
@@ -190,10 +223,14 @@ void NativeRenderer::ChunkGateClose(bool next_on) {
     ++g.chunk;
     g.on = next_on;
     g.owner = std::this_thread::get_id();
+    g.before_pictures = g.generation[3];
     g.generation = generation;
     g.changed = false;
     g.bound_clean = 0;
     g.bound.clear();
+    g.pictures_clean = 0;
+    g.pictures.clear();
+    Native::ImageRegistry::NoteLookupsInto(next_on ? &g.pictures : nullptr);
 }
 
 bool NativeRenderer::RecorderBOn() {
@@ -222,7 +259,8 @@ void NativeRenderer::RecorderBDeal(bool dispatch, const AmdGpu::Regs& regs) {
     if (ChunkGateWanted()) { // FEAT-SGT-079: the gate's books
         auto& g = chunk_gate;
         ++g.works[current_context != &main_record_context];
-        if (g.bound.size() >= ChunkGate::Cap || g.changes.size() >= ChunkGate::Cap) {
+        if (g.bound.size() >= ChunkGate::Cap || g.changes.size() >= ChunkGate::Cap ||
+            g.pictures.size() >= ChunkGate::Cap) {
             ++g.overflows; // no hand-over for a long while (menus, loading): start afresh
             ChunkGateClose(g.on);
         }
