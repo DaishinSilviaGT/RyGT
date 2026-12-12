@@ -17,16 +17,36 @@ static bool Gt7TitlePageAfter(u64 finished) {
 }
 
 void NativeRenderer::ExecuteList(const CmdBuf& list) {
-    if (CommandRing* own = list.Ring(); own && own == b_ring.get()) {
-        // FEAT-SGT-079: the second context's ring up to here (the list's commands, its binds'
+    if (CommandRing* own = list.Ring(); own && (own == b_ring.get() || own == a_ring.get())) {
+        // FEAT-SGT-079: a context's own ring up to here (the list's commands, its binds'
         // placeholders and its end) goes into the command order first.
+        const bool second = own == b_ring.get();
+        u64& handed = second ? b_ring_handed : a_ring_handed;
         own->PublishHeld();
         const u64 end = own->Recorded();
-        r.scheduler.RecordChunk(own, b_ring_handed, end);
-        b_ring_handed = end;
+        r.scheduler.RecordChunk(own, handed, end);
+        own_ring_largest[second] = std::max(own_ring_largest[second], end - handed);
+        handed = end;
         r.scheduler.CommandBuffer().executeCommandsAfterChunk(list);
+        if (a_ring) {
+            ++own_ring_chunks[second];
+            const auto now = std::chrono::steady_clock::now();
+            if (now - own_ring_reported >= std::chrono::seconds{10}) {
+                if (own_ring_reported != std::chrono::steady_clock::time_point{}) {
+                    LOG_WARNING(Render_Vulkan, "FEAT-SGT-079 own rings in 10 s: {} lists of the first context "
+                                               "and {} of the second ordered on the main ring (largest {} and "
+                                               "{} KiB of a 32 MiB ring); {} lists still recorded on the main ring",
+                                own_ring_chunks[0], own_ring_chunks[1], own_ring_largest[0] >> 10,
+                                own_ring_largest[1] >> 10, own_ring_bypassed);
+                }
+                own_ring_reported = now;
+                own_ring_chunks[0] = own_ring_chunks[1] = 0;
+                own_ring_largest[0] = own_ring_largest[1] = own_ring_bypassed = 0;
+            }
+        }
         return;
     }
+    own_ring_bypassed += a_ring != nullptr;
     r.scheduler.CommandBuffer().executeCommands(list);
 }
 

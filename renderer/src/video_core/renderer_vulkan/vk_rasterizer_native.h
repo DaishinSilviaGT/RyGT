@@ -2145,6 +2145,15 @@ private:
     /// lists, and how far of it has been put into the command order (at its splices).
     std::unique_ptr<CommandRing> b_ring;
     u64 b_ring_handed = 0;
+    /// FEAT-SGT-079 (SHADGT_RECORDER_B_RING=2): the first context's own ring as well, so neither
+    /// context records its lists on the main ring: the main ring only carries the order in
+    /// which the rings' chunks run, and the work that is serial anyway.
+    std::unique_ptr<CommandRing> a_ring;
+    u64 a_ring_handed = 0;
+    u64 own_ring_chunks[2] = {}; ///< chunks handed to the main ring, by context
+    u64 own_ring_largest[2] = {}; ///< the largest chunk in bytes, by context
+    u64 own_ring_bypassed = 0;    ///< lists that were still recorded on the main ring
+    std::chrono::steady_clock::time_point own_ring_reported{};
     struct RecorderBDealState {
         u64 frame = ~u64{0};
         u64 pass = 0;

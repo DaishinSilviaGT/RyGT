@@ -104,12 +104,17 @@ static int RecorderBMode() {
 // command ring of its own (and their deferred-list pool is that ring's). At each of its splices
 // the main ring replays that ring up to there in place (Scheduler::RecordChunk, on the command
 // thread), then runs the list.
-static bool RecorderBOwnRing() {
-    static const bool on = [] {
+// 2: the first context as well (when the second context is in use), so both record alike and the
+// main ring carries only the order of their chunks.
+static int RecorderBOwnRingMode() {
+    static const int mode = [] {
         const char* env = std::getenv("SHADGT_RECORDER_B_RING");
-        return env && env[0] == '1';
+        return env && (env[0] == '1' || env[0] == '2') ? env[0] - '0' : 0;
     }();
-    return on;
+    return mode;
+}
+static bool RecorderBOwnRing() {
+    return RecorderBOwnRingMode() != 0;
 }
 
 // FEAT-SGT-079 (SHADGT_RECORDER_B_CHUNK=<draws>): the deal inside passes. A pass's first draw and
@@ -414,6 +419,24 @@ void NativeRenderer::AcquireList(Stream& s) {
             s.list = list;
             list->Begin();
             s.cmd = CmdBuf{b_ring.get(),
+                           reinterpret_cast<const vk::CommandBuffer*>(list->NativeHandleSlot())};
+            return;
+        }
+    }
+    // The first context's lists through a ring of its own, once the second context exists.
+    if (current_context == &main_record_context && RecorderBOwnRingMode() == 2 && b_record_context &&
+        RecorderBOn() && RingEnabled() && r.scheduler.CommandThreadRing() &&
+        !Native::GpuCheckpoints::Requested() && !Scheduler::ThreadRing() &&
+        !ParallelRecordingRequested()) {
+        if (!a_ring) {
+            a_ring = r.scheduler.NewWorkerRing();
+            LOG_WARNING(Render_Vulkan, "FEAT-SGT-079: the first context records through its own command "
+                                       "ring too; the main ring carries the order of the chunks");
+        }
+        if (auto* list = device->AcquireDeferredCommandList(a_ring.get())) {
+            s.list = list;
+            list->Begin();
+            s.cmd = CmdBuf{a_ring.get(),
                            reinterpret_cast<const vk::CommandBuffer*>(list->NativeHandleSlot())};
             return;
         }
