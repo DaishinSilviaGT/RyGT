@@ -341,6 +341,11 @@ void NativeRenderer::PublishOrdered(CommandRing* own, u64 start, u64 end,
                 f.strict = true;
                 LOG_WARNING(Render_Vulkan, "FEAT-SGT-079: the command thread follows the job numbers "
                                            "and waits up to 50 ms for the next job's list");
+                if (LatePublishEvery() != 0) {
+                    LOG_WARNING(Render_Vulkan, "FEAT-SGT-079: one in {} of the second thread's hand-over lists "
+                                               "is published late (test){}", LatePublishEvery(),
+                                ListMarksOn() ? "; off: not with SHADGT_RECORDER_B_MARKS=2" : "");
+                }
             }
         }
         if (!order_run_open) {
@@ -359,28 +364,52 @@ void NativeRenderer::PublishOrdered(CommandRing* own, u64 start, u64 end,
                                      this);
         }
         const u32 context = own == b_ring.get() ? 1 : 0;
-        Follow::Queue& q = f.queue[context];
-        const u64 at = q.head.load(std::memory_order_relaxed);
-        if (at - q.tail.load(std::memory_order_acquire) >= Follow::Size) {
-            ++order_full;
-            while (at - q.tail.load(std::memory_order_acquire) >= Follow::Size) {
-                std::this_thread::yield();
-            }
-        }
         const u64 first = s ? (s->job_first != 0 ? s->job_first : s->job_last) : 0;
-        Follow::Entry& entry = q.table[at & (Follow::Size - 1)];
-        entry.ring = own;
-        entry.start = start;
-        entry.end = end;
-        entry.list = list;
-        entry.first = first;
-        entry.last = s ? std::max(s->job_last, first) : 0;
-        entry.key = std::max(first, merge_prev_key[context]);
-        merge_prev_key[context] = entry.key;
-        entry.need = AmdGpu::DrawPipe::OwnerJobsBefore(1 - context, first);
-        entry.seq = merge_seq++;
-        entry.guess = ActiveSubmitSignal() ? ActiveSubmitSignal() : r.scheduler.CurrentTick();
-        q.head.store(at + 1, std::memory_order_release);
+        const u64 last = s ? std::max(s->job_last, first) : 0;
+        const u64 guess = ActiveSubmitSignal() ? ActiveSubmitSignal() : r.scheduler.CurrentTick();
+        if (late_list.held) {
+            // FEAT-SGT-079 (late publish test): only one numbered list of the first owner, after
+            // the held one's jobs and waiting for them, may go ahead of it; anything else (and a
+            // nearly full queue) publishes it first.
+            const LateList& l = late_list;
+            const bool ahead = context == 0 && !l.passed && first != 0 && first > l.last &&
+                               std::max(first, merge_prev_key[0]) > std::max(l.first, merge_prev_key[1]) &&
+                               AmdGpu::DrawPipe::OwnerJobsBefore(1, first) > AmdGpu::DrawPipe::OwnerMark(1) &&
+                               f.queue[0].head.load(std::memory_order_relaxed) -
+                                       f.queue[0].tail.load(std::memory_order_acquire) <
+                                   Follow::Size / 2;
+            if (ahead) {
+                late_list.passed = true;
+            } else {
+                PublishLateLocked(false);
+            }
+        } else if (context == 1 && f.strict && LatePublishEvery() != 0 && !ListMarksOn() &&
+                   order_place == 1 && first != 0 && s == &b_record_context->stream &&
+                   !b_record_context->hud_stream.list && !b_record_context->hud_black_stream.list &&
+                   AmdGpu::Liverpool::OnSecondRecorder() && ++late_list.seen % LatePublishEvery() == 0) {
+            // FEAT-SGT-079 (late publish test): this hand-over's list is held back. Its owner's
+            // mark stays where it is (the list still counts as open), so a later list of the
+            // first owner waits for it on the command thread.
+            LateList& l = late_list;
+            l.held = true;
+            l.passed = false;
+            l.ring = own;
+            l.start = start;
+            l.end = end;
+            l.list = list;
+            l.first = first;
+            l.last = last;
+            l.guess = guess;
+            f.late_state.fetch_add(1, std::memory_order_release);
+            AmdGpu::DrawPipe::SetLateListDue(
+                u64(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                        std::chrono::steady_clock::now().time_since_epoch())
+                        .count()) +
+                2'000'000);
+            ++order_published;
+            return;
+        }
+        PushMerged(context, own, start, end, list, first, last, guess);
         // The list is in the queue: this owner's mark may move again (unless it has another
         // list open).
         const Stream& open = context ? b_record_context->stream : main_record_context.stream;
@@ -416,6 +445,61 @@ void NativeRenderer::PublishOrdered(CommandRing* own, u64 start, u64 end,
     chunk.state.store(1, std::memory_order_release);
     ++order_next;
     ++order_published;
+}
+
+void NativeRenderer::PushMerged(u32 context, CommandRing* own, u64 start, u64 end,
+                                const vk::CommandBuffer* list, u64 first, u64 last, u64 guess) {
+    using Follow = Scheduler::MergeFollow;
+    Follow& f = merge_follow;
+    Follow::Queue& q = f.queue[context];
+    const u64 at = q.head.load(std::memory_order_relaxed);
+    if (at - q.tail.load(std::memory_order_acquire) >= Follow::Size) {
+        ++order_full;
+        while (at - q.tail.load(std::memory_order_acquire) >= Follow::Size) {
+            std::this_thread::yield();
+        }
+    }
+    Follow::Entry& entry = q.table[at & (Follow::Size - 1)];
+    entry.ring = own;
+    entry.start = start;
+    entry.end = end;
+    entry.list = list;
+    entry.first = first;
+    entry.last = last;
+    entry.key = std::max(first, merge_prev_key[context]);
+    merge_prev_key[context] = entry.key;
+    entry.need = AmdGpu::DrawPipe::OwnerJobsBefore(1 - context, first);
+    entry.seq = merge_seq++;
+    entry.guess = guess;
+    q.head.store(at + 1, std::memory_order_release);
+}
+
+u32 NativeRenderer::LatePublishEvery() {
+    static const u32 every = [] {
+        const char* env = std::getenv("SHADGT_RECORDER_B_LATE_PUBLISH");
+        return env ? u32(std::strtoul(env, nullptr, 10)) : 0u;
+    }();
+    return every;
+}
+
+void NativeRenderer::PublishLateLocked(bool closing) {
+    LateList& l = late_list;
+    if (!l.held) {
+        return;
+    }
+    // FEAT-SGT-079 (late publish test): its place in publish order is now, after any list
+    // the first owner published meanwhile; then the second owner's mark may move.
+    l.held = false;
+    PushMerged(1, l.ring, l.start, l.end, l.list, l.first, l.last, l.guess);
+    AmdGpu::DrawPipe::SetOwnerListOpen(1, b_record_context->stream.list != nullptr);
+    merge_follow.late_state.fetch_add(1, std::memory_order_release);
+    AmdGpu::DrawPipe::SetLateListDue(0);
+    ++(closing ? l.early : l.published);
+}
+
+void NativeRenderer::PublishLateList() {
+    std::scoped_lock lock{order_mutex};
+    PublishLateLocked(false);
 }
 
 void NativeRenderer::NoteClosePosition(u32 trigger, u64 head0, u64 head1) {
@@ -471,6 +555,8 @@ void NativeRenderer::NoteClosePosition(u32 trigger, u64 head0, u64 head1) {
 
 void NativeRenderer::CloseOrderedRun(u32 trigger) {
     std::scoped_lock lock{order_mutex};
+    // FEAT-SGT-079 (late publish test): a held list is in the run it would have been in.
+    PublishLateLocked(true);
     if (!order_run_open) {
         return;
     }
@@ -602,7 +688,8 @@ void NativeRenderer::ExecuteList(const CmdBuf& list, const Stream* s) {
                                             "queue changed while it was read {} times; {} lists whose first job "
                                             "is before the last job already run; it waited {} times with both "
                                             "queues empty; waited for the next job's list {} times, timed "
-                                            "out {}",
+                                            "out {}; published late {} lists, flushed early by a closing "
+                                            "path {}",
                                             f.picks.exchange(0, std::memory_order_relaxed),
                                             f.fallback[0].exchange(0, std::memory_order_relaxed),
                                             f.fallback[1].exchange(0, std::memory_order_relaxed),
@@ -612,7 +699,9 @@ void NativeRenderer::ExecuteList(const CmdBuf& list, const Stream* s) {
                                             f.back.exchange(0, std::memory_order_relaxed),
                                             f.waits.exchange(0, std::memory_order_relaxed),
                                             f.follow_waits.exchange(0, std::memory_order_relaxed),
-                                            f.follow_timeouts.exchange(0, std::memory_order_relaxed));
+                                            f.follow_timeouts.exchange(0, std::memory_order_relaxed),
+                                            std::exchange(late_list.published, 0),
+                                            std::exchange(late_list.early, 0));
                             }
                             MergeShadow& m = order_merge;
                             LOG_WARNING(Render_Vulkan,
@@ -743,6 +832,9 @@ void NativeRenderer::ExecuteList(const CmdBuf& list, const Stream* s) {
     }
     own_ring_bypassed += a_ring != nullptr;
     if (MergeFollowOn()) { // a list that goes straight to the main ring is not open any more
+        if (merge_follow.late_state.load(std::memory_order_relaxed) & 1) {
+            CloseOrderedRun(); // FEAT-SGT-079 (late publish test): the held list first, as its emit would
+        }
         AmdGpu::DrawPipe::SetOwnerListOpen(ContextIndex() != 0, false);
     }
     r.scheduler.CommandBuffer().executeCommands(list);

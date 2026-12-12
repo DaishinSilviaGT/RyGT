@@ -2337,6 +2337,30 @@ private:
     Scheduler::MergeFollow merge_follow;
     u64 merge_run = 0, merge_seq = 0; ///< under order_mutex
     std::array<u64, 2> merge_prev_key{};
+    /// FEAT-SGT-079 (SHADGT_RECORDER_B_LATE_PUBLISH=<n>, test, with SHADGT_RECORDER_B_FOLLOW=1):
+    /// every n-th list the second thread ends at its hand-over is held back, its mark with it,
+    /// so the first owner's next list reaches the command thread first. It is published by the
+    /// second thread when due (2 ms) or at its next work, before any other list of its context,
+    /// before a second list of the first owner, and before a run is closed (so it runs in the
+    /// same run and submit as it would have). All under order_mutex.
+    struct LateList {
+        bool held = false;
+        bool passed = false; ///< the first owner published a list after it
+        CommandRing* ring = nullptr;
+        u64 start = 0, end = 0;
+        const vk::CommandBuffer* list = nullptr;
+        u64 first = 0, last = 0, guess = 0;
+        u64 seen = 0;                ///< hand-over lists that could have been held
+        u64 published = 0, early = 0; ///< held lists published late, and by a closing path
+    } late_list;
+    static u32 LatePublishEvery();
+    /// Under order_mutex: pushes a list onto its context's queue for the command thread.
+    void PushMerged(u32 context, CommandRing* own, u64 start, u64 end, const vk::CommandBuffer* list,
+                    u64 first, u64 last, u64 guess);
+    /// Under order_mutex: publishes the held list, if any (closing: counted as early).
+    void PublishLateLocked(bool closing);
+    /// The second thread: publishes the list it holds back (when due, or at its next work).
+    void PublishLateList();
     void StampJob(Stream& s);
     u64 own_ring_chunks[2] = {}; ///< chunks handed to the main ring, by context
     u64 own_ring_largest[2] = {}; ///< the largest chunk in bytes, by context

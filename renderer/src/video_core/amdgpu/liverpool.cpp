@@ -543,6 +543,19 @@ void Liverpool::StartDrawPipe() {
                 u32 spins = 0;
                 u32 state;
                 while ((state = s.state.load(std::memory_order_acquire)) != 1 && state != 3) {
+                    // FEAT-SGT-079 (SHADGT_RECORDER_B_LATE_PUBLISH, test): a list this thread
+                    // held back is published when due; it does not sleep while one is held.
+                    if (const u64 due = DrawPipe::LateListDue(); due != 0) {
+                        const u64 now = u64(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                                std::chrono::steady_clock::now().time_since_epoch())
+                                                .count());
+                        if (now >= due) {
+                            rasterizer->PublishLateList();
+                        } else {
+                            std::this_thread::yield();
+                        }
+                        continue;
+                    }
                     if (++spins < 20000) {
                         _mm_pause();
                     } else {
@@ -550,6 +563,9 @@ void Liverpool::StartDrawPipe() {
                     }
                 }
                 if (state == 3) return;
+                if (DrawPipe::LateListDue() != 0) {
+                    rasterizer->PublishLateList(); // FEAT-SGT-079 (late publish test): before its next work
+                }
                 try {
                     (*s.work)();
                 } catch (...) {

@@ -278,6 +278,10 @@ void Rasterizer::LeaveToOwner(bool second) {
     if (native) native->LeaveToOwner(second);
 }
 
+void Rasterizer::PublishLateList() {
+    if (native) native->PublishLateList();
+}
+
 bool Rasterizer::SecondContextCurrent() const {
     return native && native->SecondContextCurrent();
 }

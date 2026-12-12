@@ -534,6 +534,10 @@ public:
         bool strict = false;
         static constexpr u64 FollowWaitNs = 50'000'000; ///< 50 ms
         std::atomic<u64> follow_waits{0}, follow_timeouts{0};
+        /// FEAT-SGT-079 (SHADGT_RECORDER_B_LATE_PUBLISH, test): up one when the second owner holds
+        /// a list back and again when it is published (odd while one is held). A wait does not
+        /// time out while one is held, nor on heads read before the last one was published.
+        std::atomic<u64> late_state{0};
         /// Strict only (command thread): lists run before `consumed`, the lowest seq not run.
         std::vector<u64> ran_ahead;
         /// SHADGT_RECORDER_B_MARKS=2: which submit carried each list of a context (its lists

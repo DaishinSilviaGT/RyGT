@@ -233,6 +233,7 @@ public:
     /// FEAT-SGT-079: whether the second record context can take the next draw now.
     bool SecondRecorderMayTake();
     void LeaveToOwner(bool second);   ///< FEAT-SGT-079
+    void PublishLateList();           ///< FEAT-SGT-079 (late publish test)
     bool SecondContextCurrent() const; ///< FEAT-SGT-079
     void UseSecondRecorderStages() {
         t_recorder_stages = &second_recorder_stages;

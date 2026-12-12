@@ -205,6 +205,9 @@ void Scheduler::ReplayMerged(MergeFollow& m, u64 run) {
     bool waiting = false; // FEAT-SGT-079 (strict): this pick waits for the other owner's list
     std::chrono::steady_clock::time_point wait_from{};
     for (;;) {
+        // FEAT-SGT-079 (late publish test): read before the heads, so a held list published
+        // since is in them or shows as a change below.
+        const u64 late = m.late_state.load(std::memory_order_acquire);
         // The heads first, then whether the run is closed: lists seen before an open run's
         // close are this run's. A closed run ends at the heads its closer noted.
         std::array<u64, 2> head{m.queue[0].head.load(std::memory_order_acquire),
@@ -272,7 +275,8 @@ void Scheduler::ReplayMerged(MergeFollow& m, u64 run) {
                 m.follow_waits.fetch_add(1, std::memory_order_relaxed);
             }
             if (u64(std::chrono::duration_cast<std::chrono::nanoseconds>(now - wait_from).count()) <
-                MergeFollow::FollowWaitNs) {
+                    MergeFollow::FollowWaitNs ||
+                (late & 1) != 0 || m.late_state.load(std::memory_order_acquire) != late) {
                 if (++spins < 4096) {
                     _mm_pause();
                 } else {

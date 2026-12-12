@@ -213,6 +213,14 @@ public:
                                     std::memory_order_release);
         }
     }
+    /// FEAT-SGT-079 (SHADGT_RECORDER_B_LATE_PUBLISH, test): when the list the second thread
+    /// holds back is due (steady clock, ns); 0 while none is held.
+    static u64 LateListDue() noexcept {
+        return late_list_due.load(std::memory_order_acquire);
+    }
+    static void SetLateListDue(u64 due) noexcept {
+        late_list_due.store(due, std::memory_order_release);
+    }
     static u64 TakeOwnerJobsKept() noexcept {
         return jobs_kept.exchange(0, std::memory_order_relaxed);
     }
@@ -368,6 +376,7 @@ private:
     static inline std::atomic<u64> jobs_taken{0};
     static inline std::array<std::atomic<bool>, 2> owner_open{};
     static inline std::array<std::atomic<u64>, 2> owner_mark{};
+    static inline std::atomic<u64> late_list_due{0}; // FEAT-SGT-079
     u64 push_second_jobs = 0; ///< command thread: second owner's jobs queued so far
     u64 push_chunk = 0;       ///< command thread
     bool push_second = false; ///< command thread: the last job queued was the second owner's
