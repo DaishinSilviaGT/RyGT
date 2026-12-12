@@ -285,6 +285,10 @@ void Scheduler::ReplayMerged(MergeFollow& m, u64 run) {
         ReplayChunk(*chosen->ring, chosen->start, chosen->end);
         sessions.back().primary.executeCommands(*chosen->list);
         ++m.consumed;
+        if (m.stamps[pick].signal) {
+            m.stamps[pick].executed = tail[pick] + 1;
+            m.pending_guess.push_back(chosen->guess);
+        }
         m.queue[pick].tail.store(tail[pick] + 1, std::memory_order_release);
     }
 }
@@ -758,6 +762,9 @@ u64 Scheduler::SubmitExecution(SubmitInfo& info) {
 }
 
 void Scheduler::SubmitSessions(SubmitInfo& info, u64 signal_value) {
+    if (follow_stamps) { // FEAT-SGT-079: the lists run since the last submit go with this one
+        follow_stamps->Stamp(signal_value);
+    }
     boost::container::small_vector<vk::CommandBuffer, 4> cmd_buffers;
     for (const auto& session : sessions) {
         if (session.upload) {

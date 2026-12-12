@@ -4071,7 +4071,8 @@ void NativeRenderer::RecordDraw(bool is_indexed, u32 index_offset, const Indirec
                 // PERF-GTS-398: the packet points at the prepared draw, which is kept until the
                 // list's passes have been recorded (Splice).
                 prepared->late_dead_seq=long_sets.dead_count;
-                prepared->late_retire_tick=r.scheduler.CurrentTick()+1;
+                NoteMark(4, r.scheduler.CurrentTick()+1);
+                prepared->late_retire_tick=ListMark(r.scheduler.CurrentTick()+1); // taken here, carried
                 captured.late_bind=&NativeRenderer::BindLateThunk;captured.late_owner=this;captured.late_prepared=prepared;
                 late_bound_prepared.push_back(prepared);give_back.p=nullptr;
             }

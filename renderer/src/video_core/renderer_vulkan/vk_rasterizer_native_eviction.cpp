@@ -384,7 +384,7 @@ void NativeRenderer::EvictImages() {
     const u64 tick = r.scheduler.CurrentTick();
     {
         const u64 done = r.scheduler.GetWorkSemaphore()->KnownGpuTick();
-        while (!retired_views.empty() && retired_views.front().first <= done) {
+        while (!retired_views.empty() && MarkFree(retired_views.front().first, done)) {
             Native::DeadHandles::Note(
                 static_cast<VkImageView>(*retired_views.front().second)); // PERF-GTS-375
             retired_views.pop_front();
@@ -655,7 +655,8 @@ void NativeRenderer::EvictImages() {
         for (auto& [key, pool] : recycle_pool) {
             for (auto& free : pool) {
                 for (auto& record : free.records) {
-                    retired_views.emplace_back(tick, std::move(record.view));
+                    retired_views.emplace_back(ListMark(tick), std::move(record.view));
+                    NoteMark(6, tick);
                 }
                 if (free.image) recycle_keys.erase(free.image->NativeHandle());
                 ++dropped;
@@ -796,13 +797,15 @@ void NativeRenderer::EvictImages() {
                 } else {
                     if (key != recycle_keys.end()) recycle_keys.erase(key);
                     for (auto& record : waiting) {
-                        retired_views.emplace_back(tick, std::move(record.view));
+                        retired_views.emplace_back(ListMark(tick), std::move(record.view));
+                    NoteMark(6, tick);
                     }
                 }
             }
             if (const auto it = views.find(&entry); !pooled && it != views.end()) {
                 for (auto& record : it->second) {
-                    retired_views.emplace_back(tick, std::move(record.view));
+                    retired_views.emplace_back(ListMark(tick), std::move(record.view));
+                    NoteMark(6, tick);
                 }
                 views.erase(it);
             }

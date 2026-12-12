@@ -509,6 +509,7 @@ public:
             u64 start = 0, end = 0;
             const vk::CommandBuffer* list = nullptr;
             u64 key = 0, need = 0, seq = 0, first = 0, last = 0;
+            u64 guess = 0; ///< the submit the publishing thread expects to carry the list
         };
         struct Queue {
             std::unique_ptr<Entry[]> table;
@@ -526,7 +527,40 @@ public:
         u64 consumed = 0, last_job = 0; ///< command thread
         std::atomic<u64> picks{0}, waits{0}, rereads{0}, back{0};
         std::array<std::atomic<u64>, 4> fallback{}; ///< not ready, not next, same key, no number
+        /// SHADGT_RECORDER_B_MARKS=2: which submit carried each list of a context (its lists
+        /// counted from 1 in the order it published them), noted by the command thread when it
+        /// makes the submit. Only the last StampSize are kept; signals only go up.
+        static constexpr u64 StampSize = 4096;
+        struct Stamps {
+            std::unique_ptr<std::atomic<u64>[]> signal;
+            std::atomic<u64> stamped{0}; ///< lists whose submit is known
+            u64 executed = 0;            ///< lists run (the command thread)
+        };
+        std::array<Stamps, 2> stamps;
+        std::vector<u64> pending_guess; ///< command thread
+        std::atomic<u64> guess_same{0}, guess_later{0}, guess_earlier{0};
+        void Stamp(u64 signal) {
+            for (Stamps& s : stamps) {
+                u64 n = s.stamped.load(std::memory_order_relaxed);
+                if (!s.signal || n == s.executed) {
+                    continue;
+                }
+                if (s.executed - n > StampSize) {
+                    n = s.executed - StampSize;
+                }
+                for (++n; n <= s.executed; ++n) {
+                    s.signal[n & (StampSize - 1)].store(signal, std::memory_order_relaxed);
+                }
+                s.stamped.store(s.executed, std::memory_order_release);
+            }
+            for (const u64 guess : pending_guess) {
+                (guess == signal ? guess_same : guess < signal ? guess_later : guess_earlier)
+                    .fetch_add(1, std::memory_order_relaxed);
+            }
+            pending_guess.clear();
+        }
     };
+    MergeFollow* follow_stamps = nullptr; ///< set once, before the first list is published
     void ReplayMerged(MergeFollow& m, u64 run);
     /// FEAT-SGT-079: called before a thread waits for the command thread to catch up: a run of
     /// ordered chunks ends first, or the command thread would go on waiting for the next chunk.

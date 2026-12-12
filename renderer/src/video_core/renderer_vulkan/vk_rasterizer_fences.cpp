@@ -259,7 +259,10 @@ bool Rasterizer::DeferFenceSignal(VAddr address, Common::UniqueFunction<void>&& 
 #endif
 #ifdef RYTY_GPU
     // FIX-SGT-266: the work's results reach guest memory before the game sees this fence.
-    if (native) native->QueueCpuWritebacks(scheduler.CurrentTick());
+    if (native) {
+        native->NoteMark(7, scheduler.CurrentTick());
+        native->QueueCpuWritebacks(scheduler.CurrentTick());
+    }
 #endif
     scheduler.DeferPriorityOperation(
         [this, address,

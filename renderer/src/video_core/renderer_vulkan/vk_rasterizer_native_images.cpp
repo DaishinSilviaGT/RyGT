@@ -567,6 +567,7 @@ void NativeRenderer::RecycleSamplers() {
     }
     const u64 epoch = sampler_epoch.load(std::memory_order_relaxed);
     const u64 tick = r.scheduler.CurrentTick() + 1;
+    NoteMark(5, tick);
     // SamplersAPass at most: the first pass of a session finds everything the table took to fill,
     // and this runs under the lock every sampler lookup takes. What is left keeps its old epoch
     // and goes with the next passes.
@@ -578,7 +579,7 @@ void NativeRenderer::RecycleSamplers() {
             // (PERF-GTS-375: the recorder takes the note before its next lookup).
             Native::DeadHandles::Note(static_cast<VkSampler>(it->second.sampler->Handle()));
             gone.push_back(&it->second);
-            retired_samplers.emplace_back(tick, std::move(it->second.sampler));
+            retired_samplers.emplace_back(ListMark(tick), std::move(it->second.sampler));
             it = samplers.erase(it);
         } else {
             ++it;
@@ -606,7 +607,7 @@ void NativeRenderer::DestroyRetiredSamplers() {
     // sampler_mutex held. SamplersAPass at most a call, as the drops.
     const u64 done = r.scheduler.GetWorkSemaphore()->KnownGpuTick();
     for (u32 n = 0; n < SamplersAPass && !retired_samplers.empty() &&
-                    retired_samplers.front().first <= done;
+                    MarkFree(retired_samplers.front().first, done);
          ++n) {
         retired_samplers.pop_front();
     }

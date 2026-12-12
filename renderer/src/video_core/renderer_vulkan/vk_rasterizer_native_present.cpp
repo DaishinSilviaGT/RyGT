@@ -28,6 +28,10 @@ void NativeRenderer::StampJob(Stream& s) {
         }
     }
     if (!s.list) {
+        if (MarksOn() && &s == &Ctx().stream) {
+            marks.open_tick[current_context != &main_record_context].store(
+                r.scheduler.CurrentTick(), std::memory_order_relaxed);
+        }
         if (MergeFollowOn()) { // this thread's list is open: its mark stays where it is
             AmdGpu::DrawPipe::SetOwnerListOpen(current_context != &main_record_context, true);
         }
@@ -44,6 +48,136 @@ void NativeRenderer::StampJob(Stream& s) {
     if (number > order_highest_job.load(std::memory_order_relaxed)) {
         order_highest_job.store(number, std::memory_order_relaxed);
     }
+}
+
+u64 NativeRenderer::ListMark(u64 tick) {
+    Scheduler::MergeFollow& f = merge_follow;
+    if (!ListMarksOn() || !f.stamps[0].signal) {
+        return tick;
+    }
+    std::array<u64, 2> need{};
+    for (u32 context = 0; context < 2; ++context) {
+        const RecordContext* ctx = context == 0 ? &main_record_context
+                                   : b_record_context ? &*b_record_context : nullptr;
+        if (!ctx) {
+            continue;
+        }
+        // What it has published, then what it has open: a list begun after this cannot bind
+        // the object.
+        const u64 published = f.queue[context].head.load(std::memory_order_acquire);
+        const u64 open = u64(bool(ctx->stream.list)) + u64(bool(ctx->hud_stream.list)) +
+                         u64(bool(ctx->hud_black_stream.list));
+        if (open != 0) {
+            need[context] = published + open;
+        }
+    }
+    ListMarks& k = list_marks;
+    if (need[0] == 0 && need[1] == 0) {
+        k.plain.fetch_add(1, std::memory_order_relaxed);
+        return tick;
+    }
+    std::scoped_lock lock{k.mutex};
+    const ListMarks::Entry& last = k.table[(k.next - 1) & (ListMarks::Size - 1)];
+    if (last.id == k.next - 1 && last.tick == tick && last.need == need) {
+        k.reused.fetch_add(1, std::memory_order_relaxed);
+        return ListMarkBit | last.id;
+    }
+    k.table[k.next & (ListMarks::Size - 1)] = {k.next, tick, need};
+    k.made.fetch_add(1, std::memory_order_relaxed);
+    return ListMarkBit | k.next++;
+}
+
+bool NativeRenderer::MarkFree(u64 mark, u64 done) {
+    if ((mark & ListMarkBit) == 0) {
+        return mark <= done;
+    }
+    ListMarks& k = list_marks;
+    const u64 id = mark & ~ListMarkBit;
+    u64 tick;
+    std::array<u64, 2> need;
+    {
+        std::scoped_lock lock{k.mutex};
+        const ListMarks::Entry& entry = k.table[id & (ListMarks::Size - 1)];
+        if (entry.id != id) {
+            // Its slot was taken again: free once the GPU has run everything submitted.
+            k.wraps.fetch_add(1, std::memory_order_relaxed);
+            return r.scheduler.CurrentTick() <= done + 1;
+        }
+        tick = entry.tick;
+        need = entry.need;
+    }
+    if (tick > done) {
+        return false;
+    }
+    for (u32 context = 0; context < 2; ++context) {
+        if (need[context] == 0) {
+            continue;
+        }
+        using Follow = Scheduler::MergeFollow;
+        Follow::Stamps& s = merge_follow.stamps[context];
+        const u64 stamped = s.stamped.load(std::memory_order_acquire);
+        if (stamped < need[context]) {
+            k.waits_stamp.fetch_add(1, std::memory_order_relaxed);
+            return false; // that list has not reached a submit yet
+        }
+        // Out of the table: a later list's submit (later, never earlier).
+        const u64 at = stamped - need[context] >= Follow::StampSize ? stamped : need[context];
+        if (s.signal[at & (Follow::StampSize - 1)].load(std::memory_order_relaxed) > done) {
+            k.waits_signal.fetch_add(1, std::memory_order_relaxed);
+            return false;
+        }
+    }
+    k.freed.fetch_add(1, std::memory_order_relaxed);
+    return true;
+}
+
+void NativeRenderer::NoteMarksAtPublish(const Stream& s) {
+    u32 context;
+    if (&s == &main_record_context.stream) {
+        context = 0;
+    } else if (b_record_context && &s == &b_record_context->stream) {
+        context = 1;
+    } else {
+        return;
+    }
+    // The submission that carries this list: the one being made, or the next one.
+    const u64 carried = ActiveSubmitSignal() ? ActiveSubmitSignal() : r.scheduler.CurrentTick();
+    MarkCheck& k = marks;
+    for (u32 site = 0; site < MarkCheck::Sites; ++site) {
+        const u64 low = k.low[context][site].exchange(0, std::memory_order_relaxed);
+        if (low == 0) {
+            continue;
+        }
+        (low < carried ? k.early : low == carried ? k.exact : k.slack)[site].fetch_add(
+            1, std::memory_order_relaxed);
+    }
+    if (const u64 open = k.open_tick[context].exchange(0, std::memory_order_relaxed); open != 0) {
+        k.crossed[std::min<u64>(carried > open ? carried - open : 0, 2)].fetch_add(
+            1, std::memory_order_relaxed);
+    }
+}
+
+void NativeRenderer::NoteMarksSubmit() {
+    const u64 signal = ActiveSubmitSignal();
+    MarkCheck& k = marks;
+    if (signal == 0 || signal == k.last_signal) {
+        return;
+    }
+    k.last_signal = signal;
+    if (AmdGpu::DrawPipe::JobNumber() == 0) {
+        ++k.submits_no_job[std::min<u32>(AmdGpu::DrawPipe::JobWhere(), 5)];
+        return;
+    }
+    const u64 chunk = AmdGpu::DrawPipe::JobChunk() + 1;
+    if (chunk != k.chunk) {
+        if (k.chunk != 0 && k.chunk_submits != 0) {
+            ++k.per_chunk[k.chunk_owner][std::min<u64>(k.chunk_submits, 3) - 1];
+        }
+        k.chunk = chunk;
+        k.chunk_owner = AmdGpu::DrawPipe::JobWork() == 2;
+        k.chunk_submits = 0;
+    }
+    ++k.chunk_submits;
 }
 
 void NativeRenderer::NoteFenceNumber(bool submits) {
@@ -177,6 +311,14 @@ void NativeRenderer::PublishOrdered(CommandRing* own, u64 start, u64 end,
             f.queue[0].table = std::make_unique<Follow::Entry[]>(Follow::Size);
             f.queue[1].table = std::make_unique<Follow::Entry[]>(Follow::Size);
             f.stops = std::make_unique<Follow::Stop[]>(Follow::Size);
+            if (ListMarksOn()) {
+                list_marks.table = std::make_unique<ListMarks::Entry[]>(ListMarks::Size);
+                f.stamps[1].signal = std::make_unique<std::atomic<u64>[]>(Follow::StampSize);
+                f.stamps[0].signal = std::make_unique<std::atomic<u64>[]>(Follow::StampSize);
+                r.scheduler.follow_stamps = &f;
+                LOG_WARNING(Render_Vulkan, "FEAT-SGT-079: free marks name each context's open lists; "
+                                           "the command thread notes the submit that carries each list");
+            }
             LOG_WARNING(Render_Vulkan, "FEAT-SGT-079: the command thread makes the order from the "
                                        "job numbers (two queues, one per context)");
         }
@@ -216,6 +358,7 @@ void NativeRenderer::PublishOrdered(CommandRing* own, u64 start, u64 end,
         merge_prev_key[context] = entry.key;
         entry.need = AmdGpu::DrawPipe::OwnerJobsBefore(1 - context, first);
         entry.seq = merge_seq++;
+        entry.guess = ActiveSubmitSignal() ? ActiveSubmitSignal() : r.scheduler.CurrentTick();
         q.head.store(at + 1, std::memory_order_release);
         // The list is in the queue: this owner's mark may move again (unless it has another
         // list open).
@@ -292,6 +435,9 @@ void NativeRenderer::CloseOrderedRun() {
 }
 
 void NativeRenderer::ExecuteList(const CmdBuf& list, const Stream* s) {
+    if (s && MarksOn()) {
+        NoteMarksAtPublish(*s);
+    }
     if (CommandRing* own = list.Ring(); own && (own == b_ring.get() || own == a_ring.get())) {
         // FEAT-SGT-079: a context's own ring up to here (the list's commands, its binds'
         // placeholders and its end) goes into the command order first.
@@ -410,6 +556,62 @@ void NativeRenderer::ExecuteList(const CmdBuf& list, const Stream* s) {
                                         m.cross_place[2], m.cross_place[0], m.no_job[1], m.no_job[2],
                                         m.no_job[3], m.no_job[4], m.no_job[5]);
                             own_leaves[0] = own_leaves[1] = own_refused = 0;
+                            if (MarksOn()) {
+                                MarkCheck& k = marks;
+                                static constexpr std::array<const char*, MarkCheck::Sites> names{
+                                    "ahead arena", "dropped sets", "set pools", "sets not stored",
+                                    "late-bound sets", "samplers", "image views", "fence writebacks"};
+                                std::string text;
+                                const auto take = [](std::atomic<u64>& v) {
+                                    return v.exchange(0, std::memory_order_relaxed);
+                                };
+                                for (u32 site = 0; site < MarkCheck::Sites; ++site) {
+                                    const u64 made = take(k.made[site]);
+                                    const u64 none = take(k.no_list[site]);
+                                    const u64 other = take(k.other_open[site]);
+                                    const u64 early = take(k.early[site]);
+                                    const u64 exact = take(k.exact[site]);
+                                    const u64 slack = take(k.slack[site]);
+                                    text += fmt::format("{}{}: {} made, {} with no list open, {} with the other "
+                                                        "context's list open; lists: {} too early, {} exact, {} "
+                                                        "one to spare",
+                                                        site ? " | " : "", names[site], made, none, other, early,
+                                                        exact, slack);
+                                }
+                                LOG_WARNING(Render_Vulkan, "FEAT-SGT-079 free marks in 10 s: {}", text);
+                                if (ListMarksOn()) {
+                                    Scheduler::MergeFollow& f = merge_follow;
+                                    ListMarks& lm = list_marks;
+                                    LOG_WARNING(Render_Vulkan,
+                                                "FEAT-SGT-079 list marks in 10 s: {} marks that name lists ({} "
+                                                "more shared one), {} made with no list open; freed {}; checks that "
+                                                "waited for a list to reach a submit {}, for that submit to finish "
+                                                "after the tick was done {}; table slots taken again {}; lists "
+                                                "published but not yet in a submit: first context {}, second {}; "
+                                                "lists the command thread ran in the submit the publisher expected "
+                                                "{}, in a later one {}, in an earlier one {}",
+                                                take(lm.made), take(lm.reused), take(lm.plain), take(lm.freed),
+                                                take(lm.waits_stamp), take(lm.waits_signal), take(lm.wraps),
+                                                f.queue[0].head.load(std::memory_order_relaxed) -
+                                                    f.stamps[0].stamped.load(std::memory_order_relaxed),
+                                                f.queue[1].head.load(std::memory_order_relaxed) -
+                                                    f.stamps[1].stamped.load(std::memory_order_relaxed),
+                                                take(f.guess_same), take(f.guess_later), take(f.guess_earlier));
+                                }
+                                std::scoped_lock marks_lock{mutex};
+                                LOG_WARNING(Render_Vulkan,
+                                            "FEAT-SGT-079 submits in 10 s: lists that saw 0 submits while open {}, "
+                                            "1 {}, more {}; chunks of the first owner with 1 submit {}, 2 {}, more "
+                                            "{}; of the second owner 1 {}, 2 {}, more {}; submits with no job: idle "
+                                            "hook {}, urgent {}, another thread {}, between jobs {}, command thread {}",
+                                            take(k.crossed[0]), take(k.crossed[1]), take(k.crossed[2]),
+                                            k.per_chunk[0][0], k.per_chunk[0][1], k.per_chunk[0][2],
+                                            k.per_chunk[1][0], k.per_chunk[1][1], k.per_chunk[1][2],
+                                            k.submits_no_job[1], k.submits_no_job[2], k.submits_no_job[3],
+                                            k.submits_no_job[4], k.submits_no_job[5]);
+                                k.per_chunk = {};
+                                k.submits_no_job = {};
+                            }
                             m.cross_place = {};
                             m.no_job = {};
                             m.picks = m.differs = m.ties = m.not_ready = m.stuck = m.overlaps = m.cross_thread = 0;
@@ -439,6 +641,9 @@ void NativeRenderer::ExecuteList(const CmdBuf& list, const Stream* s) {
 void NativeRenderer::Splice(std::source_location where) {
     Native::OrderedTiming::Scope ordered_timing{Native::OrderedTiming::Splice}; // DIAG-SGT-023
     std::scoped_lock lock{mutex};
+    if (MarksOn()) {
+        NoteMarksSubmit();
+    }
     AmdGpu::RecorderParts::Scope recorder_part{AmdGpu::RecorderParts::Part::Splices};
     Stream& s = Ctx().stream;
     if (!s.list) {

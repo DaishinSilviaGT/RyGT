@@ -2342,6 +2342,84 @@ private:
     u32 order_place = 0;            ///< where a list is being published from (count only)
     u64 own_leaves[2] = {};         ///< early leaves: [0] to the first owner, [1] to the second
     u64 own_refused = 0;
+    /// FEAT-SGT-079 (SHADGT_RECORDER_B_MARKS=1, counted only): a free mark is the submission
+    /// after which an object may be freed or written again. Each mark made on the record path
+    /// is compared with the submission that really carries the list that was open when it was
+    /// made.
+    static bool MarksOn() {
+        static const bool on = [] {
+            const char* env = std::getenv("SHADGT_RECORDER_B_MARKS");
+            return env && (env[0] == '1' || env[0] == '2');
+        }();
+        return on;
+    }
+    struct MarkCheck {
+        /// 0 ahead arena, 1 dropped sets, 2 set pools, 3 sets not stored, 4 late-bound sets,
+        /// 5 samplers, 6 image views, 7 writebacks queued at a fence
+        static constexpr u32 Sites = 8;
+        std::array<std::array<std::atomic<u64>, Sites>, 2> low{}; ///< lowest mark, per context's open list
+        std::array<std::atomic<u64>, Sites> made{}, no_list{}, other_open{}, early{}, exact{}, slack{};
+        std::array<std::atomic<u64>, 2> open_tick{};
+        std::array<std::atomic<u64>, 3> crossed{}; ///< submits while a list was open: 0, 1, more
+        // under `mutex` (Splice)
+        u64 last_signal = 0, chunk = 0, chunk_submits = 0;
+        u32 chunk_owner = 0;
+        std::array<std::array<u64, 3>, 2> per_chunk{}; ///< [owner][1, 2, more submits]
+        std::array<u64, 6> submits_no_job{};
+    };
+    MarkCheck marks;
+    void NoteMark(u32 site, u64 mark) {
+        if (!MarksOn()) {
+            return;
+        }
+        MarkCheck& k = marks;
+        k.made[site].fetch_add(1, std::memory_order_relaxed);
+        const u32 context = current_context != &main_record_context;
+        if (Ctx().stream.list) {
+            std::atomic<u64>& low = k.low[context][site];
+            u64 seen = low.load(std::memory_order_relaxed);
+            while ((seen == 0 || mark < seen) &&
+                   !low.compare_exchange_weak(seen, mark, std::memory_order_relaxed)) {
+            }
+        } else {
+            k.no_list[site].fetch_add(1, std::memory_order_relaxed);
+        }
+        const Stream* other = context ? &main_record_context.stream
+                              : b_record_context ? &b_record_context->stream : nullptr;
+        if (other && other->list) {
+            k.other_open[site].fetch_add(1, std::memory_order_relaxed);
+        }
+    }
+    void NoteMarksAtPublish(const Stream& s);
+    /// FEAT-SGT-079 (SHADGT_RECORDER_B_MARKS=2, with SHADGT_RECORDER_B_NUMBERS=2): a free mark
+    /// also names, per context, the last list that may use the object: the lists the context
+    /// has open when the mark is made. The object is free once the GPU has run the mark's tick
+    /// (as before) and the submits that really carried those lists, which the command thread
+    /// notes. Never earlier than the tick alone.
+    static bool ListMarksOn() {
+        static const bool on = [] {
+            const char* env = std::getenv("SHADGT_RECORDER_B_MARKS");
+            return env && env[0] == '2' && MergeFollowOn();
+        }();
+        return on;
+    }
+    static constexpr u64 ListMarkBit = u64{1} << 63;
+    struct ListMarks {
+        static constexpr u64 Size = u64{1} << 16;
+        struct Entry {
+            u64 id = 0, tick = 0;
+            std::array<u64, 2> need{};
+        };
+        std::unique_ptr<Entry[]> table;
+        std::mutex mutex;
+        u64 next = 1;
+        std::atomic<u64> made{0}, plain{0}, reused{0}, waits_stamp{0}, waits_signal{0}, wraps{0}, freed{0};
+    };
+    ListMarks list_marks;
+    /// Call it once the object cannot be bound by a list begun later.
+    u64 ListMark(u64 tick);
+    bool MarkFree(u64 mark, u64 done);
+    void NoteMarksSubmit();
     /// FEAT-SGT-079: runs an ended list in the command order; one recorded through the second
     /// context's ring has that ring replayed up to here first.
     void ExecuteList(const CmdBuf& list, const Stream* s = nullptr);

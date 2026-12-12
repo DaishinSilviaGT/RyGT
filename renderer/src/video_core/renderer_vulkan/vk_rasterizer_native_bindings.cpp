@@ -1526,6 +1526,7 @@ bool NativeRenderer::AheadCommit(u64 position, u32 size, vk::DescriptorBufferInf
     const u64 offset = position & (capacity - 1);
     // The list being recorded binds them: the segments wait for the GPU to run it.
     const u64 tick = r.scheduler.CurrentTick() + 1;
+    NoteMark(0, tick);
     const u64 mark = ((position / capacity) << AheadArena::TickBits) |
                      (tick & AheadArena::TickMask);
     const u64 first = offset >> AheadArena::SegmentBits;
@@ -1757,7 +1758,7 @@ vk::DescriptorSet NativeRenderer::MakeLongSet(vk::DescriptorSetLayout layout) {
     const u64 layout_key = u64(VkDescriptorSetLayout(layout));
     if (!long_sets.retired.empty()) {
         const u64 done = r.scheduler.GetWorkSemaphore()->KnownGpuTick();
-        while (!long_sets.retired.empty() && long_sets.retired.front().tick <= done) {
+        while (!long_sets.retired.empty() && MarkFree(long_sets.retired.front().tick, done)) {
             const auto& ready = long_sets.retired.front();
             long_sets.spare[ready.layout].push_back(ready.set);
             long_sets.retired.pop_front();
@@ -1853,6 +1854,7 @@ void NativeRenderer::DropLongSets(std::span<const u64> dead_handles) {
         long_sets.dead_ring[long_sets.dead_count++ % long_sets.dead_ring.size()] = handle; // PERF-GTS-398
         // The open list may have bound the set: it is written again only after the GPU ran it.
         const u64 tick = r.scheduler.CurrentTick() + 1;
+        NoteMark(1, tick);
         const bool had_sets = long_sets.users.Drop(handle, [&](u64 hash, u64 check) {
             vk::DescriptorSet set{};
             u64 layout = 0;
@@ -1866,7 +1868,7 @@ void NativeRenderer::DropLongSets(std::span<const u64> dead_handles) {
             if (layout == handle) {
                 ++long_sets.unused_sets; // its layout goes: no pipeline can use it again
             } else {
-                long_sets.retired.push_back({tick, layout, set});
+                long_sets.retired.push_back({ListMark(tick), layout, set}); // out of the table
             }
         });
         if (had_sets) long_sets.spare.erase(handle); // sets of a layout that goes
@@ -1876,6 +1878,7 @@ void NativeRenderer::DropLongSets(std::span<const u64> dead_handles) {
 void NativeRenderer::FlushLongSets() {
     // The open list may bind these sets: the pools are reset once the GPU ran it.
     const u64 tick = r.scheduler.CurrentTick() + 1;
+    NoteMark(2, tick);
     {
         std::scoped_lock chunk_lock{chunk_mutex};
         for (const auto pool : long_sets.pools) {
@@ -2490,7 +2493,8 @@ void NativeRenderer::PushBindingsWith(const Pipeline& pipeline, vk::PipelineBind
             }
             if (!StoreLongSet(key_hash, key_check, layout, set, handles)) {
                 // FIX-GTS-503: written again once the GPU ran this list.
-                long_sets.retired.push_back({r.scheduler.CurrentTick() + 1, layout_key, set});
+                long_sets.retired.push_back({ListMark(r.scheduler.CurrentTick() + 1), layout_key, set});
+                NoteMark(3, r.scheduler.CurrentTick() + 1);
             }
         } else if (cacheable) s.descriptor_sets.Store(key_hash, descriptor_key, set);
         sets[index] = set;
