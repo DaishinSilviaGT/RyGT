@@ -305,7 +305,7 @@ void NativeRenderer::RecorderBDeal(bool dispatch, const AmdGpu::Regs& regs) {
                           : (d.pass / 4) % 2 == 1;
         static const int tag_mode = [] {
             const char* env = std::getenv("SHADGT_RECORDER_B_TAG");
-            return env && (env[0] == '1' || env[0] == '2') ? env[0] - '0' : 0;
+            return env && env[0] >= '1' && env[0] <= '3' ? env[0] - '0' : 0;
         }();
         if (tag_mode != 0 && chunk != 0) { // the command thread's tag against this rule
             auto& t = chunk_tag_check;
@@ -316,13 +316,13 @@ void NativeRenderer::RecorderBDeal(bool dispatch, const AmdGpu::Regs& regs) {
                 // One job recorded in two parts (a draw recorded again for the game's own
                 // anti-aliasing): the tag is the job's, the deal counted it twice.
                 ++t.repeats;
-                if (tag_mode == 2) second = (tag & 2) != 0;
+                if (tag_mode >= 2) second = (tag & 2) != 0;
             } else {
                 ++t.compared;
                 t.kind += ((tag & 4) != 0) != dispatch;
                 t.place += (tag >> 8) != std::min<u32>(u32(d.index), 0xffffff);
                 t.owner += ((tag & 2) != 0) != second;
-                if (tag_mode == 2) second = (tag & 2) != 0;
+                if (tag_mode >= 2) second = (tag & 2) != 0;
             }
             t.last_tag = tag;
             const auto now = std::chrono::steady_clock::now();
@@ -333,7 +333,7 @@ void NativeRenderer::RecorderBDeal(bool dispatch, const AmdGpu::Regs& regs) {
                                 "pass differs {}, draw/dispatch differs {}; {} without a tag, {} second parts of "
                                 "one job{}",
                                 t.compared, t.owner, t.place, t.kind, t.untagged, t.repeats,
-                                tag_mode == 2 ? "; the deal follows the tag" : "");
+                                tag_mode >= 2 ? "; the deal follows the tag" : "");
                 }
                 t.reported = now;
                 t.compared = t.untagged = t.owner = t.place = t.kind = t.repeats = 0;

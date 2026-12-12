@@ -444,6 +444,24 @@ static bool DrawPipeRequested() {
     return requested;
 }
 
+void Liverpool::SecondRecorder::Run(Common::UniqueFunction<void>& job) {
+    work = &job;
+    state.store(1, std::memory_order_release);
+    state.notify_all();
+    u32 spins = 0;
+    while (state.load(std::memory_order_acquire) != 2) {
+        if (++spins < 20000) {
+            _mm_pause();
+        } else {
+            state.wait(1, std::memory_order_acquire);
+        }
+    }
+    state.store(0, std::memory_order_release);
+    if (failed) {
+        std::rethrow_exception(std::exchange(failed, nullptr));
+    }
+}
+
 void Liverpool::StartDrawPipe() {
     recorder = std::make_unique<RecorderState>();
     recorder->regs = regs;
@@ -459,14 +477,15 @@ void Liverpool::StartDrawPipe() {
         LOG_WARNING(Render, "FEAT-SGT-079: the second record context reads its own copy of the "
                             "draw registers{}", recorder_b_check ? ", compared every 256 jobs" : "");
     }
-    if (const char* env = std::getenv("SHADGT_RECORDER_B_TAG"); env && (env[0] == '1' || env[0] == '2')) {
+    if (const char* env = std::getenv("SHADGT_RECORDER_B_TAG"); env && env[0] >= '1' && env[0] <= '3') {
         const char* chunk = std::getenv("SHADGT_RECORDER_B_CHUNK");
         chunk_tag_size = chunk ? u32(std::strtoul(chunk, nullptr, 10)) : 0;
         chunk_tag_mode = chunk_tag_size != 0 ? u32(env[0] - '0') : 0;
         if (chunk_tag_mode) {
             LOG_WARNING(Render, "FEAT-SGT-079: the command thread tags each draw with its chunk "
                                 "(chunks of {} draws){}", chunk_tag_size,
-                        chunk_tag_mode == 2 ? "; the recorder follows the tag" : "; compared only");
+                        chunk_tag_mode == 3 ? "; the second owner's draws are recorded on a second thread, in turn"
+                        : chunk_tag_mode == 2 ? "; the recorder follows the tag" : "; compared only");
         }
     }
     regs_dirty = {};
@@ -500,6 +519,41 @@ void Liverpool::StartDrawPipe() {
 #endif
         }
     });
+    if (chunk_tag_mode == 3) { // FEAT-SGT-079
+        second_recorder = std::make_unique<SecondRecorder>();
+        second_recorder->thread = std::jthread{[this](std::stop_token) {
+            Common::SetCurrentThreadName("shadGT:GpuRecorderB");
+            VideoCore::BufferCache::MarkRecorderThread();
+            Common::SamplingProfiler::RegisterCurrentThread("GpuRecorderB");
+            Common::GuestClock::MarkGpuCommandThread();
+            recorder_state = recorder.get();
+            auto& s = *second_recorder;
+            s.id.store(std::this_thread::get_id(), std::memory_order_release);
+            for (;;) {
+                u32 spins = 0;
+                u32 state;
+                while ((state = s.state.load(std::memory_order_acquire)) != 1 && state != 3) {
+                    if (++spins < 20000) {
+                        _mm_pause();
+                    } else {
+                        s.state.wait(state, std::memory_order_acquire);
+                    }
+                }
+                if (state == 3) return;
+                try {
+                    (*s.work)();
+                } catch (...) {
+                    s.failed = std::current_exception();
+                }
+                s.state.store(2, std::memory_order_release);
+                s.state.notify_all();
+            }
+        }};
+        while (second_recorder->id.load(std::memory_order_acquire) == std::thread::id{}) {
+            std::this_thread::yield();
+        }
+        draw_pipe->SetSecondRecorder(second_recorder->id.load(std::memory_order_acquire));
+    }
     pipe_report_start = std::chrono::steady_clock::now();
     pipelined.store(true, std::memory_order_release);
     // PERF-063: SHADGT_EARLY_FENCES=1 signals graphics fences at decode when the work before
@@ -1123,20 +1177,43 @@ void Liverpool::RecordDraw(Common::UniqueFunction<void>&& draw, bool compute, bo
                 }
             }
         }
-        rasterizer->SetSelectedPipeline(sel.get());
-        rasterizer->SetDrawEpoch(sel && !indirect_selected ? decode_epoch : 0);
-        rasterizer->SetReadCapture(capture.get());
-        rasterizer->SetBufferPlan(staged ? &staged->plan : nullptr);
-        t_chunk_tag = chunk_tag; // FEAT-SGT-079
-        draw();
-        t_chunk_tag = 0;
+        // The draw's epoch and read capture are per thread: set on the thread that records.
+        const auto record = [&] {
+            rasterizer->SetSelectedPipeline(sel.get());
+            rasterizer->SetDrawEpoch(sel && !indirect_selected ? decode_epoch : 0);
+            rasterizer->SetReadCapture(capture.get());
+            rasterizer->SetBufferPlan(staged ? &staged->plan : nullptr);
+            t_chunk_tag = chunk_tag; // FEAT-SGT-079
+            SCOPE_EXIT {
+                t_chunk_tag = 0;
+                rasterizer->SetBufferPlan(nullptr);
+                rasterizer->SetReadCapture(nullptr);
+                rasterizer->SetDrawEpoch(0);
+                rasterizer->SetSelectedPipeline(nullptr);
+            };
+            draw();
+        };
+        if (second_recorder && (chunk_tag & 2) != 0) { // FEAT-SGT-079: on the second thread, in turn
+            Common::UniqueFunction<void> on_second{[&] { record(); }};
+            second_recorder->Run(on_second);
+            ++second_recorder_jobs;
+        } else {
+            record();
+        }
+        if (second_recorder) {
+            const auto now = std::chrono::steady_clock::now();
+            if (now - second_recorder_reported >= std::chrono::seconds{10}) {
+                if (second_recorder_reported != std::chrono::steady_clock::time_point{}) {
+                    LOG_WARNING(Render, "FEAT-SGT-079 second thread in 10 s: {} draws recorded on it",
+                                second_recorder_jobs);
+                }
+                second_recorder_reported = now;
+                second_recorder_jobs = 0;
+            }
+        }
 #ifndef NDEBUG
         if (trace_id) GeometryTrace::Record("recorder_end", trace_id);
 #endif
-        rasterizer->SetBufferPlan(nullptr);
-        rasterizer->SetReadCapture(nullptr);
-        rasterizer->SetDrawEpoch(0);
-        rasterizer->SetSelectedPipeline(nullptr);
         delta_recycler.Give(std::move(delta));
         if (sel) {
             rasterizer->RecycleSelectedPipeline(std::move(sel));
@@ -1528,7 +1605,9 @@ bool Liverpool::WritesLiveCommands(VAddr address, u64 size) const {
 }
 
 bool Liverpool::IsGpuThread(std::thread::id id) const {
-    return id == gpu_id || (Pipelined() && id == draw_pipe->RecorderThreadId());
+    return id == gpu_id ||
+           (Pipelined() && (id == draw_pipe->RecorderThreadId() || // FEAT-SGT-079: or the second recorder
+                            (second_recorder && id == second_recorder->id.load(std::memory_order_acquire))));
 }
 
 #ifdef __linux__

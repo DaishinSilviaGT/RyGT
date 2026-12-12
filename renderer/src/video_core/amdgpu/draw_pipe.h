@@ -184,7 +184,13 @@ public:
     }
 
     bool OnRecorderThread() const {
-        return std::this_thread::get_id() == recorder_id.load(std::memory_order_acquire);
+        const auto id = std::this_thread::get_id();
+        return id == recorder_id.load(std::memory_order_acquire) ||
+               id == second_recorder_id.load(std::memory_order_acquire);
+    }
+    /// FEAT-SGT-079: a second thread that records jobs for the recorder, in turn with it.
+    void SetSecondRecorder(std::thread::id id) {
+        second_recorder_id.store(id, std::memory_order_release);
     }
 
     std::thread::id RecorderThreadId() const {
@@ -278,6 +284,7 @@ private:
     bool recorder_waiting{};
     const size_t max_pending;
     std::atomic<std::thread::id> recorder_id{};
+    std::atomic<std::thread::id> second_recorder_id{}; // FEAT-SGT-079
     std::function<void()> thread_init;
     const std::function<void()> idle_hook; // D5
     Stats stats{};

@@ -435,6 +435,24 @@ private:
     u64 chunk_tag_key = 0;   ///< command thread: the pass of the last job queued
     u32 chunk_tag_index = 0; ///< command thread: that job's place in its pass
     static inline thread_local u32 t_chunk_tag = 0;
+    /// FEAT-SGT-079 (SHADGT_RECORDER_B_TAG=3): a second thread that records the second owner's
+    /// draws. The recorder hands it one job at a time and waits, so nothing runs at the same
+    /// time yet: this shows what depends on which thread records.
+    struct SecondRecorder {
+        std::atomic<u32> state{0}; ///< 0 idle, 1 work handed over, 2 done, 3 stop
+        Common::UniqueFunction<void>* work = nullptr;
+        std::atomic<std::thread::id> id{};
+        std::exception_ptr failed; ///< what the job threw, rethrown by Run
+        std::jthread thread;
+        void Run(Common::UniqueFunction<void>& job);
+        ~SecondRecorder() {
+            state.store(3, std::memory_order_release);
+            state.notify_all();
+        }
+    };
+    std::unique_ptr<SecondRecorder> second_recorder;
+    u64 second_recorder_jobs = 0;
+    std::chrono::steady_clock::time_point second_recorder_reported{};
 
 public:
     /// FEAT-SGT-079: the tag of the job the calling thread is running: 0 none; else bit 0 set,
