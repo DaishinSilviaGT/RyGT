@@ -781,6 +781,7 @@ void NativeRenderer::RecordDraw(bool is_indexed, u32 index_offset, const Indirec
             }
         }
     } stream_unwind_guard{*this};
+    TurnWork turn_work{*this}; // FEAT-SGT-079
     RecorderBDeal(false, r.liverpool->DrawRegs()); // FEAT-SGT-079
     r.liverpool->SelectRecorderCopy(ContextIndex() != 0);
     if (ParallelRecordingRequested() && !parallel_sidecar_init_failed.load(std::memory_order_relaxed) && RytyGtsInRace() && !r.instance.IsIntel() && !FindParallelRuntime(this)) {

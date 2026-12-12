@@ -1111,6 +1111,33 @@ private:
             m.unlock();
         }
     };
+    /// FEAT-SGT-079 (SHADGT_RECORDER_B_STOP=1): the stop rule. A recorder is "in a work" from
+    /// the work's start to its end. One that is about to change the region or mirror maps, or
+    /// to evict pictures, asks for a stop first, before it takes any lock: it waits until the
+    /// other recorder is not in a work, and that one parks at its next work's start until the
+    /// change is done. So no memo's generation compare and the read after it can straddle a free.
+    /// While the two record in turn the other is never in a work: nothing waits.
+    std::array<std::atomic<u32>, 2> turn_in_work{};
+    std::array<std::atomic<u32>, 2> turn_stop_from{};
+    std::atomic<u64> stop_requests{0}, stop_waits{0}, stop_collisions{0}, stop_gave_up{0},
+        stop_parks{0};
+    static inline thread_local u32 t_stop_depth = 0;
+    static inline thread_local u32 t_work_depth = 0;
+    static bool StopRuleOn();
+    struct TurnWork {
+        NativeRenderer& n;
+        bool on;
+        u32 me = 0;
+        explicit TurnWork(NativeRenderer& renderer);
+        ~TurnWork();
+    };
+    struct TurnStop {
+        NativeRenderer& n;
+        bool on;
+        u32 me = 0;
+        explicit TurnStop(NativeRenderer& renderer);
+        ~TurnStop();
+    };
     CountedMutex mirror_queue_mutex;   ///< mirror_candidates and pending_mirrors
     CountedMutex stencil_owners_mutex; ///< stencil_owners
     std::chrono::steady_clock::time_point locks_reported{};

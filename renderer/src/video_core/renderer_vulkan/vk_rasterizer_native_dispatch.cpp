@@ -618,6 +618,7 @@ void NativeRenderer::DispatchDirect() {
     YieldToMappingChanges(); // PERF-GTS-368
     std::scoped_lock lock{mutex};
     AmdGpu::RecorderParts::Scope recorder_part{AmdGpu::RecorderParts::Part::Dispatches};
+    TurnWork turn_work{*this}; // FEAT-SGT-079
     RecorderBDeal(true, r.liverpool->DrawRegs()); // FEAT-SGT-079
     r.liverpool->SelectRecorderCopy(ContextIndex() != 0);
 #if !defined(NDEBUG)
@@ -1104,6 +1105,7 @@ void NativeRenderer::DispatchIndirect(VAddr address, u32 offset, u32 size) {
 #endif
     if(SceneTrace::Id())r.FrameDumpEvent(fmt::format("scene-pass id={} kind=dispatch-indirect arguments={:#x}+{} bytes={}",SceneTrace::Id(),address,offset,size));
     AmdGpu::RecorderParts::Scope recorder_part{AmdGpu::RecorderParts::Part::Dispatches};
+    TurnWork turn_work{*this}; // FEAT-SGT-079
     RecorderBDeal(true, r.liverpool->DrawRegs()); // FEAT-SGT-079
     r.liverpool->SelectRecorderCopy(ContextIndex() != 0);
 #if !defined(NDEBUG)

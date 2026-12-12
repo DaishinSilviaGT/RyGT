@@ -1,4 +1,5 @@
 // REFACTOR-SGT-308: NativeRenderer's command lists, rendering passes, barriers and GPU timing, moved from vk_rasterizer_native.cpp.
+#include <thread>
 #include <atomic>
 
 #include "video_core/renderer_vulkan/vk_rasterizer_native_internal.h"
@@ -343,6 +344,13 @@ bool NativeRenderer::LeaveContext(RecordContext& want, u32 place) {
                             "{}; stencil owners taken {} times, found held {}",
                             take(mirror_queue_mutex.taken), take(mirror_queue_mutex.contended),
                             take(stencil_owners_mutex.taken), take(stencil_owners_mutex.contended));
+                if (StopRuleOn()) {
+                    LOG_WARNING(Render_Vulkan,
+                                "FEAT-SGT-079 stop rule in 10 s: asked {} times, waited {}, both asked "
+                                "at once {}, gave up after 2 s {}, parked at a work's start {}",
+                                take(stop_requests), take(stop_waits), take(stop_collisions),
+                                take(stop_gave_up), take(stop_parks));
+                }
             }
             locks_reported = now;
         }
@@ -378,6 +386,78 @@ bool NativeRenderer::SecondRecorderMayTake() {
     }
     const RecordContext& from = main_record_context;
     return from.stream.list || !(from.hud_stream.list || from.hud_black_stream.list);
+}
+
+bool NativeRenderer::StopRuleOn() {
+    static const bool on = [] {
+        const char* env = std::getenv("SHADGT_RECORDER_B_STOP");
+        return env && env[0] == '1' && PerThreadCtxOn();
+    }();
+    return on;
+}
+
+NativeRenderer::TurnWork::TurnWork(NativeRenderer& renderer) : n{renderer}, on{StopRuleOn()} {
+    if (!on || t_work_depth++ != 0) {
+        return;
+    }
+    me = AmdGpu::Liverpool::OnSecondRecorder() ? 1 : 0;
+    for (;;) {
+        // In a work first, then the test: the asker sets its flag first, then tests this one.
+        n.turn_in_work[me].store(1);
+        if (n.turn_stop_from[1 - me].load() == 0) {
+            return;
+        }
+        n.turn_in_work[me].store(0);
+        n.stop_parks.fetch_add(1, std::memory_order_relaxed);
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds{2};
+        while (n.turn_stop_from[1 - me].load() != 0) {
+            if (std::chrono::steady_clock::now() > deadline) {
+                n.stop_gave_up.fetch_add(1, std::memory_order_relaxed);
+                n.turn_in_work[me].store(1);
+                return;
+            }
+            std::this_thread::yield();
+        }
+    }
+}
+
+NativeRenderer::TurnWork::~TurnWork() {
+    if (on && --t_work_depth == 0) {
+        n.turn_in_work[me].store(0);
+    }
+}
+
+NativeRenderer::TurnStop::TurnStop(NativeRenderer& renderer)
+    : n{renderer}, on{StopRuleOn() && t_ctx != nullptr} { // recorder threads only
+    if (!on || t_stop_depth++ != 0) {
+        return;
+    }
+    me = AmdGpu::Liverpool::OnSecondRecorder() ? 1 : 0;
+    n.stop_requests.fetch_add(1, std::memory_order_relaxed);
+    n.turn_stop_from[me].fetch_add(1);
+    if (n.turn_in_work[1 - me].load() == 0) {
+        return;
+    }
+    n.stop_waits.fetch_add(1, std::memory_order_relaxed);
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds{2};
+    while (n.turn_in_work[1 - me].load() != 0) {
+        if (n.turn_stop_from[1 - me].load() != 0) {
+            // Both in a work and both asking: neither can park. Counted; not solved yet.
+            n.stop_collisions.fetch_add(1, std::memory_order_relaxed);
+            return;
+        }
+        if (std::chrono::steady_clock::now() > deadline) {
+            n.stop_gave_up.fetch_add(1, std::memory_order_relaxed);
+            return;
+        }
+        std::this_thread::yield();
+    }
+}
+
+NativeRenderer::TurnStop::~TurnStop() {
+    if (on && --t_stop_depth == 0) {
+        n.turn_stop_from[me].fetch_sub(1);
+    }
 }
 
 void NativeRenderer::RecorderBDeal(bool dispatch, const AmdGpu::Regs& regs) {

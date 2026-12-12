@@ -48,6 +48,7 @@ u64 RegionGrowSlack() {
 
 NativeRenderer::Region* NativeRenderer::MakeRegion(VAddr address, u64 size, bool write) {
     Native::OrderedTiming::Scope ordered_timing{Native::OrderedTiming::MakeRegion}; // DIAG-SGT-023
+    TurnStop turn_stop{*this}; // FEAT-SGT-079: before any lock
     auto* direct = r.buffer_cache.GetDirectMemory();
     // The new region takes in every region it overlaps (their GPU-written contents kept).
     VAddr begin = Common::AlignDown(address, 4096);
@@ -228,6 +229,7 @@ void NativeRenderer::SortRegionWrites() {
     if (!has_pending_region_writes.exchange(false, std::memory_order_acq_rel)) {
         return;
     }
+    TurnStop turn_stop{*this}; // FEAT-SGT-079: before any lock
     const bool mirror_diag=MirrorDiagnosticEnabled();
     // PERF-GT7-134: the lists taken are this thread's, kept from one call to the next, and the
     // pending ones get their emptied storage back: local lists freed both at every call (and the
@@ -663,6 +665,7 @@ void NativeRenderer::MakePendingMirrors() {
         if(mirror_diag)NoteMirrorDiagnostic(MirrorPromotionBudget,~u64{0},~u64{0},~u64{0},~u64{0},unmap_generation.load());
         return; // Later draws still bind the original imported guest ranges.
     }
+    TurnStop turn_stop{*this}; // FEAT-SGT-079: before any lock
     std::vector<std::pair<VAddr, VAddr>> pending;
     {
         std::scoped_lock lock{mirror_queue_mutex};
@@ -978,6 +981,7 @@ void NativeRenderer::MakePendingMirrors() {
 
 void NativeRenderer::DropMirrors(VAddr address, u64 size, u32 diagnostic_reason) {
     Native::OrderedTiming::Scope ordered_timing{Native::OrderedTiming::DropMirrors}; // DIAG-SGT-023
+    TurnStop turn_stop{*this}; // FEAT-SGT-079: before any lock
     for (auto it = FirstMirror(address); it != mirrors.end() && it->second.begin < address + size;) {
         if(diagnostic_reason!=~u32{0} && MirrorDiagnosticEnabled())
             NoteMirrorDiagnostic(diagnostic_reason,address,address+size,it->second.begin,it->second.end,unmap_generation.load());

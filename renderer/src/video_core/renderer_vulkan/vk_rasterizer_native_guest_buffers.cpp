@@ -75,6 +75,7 @@ void NativeRenderer::DropDuePerFrameRegions() {
         return;
     }
     per_frame_drop_due = false;
+    TurnStop turn_stop{*this}; // FEAT-SGT-079: before any lock
     const VAddr begin = PerFrameListed().first;
     const VAddr end = PerFrameEnd();
     // At most 32 drops a session (past that the regions stay, as before), one in 120 frames at
