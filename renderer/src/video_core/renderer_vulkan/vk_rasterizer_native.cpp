@@ -949,6 +949,9 @@ NativeRenderer::NativeRenderer(Rasterizer& rasterizer)
 }
 
 NativeRenderer::~NativeRenderer() {
+    order_shutdown = true; // FEAT-SGT-079
+    CloseOrderedRun();
+    r.scheduler.before_command_thread_wait = {};
     for (auto& binder : binders) { // FEAT-SGT-022: every job made before anything its jobs use goes
         if (binder) binder->Drain();
     }

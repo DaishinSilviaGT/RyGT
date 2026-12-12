@@ -109,7 +109,7 @@ static int RecorderBMode() {
 static int RecorderBOwnRingMode() {
     static const int mode = [] {
         const char* env = std::getenv("SHADGT_RECORDER_B_RING");
-        return env && (env[0] == '1' || env[0] == '2') ? env[0] - '0' : 0;
+        return env && env[0] >= '1' && env[0] <= '3' ? env[0] - '0' : 0;
     }();
     return mode;
 }
@@ -424,7 +424,7 @@ void NativeRenderer::AcquireList(Stream& s) {
         }
     }
     // The first context's lists through a ring of its own, once the second context exists.
-    if (current_context == &main_record_context && RecorderBOwnRingMode() == 2 && b_record_context &&
+    if (current_context == &main_record_context && RecorderBOwnRingMode() >= 2 && b_record_context &&
         RecorderBOn() && RingEnabled() && r.scheduler.CommandThreadRing() &&
         !Native::GpuCheckpoints::Requested() && !Scheduler::ThreadRing() &&
         !ParallelRecordingRequested()) {
@@ -479,6 +479,7 @@ void NativeRenderer::BeginAhead() {
     if (!reuse || intel || parallel || worker) return;
     std::scoped_lock lock{mutex};
     const bool ring_available = RingEnabled() && r.scheduler.CommandThreadRing() && !Native::GpuCheckpoints::Requested();
+    CloseOrderedRun(); // FEAT-SGT-079: the recorder is idle: the command thread stops waiting for chunks
     if (!NativeBeginAheadAllowed(reuse, intel, parallel, worker, Ctx().stream.list != nullptr, ring_available)) return;
     Begin();
 }

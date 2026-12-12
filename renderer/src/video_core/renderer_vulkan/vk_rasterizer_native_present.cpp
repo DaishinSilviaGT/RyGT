@@ -16,6 +16,60 @@ static bool Gt7TitlePageAfter(u64 finished) {
     return g_gt7_title_frame + 2 >= finished;
 }
 
+void NativeRenderer::PublishOrdered(CommandRing* own, u64 start, u64 end,
+                                    const vk::CommandBuffer* list) {
+    std::scoped_lock lock{order_mutex};
+    CommandRing* main_ring = r.scheduler.CommandThreadRing();
+    if (!order_table) {
+        order_table = std::make_unique<Scheduler::OrderedChunk[]>(OrderSize);
+        LOG_WARNING(Render_Vulkan, "FEAT-SGT-079: the command thread puts the chunks in order by "
+                                   "their number; the contexts publish them and write no order");
+        r.scheduler.before_command_thread_wait = [this] { CloseOrderedRun(); };
+    }
+    if (!order_run_open) {
+        // One entry on the main ring: from here the command thread follows the numbers.
+        const u64 from = order_next;
+        // A hook left from a run that was closed some other way would fire inside this very
+        // record and come back here for the lock this thread holds.
+        main_ring->SetBeforeEmit(nullptr, nullptr);
+        main_ring->RecordControl([this, from](Scheduler& scheduler) {
+            scheduler.ReplayOrdered(order_table.get(), OrderSize - 1, from, order_consumed, order_waits);
+        });
+        order_run_open = true;
+        ++order_runs;
+        main_ring->SetBeforeEmit([](void* self) { static_cast<NativeRenderer*>(self)->CloseOrderedRun(); },
+                                 this);
+    }
+    if (order_next - order_consumed.load(std::memory_order_acquire) >= OrderSize) {
+        ++order_full;
+        while (order_next - order_consumed.load(std::memory_order_acquire) >= OrderSize) {
+            std::this_thread::yield();
+        }
+    }
+    Scheduler::OrderedChunk& chunk = order_table[order_next & (OrderSize - 1)];
+    chunk.ring = own;
+    chunk.start = start;
+    chunk.end = end;
+    chunk.list = list;
+    chunk.state.store(1, std::memory_order_release);
+    ++order_next;
+    ++order_published;
+}
+
+void NativeRenderer::CloseOrderedRun() {
+    std::scoped_lock lock{order_mutex};
+    if (!order_run_open) {
+        return;
+    }
+    // The main ring's hook is left alone (another thread may be here): it finds the run closed.
+    while (order_next - order_consumed.load(std::memory_order_acquire) >= OrderSize) {
+        std::this_thread::yield();
+    }
+    order_table[order_next & (OrderSize - 1)].state.store(2, std::memory_order_release);
+    ++order_next;
+    order_run_open = false;
+}
+
 void NativeRenderer::ExecuteList(const CmdBuf& list) {
     if (CommandRing* own = list.Ring(); own && (own == b_ring.get() || own == a_ring.get())) {
         // FEAT-SGT-079: a context's own ring up to here (the list's commands, its binds'
@@ -24,10 +78,20 @@ void NativeRenderer::ExecuteList(const CmdBuf& list) {
         u64& handed = second ? b_ring_handed : a_ring_handed;
         own->PublishHeld();
         const u64 end = own->Recorded();
-        r.scheduler.RecordChunk(own, handed, end);
+        static const bool downstream = [] {
+            const char* env = std::getenv("SHADGT_RECORDER_B_RING");
+            return env && env[0] == '3';
+        }();
+        if (downstream && !order_shutdown) {
+            PublishOrdered(own, handed, end, list.Slot());
+        } else {
+            r.scheduler.RecordChunk(own, handed, end);
+        }
         own_ring_largest[second] = std::max(own_ring_largest[second], end - handed);
         handed = end;
-        r.scheduler.CommandBuffer().executeCommandsAfterChunk(list);
+        if (!downstream || order_shutdown) {
+            r.scheduler.CommandBuffer().executeCommandsAfterChunk(list);
+        }
         if (a_ring) {
             ++own_ring_chunks[second];
             const auto now = std::chrono::steady_clock::now();
@@ -38,6 +102,14 @@ void NativeRenderer::ExecuteList(const CmdBuf& list) {
                                                "{} KiB of a 32 MiB ring); {} lists still recorded on the main ring",
                                 own_ring_chunks[0], own_ring_chunks[1], own_ring_largest[0] >> 10,
                                 own_ring_largest[1] >> 10, own_ring_bypassed);
+                    if (order_table) {
+                        LOG_WARNING(Render_Vulkan, "FEAT-SGT-079 downstream order in 10 s: {} chunks published "
+                                                   "in {} runs; the command thread waited for {} of them; the "
+                                                   "table was full {} times",
+                                    order_published, order_runs,
+                                    order_waits.exchange(0, std::memory_order_relaxed), order_full);
+                        order_published = order_runs = order_full = 0;
+                    }
                 }
                 own_ring_reported = now;
                 own_ring_chunks[0] = own_ring_chunks[1] = 0;

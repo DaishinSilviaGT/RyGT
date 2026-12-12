@@ -3,6 +3,7 @@
 
 #pragma once
 
+#include <functional>
 #include <condition_variable>
 #include <mutex>
 #include <source_location>
@@ -483,6 +484,21 @@ public:
     void RecordChunk(CommandRing* worker_ring, u64 start, u64 end);
     /// FEAT-SGT-022: on the command thread, replays [start, end) of another ring here (from a
     /// control command recorded before that ring's end was known: the recorder's binder).
+    /// FEAT-SGT-079: one chunk of recorded work, published under its number by the thread that
+    /// recorded it. state: 0 not there yet, 1 a chunk, 2 the run ends here.
+    struct OrderedChunk {
+        std::atomic<u32> state{0};
+        CommandRing* ring = nullptr;
+        u64 start = 0, end = 0;
+        const vk::CommandBuffer* list = nullptr;
+    };
+    /// FEAT-SGT-079: on the command thread, runs the chunks numbered from `from` in number order,
+    /// each as soon as it is published, until the entry that ends the run.
+    void ReplayOrdered(OrderedChunk* table, u64 mask, u64 from, std::atomic<u64>& consumed,
+                       std::atomic<u64>& waits);
+    /// FEAT-SGT-079: called before a thread waits for the command thread to catch up: a run of
+    /// ordered chunks ends first, or the command thread would go on waiting for the next chunk.
+    std::function<void()> before_command_thread_wait;
     void ReplayFrom(CommandRing& other_ring, u64 start, u64 end) {
         ReplayChunk(other_ring, start, end);
     }

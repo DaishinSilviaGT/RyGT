@@ -172,6 +172,32 @@ void Scheduler::ReplayChunk(CommandRing& worker_ring, u64 start, u64 end) {
     worker_ring.SetReplayed(end);
 }
 
+void Scheduler::ReplayOrdered(OrderedChunk* table, u64 mask, u64 from, std::atomic<u64>& consumed,
+                              std::atomic<u64>& waits) {
+    for (u64 number = from;; ++number) {
+        OrderedChunk& chunk = table[number & mask];
+        u32 state;
+        u32 spins = 0;
+        while ((state = chunk.state.load(std::memory_order_acquire)) == 0) {
+            if (spins == 0) waits.fetch_add(1, std::memory_order_relaxed);
+            if (++spins < 4096) {
+                _mm_pause();
+            } else {
+                std::this_thread::yield();
+            }
+        }
+        if (state == 1) {
+            ReplayChunk(*chunk.ring, chunk.start, chunk.end);
+            sessions.back().primary.executeCommands(*chunk.list);
+        }
+        chunk.state.store(0, std::memory_order_release);
+        consumed.store(number + 1, std::memory_order_release);
+        if (state != 1) {
+            return;
+        }
+    }
+}
+
 void CommandRing::WaitForSpace(size_t needed) {
 #ifndef NDEBUG
     ++full_waits;
@@ -210,6 +236,7 @@ void Scheduler::SyncCommandThread() {
     if (!ring) {
         return;
     }
+    if (before_command_thread_wait) before_command_thread_wait(); // FEAT-SGT-079
     ring->PublishHeldHere(); // PERF-SGT-463
     const u64 target = ring->Recorded();
     if (ring->Replayed() >= target) {

@@ -250,6 +250,10 @@ private:
             const PreRecordFn fn = std::exchange(pre_record, nullptr);
             fn(pre_record_context);
         }
+        if (before_emit) [[unlikely]] { // FEAT-SGT-079: an open run of ordered chunks ends here
+            const BeforeEmitFn fn = std::exchange(before_emit, nullptr);
+            fn(before_emit_context);
+        }
         const size_t reserve = sizeof(Header) + sizeof(F) + extra_bytes + 32;
         u8* const base = Reserve(reserve);
         u8* const fn_at = base + sizeof(Header);
@@ -261,6 +265,18 @@ private:
         header->size = static_cast<u32>(AlignPtr(extra.Cursor(), 16) - base);
         Publish(header->size);
     }
+
+public:
+    /// FEAT-SGT-079: called once before the next command recorded into this ring (recorder side).
+    using BeforeEmitFn = void (*)(void*);
+    void SetBeforeEmit(BeforeEmitFn fn, void* context) noexcept {
+        before_emit = fn;
+        before_emit_context = context;
+    }
+
+private:
+    BeforeEmitFn before_emit = nullptr;
+    void* before_emit_context = nullptr;
 
     u8* Reserve(size_t bytes) {
         ASSERT_MSG(bytes <= Capacity / 4, "PERF-084: command of {} bytes", bytes);
@@ -332,6 +348,10 @@ public:
     /// FEAT-SGT-022: the ring this records into (nullptr for a direct handle).
     CommandRing* Ring() const noexcept {
         return ring;
+    }
+    /// FEAT-SGT-079: where a ring-recorded list's command buffer is found when replayed.
+    const vk::CommandBuffer* Slot() const noexcept {
+        return slot;
     }
 
     /// FEAT-SGT-022: the same command buffer (target or list slot), recorded into another ring

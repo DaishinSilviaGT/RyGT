@@ -2150,6 +2150,21 @@ private:
     /// which the rings' chunks run, and the work that is serial anyway.
     std::unique_ptr<CommandRing> a_ring;
     u64 a_ring_handed = 0;
+    /// FEAT-SGT-079 (SHADGT_RECORDER_B_RING=3): the order is made downstream. A context that
+    /// finishes a list publishes it here under the next chunk number and writes nothing on the
+    /// main ring; the command thread runs the chunks in number order as they are published. A
+    /// run of chunks ends before anything else is recorded on the main ring.
+    static constexpr u64 OrderSize = 1024;
+    std::unique_ptr<Scheduler::OrderedChunk[]> order_table;
+    std::mutex order_mutex;
+    u64 order_next = 0;               ///< the next chunk number (under order_mutex)
+    bool order_run_open = false;      ///< the command thread is following the numbers
+    bool order_shutdown = false;      ///< the renderer is going: lists are ordered on the main ring again
+    std::atomic<u64> order_consumed{0};
+    std::atomic<u64> order_waits{0};  ///< chunks the command thread had to wait for
+    u64 order_runs = 0, order_published = 0, order_full = 0;
+    void PublishOrdered(CommandRing* own, u64 start, u64 end, const vk::CommandBuffer* list);
+    void CloseOrderedRun();
     u64 own_ring_chunks[2] = {}; ///< chunks handed to the main ring, by context
     u64 own_ring_largest[2] = {}; ///< the largest chunk in bytes, by context
     u64 own_ring_bypassed = 0;    ///< lists that were still recorded on the main ring
