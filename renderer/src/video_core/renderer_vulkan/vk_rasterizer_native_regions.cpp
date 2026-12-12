@@ -48,7 +48,7 @@ u64 RegionGrowSlack() {
 
 NativeRenderer::Region* NativeRenderer::MakeRegion(VAddr address, u64 size, bool write) {
     Native::OrderedTiming::Scope ordered_timing{Native::OrderedTiming::MakeRegion}; // DIAG-SGT-023
-    TurnStop turn_stop{*this}; // FEAT-SGT-079: before any lock
+    TurnStop turn_stop{*this, 0}; // FEAT-SGT-079: before any lock
     auto* direct = r.buffer_cache.GetDirectMemory();
     // The new region takes in every region it overlaps (their GPU-written contents kept).
     VAddr begin = Common::AlignDown(address, 4096);
@@ -331,7 +331,7 @@ void NativeRenderer::SortRegionWrites() {
                 dynamic = false;
             }
             if (dynamic) {
-                if (!turn_stop) turn_stop.emplace(*this); // FEAT-SGT-079: before the map lock
+                if (!turn_stop) turn_stop.emplace(*this, 1); // FEAT-SGT-079: before the map lock
                 if(mirror_diag)NoteMirrorDiagnostic(MirrorCpuDrop,begin,end,mirror.begin,mirror.end,unmap_generation.load(),blocked_granule,blocked_age);
                 mirror_bytes -= mirror.end - mirror.begin;
                 ChunkGateChange(mirror.begin, mirror.end); // FEAT-SGT-079
@@ -671,7 +671,11 @@ void NativeRenderer::MakePendingMirrors() {
         if(mirror_diag)NoteMirrorDiagnostic(MirrorPromotionBudget,~u64{0},~u64{0},~u64{0},~u64{0},unmap_generation.load());
         return; // Later draws still bind the original imported guest ranges.
     }
-    TurnStop turn_stop{*this}; // FEAT-SGT-079: before any lock
+    // FEAT-SGT-079: in a work (the other recorder cannot change the maps then) asked only before
+    // the mirror map changes (a cold-mirror eviction or a new mirror), with no lock held there;
+    // queueing ranges again does not ask. Outside a work asked here, as before.
+    std::optional<TurnStop> turn_stop;
+    if (t_work_depth == 0) turn_stop.emplace(*this, 5);
     std::vector<std::pair<VAddr, VAddr>> pending;
     {
         std::scoped_lock lock{mirror_queue_mutex};
@@ -849,6 +853,7 @@ void NativeRenderer::MakePendingMirrors() {
         if (mirror_bytes - taken + (end - begin) > budget && !evicted) {
             // Mirrors unused for two seconds go first.
             evicted = true;
+            if (!turn_stop) turn_stop.emplace(*this, 5); // FEAT-SGT-079: before the map lock
             std::unique_lock map_lock{buffer_map_mutex}; // OPT-010
             for (auto it = mirrors.begin(); it != mirrors.end();) {
                 if (it->second.used_frame + 120 < frame &&
@@ -929,6 +934,7 @@ void NativeRenderer::MakePendingMirrors() {
             continue;
         }
         // Copies are already recorded; retain their destination on a conflict.
+        if (!turn_stop) turn_stop.emplace(*this, 5); // FEAT-SGT-079: before the map lock
         std::unique_lock map_lock{buffer_map_mutex};
         Native::CpuStackRegistry::Lease stack_lease{Native::CpuStacks()};
         if (!stack_lease.Allowed(begin, end)) {
@@ -987,7 +993,16 @@ void NativeRenderer::MakePendingMirrors() {
 
 void NativeRenderer::DropMirrors(VAddr address, u64 size, u32 diagnostic_reason) {
     Native::OrderedTiming::Scope ordered_timing{Native::OrderedTiming::DropMirrors}; // DIAG-SGT-023
-    TurnStop turn_stop{*this}; // FEAT-SGT-079: before any lock
+    // FEAT-SGT-079: in a work (the other recorder cannot change the maps then) asked only when a
+    // mirror is over the range; the loop below looks again once it is granted. Outside a work
+    // asked at once, as before. Before any lock either way.
+    if (t_work_depth != 0) {
+        const auto first = FirstMirror(address);
+        if (first == mirrors.end() || first->second.begin >= address + size) {
+            return;
+        }
+    }
+    TurnStop turn_stop{*this, 2};
     for (auto it = FirstMirror(address); it != mirrors.end() && it->second.begin < address + size;) {
         if(diagnostic_reason!=~u32{0} && MirrorDiagnosticEnabled())
             NoteMirrorDiagnostic(diagnostic_reason,address,address+size,it->second.begin,it->second.end,unmap_generation.load());

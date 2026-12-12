@@ -360,7 +360,7 @@ void NativeRenderer::ProbeWatchedPictures() {
 }
 
 void NativeRenderer::EvictImages() {
-    TurnStop turn_stop{*this}; // FEAT-SGT-079: before any lock
+    TurnStop turn_stop{*this, 6}; // FEAT-SGT-079: before any lock
     DrainBinder(); // FEAT-SGT-022: no set the binder keeps names a view dropped here
     ReleaseFeedbackHold(Ctx().stream); // PERF-SGT-448: no held picture is dropped
     Native::SlowCallTrace<4> trace{true, "frame-retirement",

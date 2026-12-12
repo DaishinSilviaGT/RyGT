@@ -75,7 +75,6 @@ void NativeRenderer::DropDuePerFrameRegions() {
         return;
     }
     per_frame_drop_due = false;
-    TurnStop turn_stop{*this}; // FEAT-SGT-079: before any lock
     const VAddr begin = PerFrameListed().first;
     const VAddr end = PerFrameEnd();
     // At most 32 drops a session (past that the regions stay, as before), one in 120 frames at
@@ -95,6 +94,8 @@ void NativeRenderer::DropDuePerFrameRegions() {
         }
         return;
     }
+    // FEAT-SGT-079: before any lock and the region scan; not when the limit above refuses.
+    TurnStop turn_stop{*this, 4};
     std::vector<std::pair<VAddr, VAddr>> inside;
     for (const auto& [base, region] : regions) {
         if (region.begin >= begin && region.end <= end) {

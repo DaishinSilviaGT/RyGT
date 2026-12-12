@@ -334,7 +334,7 @@ void NativeRenderer::OnUnmap(VAddr address, u64 size) {
 u32 NativeRenderer::DropRegionsOver(VAddr address, u64 size, u32 mirror_reason) {
     // NAT-146, FIX-GT7-086: regions over the range go (the device frees their buffers once the
     // GPU is done with them), and the mirrors over it. With `mutex` held. Returns how many.
-    TurnStop turn_stop{*this}; // FEAT-SGT-079: before any lock
+    TurnStop turn_stop{*this, 3}; // FEAT-SGT-079: before any lock
     u32 dropped = 0;
     {
         std::unique_lock map_lock{buffer_map_mutex}; // OPT-010

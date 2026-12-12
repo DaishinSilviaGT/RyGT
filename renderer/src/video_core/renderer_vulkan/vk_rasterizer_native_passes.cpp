@@ -348,9 +348,14 @@ bool NativeRenderer::LeaveContext(RecordContext& want, u32 place) {
                     LOG_WARNING(Render_Vulkan,
                                 "FEAT-SGT-079 stop rule in 10 s: asked {} times, waited {}, both asked "
                                 "at once {}, gave up after 2 s {}, parked at a work's start {}, write sorts "
-                                "that did not ask {}",
+                                "that did not ask {}; by site: make region {}, write sort {}, drop mirrors "
+                                "{}, drop regions {}, per-frame drops {}, pending mirrors {}, eviction {}",
                                 take(stop_requests), take(stop_waits), take(stop_collisions),
-                                take(stop_gave_up), take(stop_parks), take(stop_sort_skipped));
+                                take(stop_gave_up), take(stop_parks), take(stop_sort_skipped),
+                                take(stop_site_requests[0]), take(stop_site_requests[1]),
+                                take(stop_site_requests[2]), take(stop_site_requests[3]),
+                                take(stop_site_requests[4]), take(stop_site_requests[5]),
+                                take(stop_site_requests[6]));
                 }
             }
             locks_reported = now;
@@ -428,13 +433,14 @@ NativeRenderer::TurnWork::~TurnWork() {
     }
 }
 
-NativeRenderer::TurnStop::TurnStop(NativeRenderer& renderer)
+NativeRenderer::TurnStop::TurnStop(NativeRenderer& renderer, u32 site)
     : n{renderer}, on{StopRuleOn() && t_ctx != nullptr} { // recorder threads only
     if (!on || t_stop_depth++ != 0) {
         return;
     }
     me = AmdGpu::Liverpool::OnSecondRecorder() ? 1 : 0;
     n.stop_requests.fetch_add(1, std::memory_order_relaxed);
+    n.stop_site_requests[site & 7].fetch_add(1, std::memory_order_relaxed);
     n.turn_stop_from[me].fetch_add(1);
     if (n.turn_in_work[1 - me].load() == 0) {
         return;

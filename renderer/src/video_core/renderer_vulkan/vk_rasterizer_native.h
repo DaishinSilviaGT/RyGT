@@ -1122,6 +1122,9 @@ private:
     std::atomic<u64> stop_requests{0}, stop_waits{0}, stop_collisions{0}, stop_gave_up{0},
         stop_parks{0};
     std::atomic<u64> stop_sort_skipped{0}; ///< write sorts past the early return that did not ask
+    /// Outermost requests by site: make region, write sort, drop mirrors, drop regions,
+    /// per-frame drops, pending mirrors, eviction.
+    std::array<std::atomic<u64>, 8> stop_site_requests{};
     static inline thread_local u32 t_stop_depth = 0;
     static inline thread_local u32 t_work_depth = 0;
     static bool StopRuleOn();
@@ -1136,7 +1139,7 @@ private:
         NativeRenderer& n;
         bool on;
         u32 me = 0;
-        explicit TurnStop(NativeRenderer& renderer);
+        TurnStop(NativeRenderer& renderer, u32 site);
         ~TurnStop();
     };
     CountedMutex mirror_queue_mutex;   ///< mirror_candidates and pending_mirrors
