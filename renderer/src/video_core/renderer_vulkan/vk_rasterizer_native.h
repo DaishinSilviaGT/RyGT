@@ -2882,8 +2882,32 @@ private:
     bool SpansOtherOwner(u64 first, u64 job) const;
     void GateNote(GateSite site) {
         if (gate_mode.load(std::memory_order_relaxed) != 0) GateNoteSlow(site);
+        if (ahead_books) AheadNote(u32(site)); // FEAT-SGT-079
     }
     void GateNoteSlow(GateSite site);
+    /// FEAT-SGT-079 (SHADGT_RECORDER_B_AHEAD; counted with SHADGT_RECORDER_B_LOCKS=1 and the second
+    /// queue, in turn): for the jobs that could start before other owners' jobs (DrawPipe::JobAheadOf),
+    /// the jobs and runs that reach each gate site, and the waits known at a draw's start.
+    enum AheadSite : u32 {
+        AheadUploads = GateSites, ///< uploads of stale textures (the Images site with no init)
+        AheadImageInit,           ///< image initialisations pending (known at the start)
+        AheadTargetMade,          ///< a target bound in the frame it was made (at most the makes)
+        AheadDisplay,             ///< a draw into a display buffer (known at the start)
+        AheadMirrorsPending,      ///< mirrors waiting to be made (known at the start)
+        AheadQueryOpen,           ///< an occlusion query open (known at the start)
+        AheadHudOpen,             ///< a HUD batch open (known at the start)
+        AheadSites
+    };
+    const bool ahead_books = AheadBooksWanted();
+    static bool AheadBooksWanted();
+    struct AheadCheck {
+        std::array<std::atomic<u64>, AheadSites> jobs{}, runs{};
+        std::atomic<u64> seen_jobs{0}, seen_runs{0};    ///< such jobs and runs that a recorder ran
+        std::atomic<u64> clean_jobs{0}, clean_runs{0};  ///< of them, with none of the unpredictable sites
+    } ahead_check;
+    void AheadNote(u32 site);
+    void AheadWorkStart(bool display);
+    void ReportAhead();
     void GateNoteOwn(GateSite site, bool differs, u64 acted);
     void GateSpan(const Stream& s, u64 number);
     void GateWorkStart();

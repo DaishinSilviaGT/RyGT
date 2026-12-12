@@ -795,6 +795,10 @@ void NativeRenderer::PrepareImages(std::span<const Native::ImageEntry* const> bo
         return;
     }
     GateNote(GateSite::Images); // FEAT-SGT-079: device-wide queues, recorded by who comes first
+    if (ahead_books) { // FEAT-SGT-079 (counted in turn): init is known at the start, uploads not
+        if (init) AheadNote(AheadImageInit);
+        if (uploads) AheadNote(AheadUploads);
+    }
     Stream& s = Ctx().stream;
     trace.Next(2);
     EndRendering();

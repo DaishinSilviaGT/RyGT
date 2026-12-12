@@ -432,6 +432,7 @@ bool NativeRenderer::LeaveContext(RecordContext& want, u32 place) {
                                 take(second_main_emits), take(second_main_submits), opens,
                                 take(second_flushes_left), take(second_feeds_left));
                     if (Gate() != 0) ReportGate(); // FEAT-SGT-079
+                    if (ahead_books) ReportAhead(); // FEAT-SGT-079
                 }
             }
             locks_reported = now;
@@ -601,6 +602,127 @@ void NativeRenderer::GateWorkStart() {
     // job begins the next one, which the command thread places after them.
     gate_check.closed.fetch_add(1, std::memory_order_relaxed);
     Splice();
+}
+
+namespace {
+// FEAT-SGT-079 (SHADGT_RECORDER_B_AHEAD books): the job and run a recorder thread counts for.
+struct AheadThread {
+    u64 job = 0, run = 0, job_sites = 0, run_sites = 0;
+    bool job_counted = false, run_counted = false;
+};
+thread_local AheadThread t_ahead;
+} // namespace
+
+bool NativeRenderer::AheadBooksWanted() {
+    static const bool on = [] {
+        const char* locks = std::getenv("SHADGT_RECORDER_B_LOCKS");
+        const char* queue = std::getenv("SHADGT_RECORDER_B_QUEUE");
+        return locks && locks[0] == '1' && queue && queue[0] == '1';
+    }();
+    return on;
+}
+
+void NativeRenderer::AheadNote(u32 site) {
+    // FEAT-SGT-079: sites a recorder running ahead could not know before it reaches them.
+    constexpr u64 Unpredictable =
+        (u64{1} << u32(GateSite::Sources)) | (u64{1} << u32(GateSite::Rewrite)) |
+        (u64{1} << u32(GateSite::RegionPages)) | (u64{1} << u32(GateSite::MirrorPages)) |
+        (u64{1} << u32(GateSite::MakeRegion)) | (u64{1} << u32(GateSite::ClearedMeta)) |
+        (u64{1} << AheadUploads); // targets made: printed apart (counted at every bind that frame)
+    using Pipe = AmdGpu::DrawPipe;
+    if (site == u32(GateSite::Images) || !t_ctx) {
+        return; // the Images site is split by its caller (uploads, init)
+    }
+    const u64 job = Pipe::JobItem() ? 0 : Pipe::JobNumber();
+    if (job == 0) {
+        return;
+    }
+    AheadCheck& c = ahead_check;
+    const auto add = [](std::atomic<u64>& v) { v.fetch_add(1, std::memory_order_relaxed); };
+    AheadThread& t = t_ahead;
+    if (job != t.job) {
+        // The job before on this thread is done: count it clean when no unpredictable site came.
+        if (t.job_counted && (t.job_sites & Unpredictable) == 0) add(c.clean_jobs);
+        t.job = job;
+        t.job_sites = 0;
+        t.job_counted = Pipe::JobAheadOf(job) != 0;
+        if (t.job_counted) {
+            add(c.seen_jobs);
+            if (const u64 run = Pipe::JobInfoOf(job) >> 8; run != t.run || !t.run_counted) {
+                if (t.run_counted && (t.run_sites & Unpredictable) == 0) add(c.clean_runs);
+                t.run = run;
+                t.run_sites = 0;
+                t.run_counted = true;
+                add(c.seen_runs);
+            }
+        }
+    }
+    if (!t.job_counted || site >= AheadSites) {
+        return;
+    }
+    const u64 bit = u64{1} << site;
+    if ((t.job_sites & bit) == 0) {
+        t.job_sites |= bit;
+        add(c.jobs[site]);
+    }
+    if ((t.run_sites & bit) == 0) {
+        t.run_sites |= bit;
+        add(c.runs[site]);
+    }
+}
+
+void NativeRenderer::AheadWorkStart(bool display) {
+    if (!ahead_books) {
+        return;
+    }
+    // FEAT-SGT-079: AheadSites itself only enters the job; the waits known at the start follow.
+    AheadNote(AheadSites);
+    if (!t_ahead.job_counted) {
+        return;
+    }
+    if (display) AheadNote(AheadDisplay);
+    bool mirrors = false;
+    {
+        std::scoped_lock lock{mirror_queue_mutex.m}; // not counted in the leaf-lock line
+        mirrors = !pending_mirrors.empty();
+    }
+    if (mirrors) AheadNote(AheadMirrorsPending);
+    if (occlusion && occlusion->book.IsOpen()) AheadNote(AheadQueryOpen);
+    if (temporal.hud_batch_open) AheadNote(AheadHudOpen);
+}
+
+void NativeRenderer::ReportAhead() {
+    const auto take = [](std::atomic<u64>& v) { return v.exchange(0, std::memory_order_relaxed); };
+    const AmdGpu::DrawPipe::AheadBooks b = AmdGpu::DrawPipe::TakeAheadBooks();
+    AheadCheck& c = ahead_check;
+    LOG_WARNING(Render_Vulkan,
+                "FEAT-SGT-079 ahead in 10 s: {} jobs queued: {} pass-first draws, {} dispatches, {} other "
+                "serial jobs, {} draws after their anchor; {} jobs in {} runs could start before other "
+                "owners' jobs; queued between anchor and run start (upper bound) {} in all, {} at most, "
+                "runs by them 1-15 {}, 16-47 {}, 48+ {}; anchors: pass first {}, dispatch {}, other {}; "
+                "at the run's start on its recorder, {} runs: not done yet {} in all, {} at most, none {}, "
+                "1-15 {}, 16-47 {}, 48+ {}",
+                b.jobs, b.pass_first, b.dispatches, b.other_serial, b.after_anchor, b.could_jobs,
+                b.could_runs, b.available, b.available_max, b.available_hist[0], b.available_hist[1],
+                b.available_hist[2], b.anchor_kind[0], b.anchor_kind[1], b.anchor_kind[2],
+                b.remaining_runs, b.remaining, b.remaining_max, b.remaining_none, b.remaining_hist[0],
+                b.remaining_hist[1], b.remaining_hist[2]);
+    const auto site = [&](u32 s) { return fmt::format("{}/{}", take(c.jobs[s]), take(c.runs[s])); };
+    LOG_WARNING(Render_Vulkan,
+                "FEAT-SGT-079 ahead in 10 s (jobs/runs): recorded {}/{}, none unpredictable {}/{}; "
+                "unpredictable: source copies {}, rewrites {}, uploads {}, cleared meta {}, region pages {}, "
+                "mirror pages {}, make region {}; targets bound the frame they were made {}; known at the "
+                "start: display {}, mirrors pending {}, query open {}, HUD batch open {}; image init {}; "
+                "others: write-backs {}, write-backs before {}, mirrors made {}, submits {}, HUD batch "
+                "closed {}, spans {}",
+                take(c.seen_jobs), take(c.seen_runs), take(c.clean_jobs), take(c.clean_runs),
+                site(u32(GateSite::Sources)), site(u32(GateSite::Rewrite)), site(AheadUploads),
+                site(u32(GateSite::ClearedMeta)), site(u32(GateSite::RegionPages)),
+                site(u32(GateSite::MirrorPages)), site(u32(GateSite::MakeRegion)), site(AheadTargetMade),
+                site(AheadDisplay), site(AheadMirrorsPending), site(AheadQueryOpen), site(AheadHudOpen),
+                site(AheadImageInit), site(u32(GateSite::Writebacks)), site(u32(GateSite::WritebacksBefore)),
+                site(u32(GateSite::Mirrors)), site(u32(GateSite::Submit)), site(u32(GateSite::HudBatch)),
+                site(u32(GateSite::Span)));
 }
 
 void NativeRenderer::TagWritebackSlow(const Native::ImageEntry* entry, bool deferred) {

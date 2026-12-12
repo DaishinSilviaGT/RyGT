@@ -586,6 +586,13 @@ void Liverpool::StartDrawPipe() {
                 LOG_WARNING(Render, "FEAT-SGT-079: the command thread queues the second owner's draws to "
                                     "the second thread's own queue; each thread waits for the other "
                                     "owner's earlier jobs and ends its own runs (in turn)");
+                // FEAT-SGT-079 (SHADGT_RECORDER_B_AHEAD, test): starting runs ahead of another
+                // owner's is not built yet; only what could run ahead is counted (in turn).
+                if (const char* ahead = std::getenv("SHADGT_RECORDER_B_AHEAD");
+                    ahead && *ahead && std::strtoul(ahead, nullptr, 10) != 0) {
+                    LOG_WARNING(Render, "FEAT-SGT-079: SHADGT_RECORDER_B_AHEAD={} is not built yet: treated "
+                                        "as 0 (in turn)", ahead);
+                }
             } else {
                 LOG_WARNING(Render, "FEAT-SGT-079: SHADGT_RECORDER_B_QUEUE=1 is off: it needs "
                                     "SHADGT_RECORDER_B=1, _NUMBERS=2, _OWN_LISTS=1, _CTX=1 and no buffer stage");
@@ -1478,6 +1485,7 @@ void Liverpool::RecordDraw(Common::UniqueFunction<void>&& draw, bool compute, bo
     job.SetPrefetchHint(0, selection_hint, selection_hint ? 960 : 0);
     job.SetPrefetchHint(1, delta_hint, delta_hint_bytes);
     DrawPipe::SetPushWork(compute ? 3 : (chunk_tag & 2) != 0 ? 2 : 1); // FEAT-SGT-079
+    DrawPipe::SetPushPassFirst(!compute && chunk_tag != 0 && (chunk_tag >> 8) == 0); // FEAT-SGT-079
     if (job_tags) { // FEAT-SGT-079: this thread is the only one that queues jobs
         job_tags[(draw_pipe->PushedJobs() + 1) & (JobTagsSize - 1)].store(chunk_tag, std::memory_order_relaxed);
     }

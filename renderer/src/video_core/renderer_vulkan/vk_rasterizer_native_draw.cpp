@@ -784,6 +784,10 @@ void NativeRenderer::RecordDraw(bool is_indexed, u32 index_offset, const Indirec
     TurnWork turn_work{*this}; // FEAT-SGT-079
     RecorderBDeal(false, r.liverpool->DrawRegs()); // FEAT-SGT-079
     GateWorkStart(); // FEAT-SGT-079
+    if (ahead_books) { // FEAT-SGT-079 (counted in turn)
+        const auto& cb0 = r.liverpool->DrawRegs().color_buffers[0];
+        AheadWorkStart(cb0 && IsDisplayAddress(cb0.Address()));
+    }
     r.liverpool->SelectRecorderCopy(ContextIndex() != 0);
     if (ParallelRecordingRequested() && !parallel_sidecar_init_failed.load(std::memory_order_relaxed) && RytyGtsInRace() && !r.instance.IsIntel() && !FindParallelRuntime(this)) {
         try {

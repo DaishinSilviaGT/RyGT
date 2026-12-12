@@ -610,6 +610,26 @@ void NativeRenderer::CloseOrderedRun(u32 trigger) {
             NoteClosePosition(trigger, f.queue[0].head.load(std::memory_order_relaxed),
                               f.queue[1].head.load(std::memory_order_relaxed));
         }
+        {
+            // FEAT-SGT-079 (check): closable when every owner's mark covers its jobs up to the
+            // highest job published so far.
+            using Pipe = AmdGpu::DrawPipe;
+            u64 highest = 0;
+            for (const auto& q : f.queue) {
+                if (const u64 h = q.head.load(std::memory_order_relaxed); h != 0) {
+                    highest = std::max(highest, q.table[(h - 1) & (Scheduler::MergeFollow::Size - 1)].last);
+                }
+            }
+            if (highest != 0) {
+                const u32 highest_owner = (Pipe::JobInfoOf(highest) & 0xff) == 2;
+                for (u32 o = 0; o < f.queue.size(); ++o) {
+                    if (Pipe::OwnerMark(o) < Pipe::OwnerJobsBefore(o, highest) + (highest_owner == o)) {
+                        f.close_short.fetch_add(1, std::memory_order_relaxed);
+                        break;
+                    }
+                }
+            }
+        }
         stop.at0.store(f.queue[0].head.load(std::memory_order_relaxed), std::memory_order_relaxed);
         stop.at1.store(f.queue[1].head.load(std::memory_order_relaxed), std::memory_order_relaxed);
         stop.set.store(1, std::memory_order_release);
@@ -732,6 +752,17 @@ void NativeRenderer::ExecuteList(const CmdBuf& list, const Stream* s) {
                                             f.follow_timeouts.exchange(0, std::memory_order_relaxed),
                                             std::exchange(late_list.published, 0),
                                             std::exchange(late_list.early, 0));
+                                // FEAT-SGT-079: each 0 when the lists run in job order.
+                                LOG_WARNING(Render_Vulkan,
+                                            "FEAT-SGT-079 order checks in 10 s (0 in order): {} lists wholly "
+                                            "before the last job run, {} holding it; {} lone lists a closed run "
+                                            "took while the other owner's mark was short; {} runs closed with an "
+                                            "owner's mark short of the highest job published (fall-backs to "
+                                            "publish order: the merge line above)",
+                                            f.back_whole.exchange(0, std::memory_order_relaxed),
+                                            f.overlap.exchange(0, std::memory_order_relaxed),
+                                            f.closed_short.exchange(0, std::memory_order_relaxed),
+                                            f.close_short.exchange(0, std::memory_order_relaxed));
                             }
                             MergeShadow& m = order_merge;
                             LOG_WARNING(Render_Vulkan,

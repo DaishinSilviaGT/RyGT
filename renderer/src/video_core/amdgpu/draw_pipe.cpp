@@ -283,6 +283,120 @@ void DrawPipe::Push(Work&& work, JobKind kind, Prepare&& prepare, Work&& order) 
     }
 }
 
+DrawPipe::AheadCounts DrawPipe::ahead_counts; // FEAT-SGT-079
+
+void DrawPipe::NoteAhead(u64 number, u32 work, bool run_start) noexcept {
+    // FEAT-SGT-079 (SHADGT_RECORDER_B_AHEAD, counted in turn): a job's anchor is the last job before
+    // it that is not a draw inside a pass after its first (dispatches, every other job, a pass's
+    // first draw). Only the other owners' jobs after the anchor could be left behind by a recorder
+    // that starts this one early; the anchor itself it would wait for.
+    const bool pass_first = std::exchange(push_pass_first, false);
+    const u32 owner = work == 2 ? 1u : 0u; // the deal's owners
+    auto& c = ahead_counts;
+    const auto add = [](std::atomic<u64>& v, u64 n = 1) { v.fetch_add(n, std::memory_order_relaxed); };
+    add(c.jobs);
+    const bool serial = (work != 1 && work != 2) || pass_first;
+    u64 available = 0;
+    if (serial) {
+        add(pass_first ? c.pass_first : work == 3 ? c.dispatches : c.other_serial);
+        ++push_owner_jobs[owner];
+        push_at_anchor = push_owner_jobs;
+        push_anchor_kind = pass_first ? 1 : work == 3 ? 2 : 3;
+    } else {
+        add(c.after_anchor);
+        for (u32 other = 0; other < push_owner_jobs.size(); ++other) {
+            if (other != owner) {
+                available += push_owner_jobs[other] - push_at_anchor[other];
+            }
+        }
+        ++push_owner_jobs[owner];
+    }
+    job_ahead[number & (JobInfoSize - 1)].store(available | (available ? push_anchor_kind << 32 : 0),
+                                                std::memory_order_relaxed);
+    if (available == 0) {
+        return;
+    }
+    add(c.could_jobs);
+    if (run_start) {
+        add(c.could_runs);
+        add(c.available, available);
+        if (available > c.available_max.load(std::memory_order_relaxed)) {
+            c.available_max.store(available, std::memory_order_relaxed); // the command thread only
+        }
+        add(c.available_hist[available < 16 ? 0 : available < 48 ? 1 : 2]);
+        add(c.anchor_kind[std::clamp<u64>(push_anchor_kind, 1, 3) - 1]);
+    }
+}
+
+DrawPipe::AheadBooks DrawPipe::TakeAheadBooks() {
+    auto& c = ahead_counts;
+    const auto take = [](std::atomic<u64>& v) { return v.exchange(0, std::memory_order_relaxed); };
+    AheadBooks b;
+    b.jobs = take(c.jobs);
+    b.pass_first = take(c.pass_first);
+    b.dispatches = take(c.dispatches);
+    b.other_serial = take(c.other_serial);
+    b.after_anchor = take(c.after_anchor);
+    b.could_jobs = take(c.could_jobs);
+    b.could_runs = take(c.could_runs);
+    b.available = take(c.available);
+    b.available_max = take(c.available_max);
+    b.remaining_runs = take(c.remaining_runs);
+    b.remaining = take(c.remaining);
+    b.remaining_max = take(c.remaining_max);
+    b.remaining_none = take(c.remaining_none);
+    for (u32 i = 0; i < 3; ++i) {
+        b.available_hist[i] = take(c.available_hist[i]);
+        b.anchor_kind[i] = take(c.anchor_kind[i]);
+        b.remaining_hist[i] = take(c.remaining_hist[i]);
+    }
+    return b;
+}
+
+bool DrawPipe::AheadBooksOn() {
+    static const bool on = [] {
+        const char* locks = std::getenv("SHADGT_RECORDER_B_LOCKS");
+        const char* queue = std::getenv("SHADGT_RECORDER_B_QUEUE");
+        return locks && locks[0] == '1' && queue && queue[0] == '1';
+    }();
+    return on;
+}
+
+void DrawPipe::NoteAheadStart(u32 me, u64 number) noexcept {
+    // FEAT-SGT-079 (counted in turn): read before the turn wait; inside the job it is always 0.
+    static thread_local u64 last_run = ~u64{0};
+    const u64 ahead = JobAheadOf(number) & 0xffffffff;
+    if (ahead == 0 || !AheadBooksOn()) {
+        return;
+    }
+    const u64 run = JobInfoOf(number) >> 8;
+    if (run == last_run) {
+        return; // only the run's first such job
+    }
+    last_run = run;
+    u64 remaining = 0;
+    for (u32 o = 0; o < jobs_done.size(); ++o) {
+        if (o != me) {
+            const u64 before = OwnerJobsBefore(o, number);
+            remaining += before - std::min(before, OwnerJobsDone(o));
+        }
+    }
+    remaining = std::min(remaining, ahead); // those before the anchor it would wait for
+    auto& c = ahead_counts;
+    const auto add = [](std::atomic<u64>& v, u64 n = 1) { v.fetch_add(n, std::memory_order_relaxed); };
+    add(c.remaining_runs);
+    if (remaining == 0) {
+        add(c.remaining_none);
+        return;
+    }
+    add(c.remaining, remaining);
+    u64 most = c.remaining_max.load(std::memory_order_relaxed);
+    while (remaining > most &&
+           !c.remaining_max.compare_exchange_weak(most, remaining, std::memory_order_relaxed)) {
+    }
+    add(c.remaining_hist[remaining < 16 ? 0 : remaining < 48 ? 1 : 2]);
+}
+
 void DrawPipe::EnableSecondQueue(SecondQueueHooks hooks) {
     std::scoped_lock lk{mutex};
     split_hooks = std::move(hooks);
@@ -443,6 +557,7 @@ void DrawPipe::RunSecond() {
                 done_cv.notify_all(); // a drain waits for the end
                 continue;
             }
+            NoteAheadStart(1, number); // FEAT-SGT-079 (counted only)
             WaitTurn(1, number);
             split_counts.taken[1].fetch_add(1, std::memory_order_relaxed);
             t_job_number = number;
@@ -977,6 +1092,7 @@ void DrawPipe::Run(std::stop_token stop) {
                 batch.front().PrefetchHints();
             }
             if (split) { // FEAT-SGT-079: after the second owner's jobs before it
+                NoteAheadStart(0, number); // FEAT-SGT-079 (counted only)
                 WaitTurn(0, number);
                 split_counts.taken[0].fetch_add(1, std::memory_order_relaxed);
                 t_job_number = number;

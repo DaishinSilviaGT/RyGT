@@ -413,6 +413,7 @@ bool NativeRenderer::ResolveTargets(const AmdGpu::Regs& regs, const GraphicsPipe
             NATIVE_DIAGNOSTIC(++stats.null_images);
             continue;
         }
+        if (ahead_books && entry->made_frame == frame) AheadNote(AheadTargetMade); // FEAT-SGT-079
         const vk::ImageView view = View(*entry, desc.view_info, ViewUse::Attachment);
         if (!view) {
             continue;
@@ -466,6 +467,7 @@ bool NativeRenderer::ResolveTargets(const AmdGpu::Regs& regs, const GraphicsPipe
                                                       r.liverpool->DrawDbExtent()};
         htile_meta = desc.info.meta_info.htile_addr != 0;
         Native::ImageEntry* entry = registry->Find(desc.info, true, frame);
+        if (ahead_books && entry && entry->made_frame == frame) AheadNote(AheadTargetMade); // FEAT-SGT-079
         const vk::ImageView view =
             entry ? View(*entry, desc.view_info, ViewUse::Attachment) : vk::ImageView{};
         if (view) {

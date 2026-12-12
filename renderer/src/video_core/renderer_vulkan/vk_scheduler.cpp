@@ -235,6 +235,7 @@ void Scheduler::ReplayMerged(MergeFollow& m, u64 run) {
         }
         int pick = -1;
         u32 reason = 0; // why the merge did not decide: 0 not ready, 2 same key, 3 no number
+        const Entry* short_pick = nullptr; // FEAT-SGT-079 (check)
         if (a && b) {
             if (a->first == 0 || b->first == 0) {
                 reason = 3;
@@ -250,6 +251,8 @@ void Scheduler::ReplayMerged(MergeFollow& m, u64 run) {
                 reason = 3;
             } else if (closed) {
                 pick = lone; // nothing more comes in this run
+                // FEAT-SGT-079 (check): the other owner's earlier jobs are not in this run.
+                if (AmdGpu::DrawPipe::OwnerMark(1 - lone) < entry->need) short_pick = entry;
             } else {
                 // The other owner's mark, then its queue again: a list it published meanwhile
                 // may be from before this one.
@@ -309,6 +312,12 @@ void Scheduler::ReplayMerged(MergeFollow& m, u64 run) {
         waiting = false;
         if (chosen->first != 0) {
             if (chosen->first < m.last_job) m.back.fetch_add(1, std::memory_order_relaxed);
+            if (chosen == short_pick) m.closed_short.fetch_add(1, std::memory_order_relaxed);
+            // FEAT-SGT-079 (checks): wholly before the last job run, or holding it.
+            if (chosen->last < m.last_job) m.back_whole.fetch_add(1, std::memory_order_relaxed);
+            if (chosen->first < m.last_job && chosen->last > m.last_job) {
+                m.overlap.fetch_add(1, std::memory_order_relaxed);
+            }
             m.last_job = std::max(m.last_job, chosen->last);
         }
         ReplayChunk(*chosen->ring, chosen->start, chosen->end);

@@ -527,6 +527,13 @@ public:
         u64 consumed = 0, last_job = 0; ///< command thread
         std::atomic<u64> picks{0}, waits{0}, rereads{0}, back{0};
         std::array<std::atomic<u64>, 4> fallback{}; ///< not ready, not next, same key, no number
+        /// FEAT-SGT-079 (checks, 0 when in order): lists wholly before the last job run, lists
+        /// whose span holds it, and lone lists a closed run took while the other owner's mark was
+        /// short of their need (its earlier jobs go to a later run).
+        std::atomic<u64> back_whole{0}, overlap{0}, closed_short{0};
+        /// FEAT-SGT-079 (check, 0 when in order): runs closed while an owner's mark was short of
+        /// its jobs up to the highest job published (a list of it may land in a later run).
+        std::atomic<u64> close_short{0};
         /// FEAT-SGT-079 (SHADGT_RECORDER_B_FOLLOW=1): the merge's pick runs even when it is not
         /// the next published, and a lone list whose other owner still has earlier jobs to
         /// publish waits for that owner's list (or its mark, or the run's close) up to

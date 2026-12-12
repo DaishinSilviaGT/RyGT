@@ -177,8 +177,39 @@ public:
         if (!job_info) {
             job_before = std::make_unique<std::atomic<u64>[]>(JobInfoSize);
             job_info = std::make_unique<std::atomic<u64>[]>(JobInfoSize);
+            job_ahead = std::make_unique<std::atomic<u64>[]>(JobInfoSize);
         }
     }
+    /// FEAT-SGT-079 (SHADGT_RECORDER_B_AHEAD, counted in turn): the command thread marks a draw that
+    /// begins a pass (its tag's place 0) before queueing it.
+    static void SetPushPassFirst(bool first) noexcept {
+        push_pass_first = first;
+    }
+    /// FEAT-SGT-079: how many jobs of other owners lie between job `number` and its anchor, the
+    /// last job before it that is not a draw inside a pass after its first (0: it could not start
+    /// before any other owner's job; it waits for none). Bits 32 on: the anchor's kind (1 a pass's
+    /// first draw, 2 a dispatch, 3 any other job). Noted by the command thread with the job.
+    static u64 JobAheadOf(u64 number) noexcept {
+        return job_ahead && number ? job_ahead[number & (JobInfoSize - 1)].load(std::memory_order_relaxed) : 0;
+    }
+    /// FEAT-SGT-079: the command thread's books of the jobs that could run ahead, since the last call.
+    struct AheadBooks {
+        u64 jobs{}, pass_first{}, dispatches{}, other_serial{}, after_anchor{}; ///< jobs by kind
+        u64 could_jobs{}, could_runs{};          ///< jobs and runs with other owners' jobs after their anchor
+        u64 available{}, available_max{};        ///< those jobs at each such run's start, in all and the most
+        std::array<u64, 3> available_hist{};     ///< runs by them: 1-15, 16-47, 48 or more
+        std::array<u64, 3> anchor_kind{};        ///< such runs by their anchor's kind (pass first, dispatch, other)
+        /// Sampled by the recorder at such a run's first job, before its turn: the other owners'
+        /// jobs after the anchor not done yet (what it could overlap), in all, the most, runs with
+        /// none, and runs by them 1-15, 16-47, 48 or more.
+        u64 remaining_runs{}, remaining{}, remaining_max{}, remaining_none{};
+        std::array<u64, 3> remaining_hist{};
+    };
+    static AheadBooks TakeAheadBooks();
+    /// FEAT-SGT-079: SHADGT_RECORDER_B_LOCKS=1 with SHADGT_RECORDER_B_QUEUE=1 (the books are kept).
+    static bool AheadBooksOn();
+    /// FEAT-SGT-079 (recorder thread `me`, before its turn for job `number`): what it could overlap.
+    static void NoteAheadStart(u32 me, u64 number) noexcept;
     /// FEAT-SGT-079: how many jobs of an owner (0 the first, 1 the second) the command thread
     /// queued before job `number`. Noted by the command thread with the job.
     static u64 OwnerJobsBefore(u32 owner, u64 number) noexcept {
@@ -416,10 +447,24 @@ private:
     static inline thread_local bool t_job_item = false; // FEAT-SGT-079
     static inline thread_local u64 t_job_info = 0;
     static inline thread_local u32 push_work = 0;
+    static inline thread_local bool push_pass_first = false; // FEAT-SGT-079
     static constexpr u64 JobInfoSize = 1 << 16;
     static inline std::unique_ptr<std::atomic<u64>[]> job_info;
     static inline std::unique_ptr<std::atomic<u64>[]> job_before;
+    static inline std::unique_ptr<std::atomic<u64>[]> job_ahead; // FEAT-SGT-079
     static inline std::array<std::atomic<u64>, 2> jobs_done{};
+    // FEAT-SGT-079 (command thread): each owner's jobs queued so far, and at the last anchor.
+    std::array<u64, std::tuple_size_v<decltype(jobs_done)>> push_owner_jobs{}, push_at_anchor{};
+    u64 push_anchor_kind = 0;
+    struct AheadCounts {
+        std::atomic<u64> jobs{}, pass_first{}, dispatches{}, other_serial{}, after_anchor{};
+        std::atomic<u64> could_jobs{}, could_runs{}, available{}, available_max{};
+        std::array<std::atomic<u64>, 3> available_hist{}, anchor_kind{};
+        std::atomic<u64> remaining_runs{}, remaining{}, remaining_max{}, remaining_none{};
+        std::array<std::atomic<u64>, 3> remaining_hist{};
+    };
+    static AheadCounts ahead_counts; // defined in draw_pipe.cpp
+    void NoteAhead(u64 number, u32 work, bool run_start) noexcept;
     static inline std::atomic<u64> jobs_kept{0};
     static inline std::atomic<u64> jobs_taken{0};
     static inline std::array<std::atomic<bool>, 2> owner_open{};
@@ -432,13 +477,16 @@ private:
         if (!job_info) {
             return;
         }
+        bool run_start = false;
         if (const bool second = work == 2; second != push_second) {
             push_second = second;
             ++push_chunk;
+            run_start = true;
         }
         job_before[number & (JobInfoSize - 1)].store(push_second_jobs, std::memory_order_relaxed);
         push_second_jobs += work == 2;
         job_info[number & (JobInfoSize - 1)].store(work | (push_chunk << 8), std::memory_order_relaxed);
+        if (AheadBooksOn()) NoteAhead(number, work, run_start); // FEAT-SGT-079
     }
     u64 jobs_run = 0; ///< recorder thread: jobs taken from the queue
     std::unordered_map<const char*, u64> barrier_tags;         // under stage_mutex
