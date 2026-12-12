@@ -91,7 +91,7 @@ void NativeRenderer::ResolveVertexBuffers(const GraphicsPipeline& pipeline,
         bool via_near = false; // DIAG-170
         if (near_on && near_allowed && !sampled && base != 0 && sharp_size > 0 &&
             near_generation == buffer_generation && base >= near->begin &&
-            base + sharp_size <= near->end && near->dirty_pages.empty()) {
+            base + sharp_size <= near->end && !near->dirty_any.Any()) { // FEAT-SGT-079: no lock
             via_near = true;
             size = sharp_size;
             found = std::pair{vk::Buffer{Handle<VkBuffer_T>(near->buffer->NativeHandle())},
@@ -416,9 +416,14 @@ void NativeRenderer::CheckMirrorBind(Mirror& mirror, VAddr base, u64 size) {
                                                             .size = part});
                         });
     s.buffers_written = true;
+    u64 dirty_count;
+    {
+        std::scoped_lock books{write_books_mutex}; // FEAT-SGT-079
+        dirty_count = mirror.dirty_pages.size();
+    }
     mirror_checks.push_back({std::move(buffer), r.scheduler.CurrentTick() + 1, bytes, base,
                              frame, mirror.begin, mirror.end - mirror.begin, mirror.used_frame,
-                             mirror.dirty_pages.size()});
+                             dirty_count});
 #endif
 }
 

@@ -389,12 +389,15 @@ void NativeRenderer::OnNewMapping(VAddr address, u64 size) {
             UNREACHABLE_MSG("new guest mapping is not safely page aligned");
             std::terminate();
         }
-        for (const auto& range : *plan) {
-            auto& region = regions.at(range.region);
-            const auto count = (range.end - range.first) / 4096;
-            Native::ReserveAdditional(region.dirty_pages, count);
-            for (VAddr page = range.first; page < range.end; page += 4096)
-                prepared_pages.insert(page);
+        {
+            std::scoped_lock books{write_books_mutex}; // FEAT-SGT-079: the reserve may move the list
+            for (const auto& range : *plan) {
+                auto& region = regions.at(range.region);
+                const auto count = (range.end - range.first) / 4096;
+                Native::ReserveAdditional(region.dirty_pages, count);
+                for (VAddr page = range.first; page < range.end; page += 4096)
+                    prepared_pages.insert(page);
+            }
         }
         {
             std::scoped_lock dirty_lock{region_dirty_mutex};
@@ -409,6 +412,7 @@ void NativeRenderer::OnNewMapping(VAddr address, u64 size) {
     // unmap/map gap stay leased until the GPU completes their actual submission.
     if (auto* direct = r.buffer_cache.GetDirectMemory()) direct->OnUnmap(address, size);
     {
+        std::scoped_lock books{write_books_mutex}; // FEAT-SGT-079: before region_dirty_mutex
         std::scoped_lock dirty_lock{region_dirty_mutex};
         for (const auto& range : *plan) {
             auto& region = regions.at(range.region);
@@ -424,6 +428,7 @@ void NativeRenderer::OnNewMapping(VAddr address, u64 size) {
                 downloaded_ranges.erase(page);
             }
             region.dirty_sorted = false;
+            region.dirty_any.Set(!region.dirty_pages.empty()); // FEAT-SGT-079
         }
         remapped_pages.merge(prepared_pages);
     }

@@ -304,8 +304,8 @@ std::optional<std::pair<vk::Buffer, u64>> NativeRenderer::GuestBuffer(VAddr addr
             (!memo_m || MirrorOutsideCpuStacks(memo_m->begin, memo_m->end));
         const bool fresh =
             mirror_allowed && memo.generation == buffer_generation &&
-            (!memo_r || memo_r->dirty_pages.empty()) &&
-            (!memo_m || memo_m->dirty_pages.empty());
+            (!memo_r || !memo_r->dirty_any.Any()) && // FEAT-SGT-079: no lock
+            (!memo_m || !memo_m->dirty_any.Any());
         if (fresh) {
             if (memo_r) {
                 NATIVE_DIAGNOSTIC(++stats.region_binds);

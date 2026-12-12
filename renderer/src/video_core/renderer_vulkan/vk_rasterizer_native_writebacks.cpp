@@ -564,6 +564,7 @@ void NativeRenderer::FlushWritebacks() {
             // Only pixels were copied: do not mark guest padding as downloaded.
             const u64 texel_bytes = entry->info.num_bits / 8;
             try {
+              std::scoped_lock books{write_books_mutex}; // FEAT-SGT-079: before region_dirty_mutex
               {
                 std::scoped_lock lock{region_dirty_mutex};
                 for (const auto& copy : plan.linear) for (u32 row = 0; row < copy.height; ++row) {
@@ -589,6 +590,7 @@ void NativeRenderer::FlushWritebacks() {
                         Mirror& mirror = it->second;
                         for (VAddr page = Common::AlignDown(std::max(from, mirror.begin), 4096);
                              page < std::min(to, mirror.end); page += 4096) mirror.dirty_pages.push_back(page);
+                        mirror.dirty_any.Set(!mirror.dirty_pages.empty()); // FEAT-SGT-079
                     }
                 }
             } catch (...) {
@@ -665,6 +667,7 @@ void NativeRenderer::FlushWritebacks() {
                 if (copy_each) flush_deferred();
             }
             // NAT-146: regions over the picture's memory copy it in before their next use.
+            std::scoped_lock books{write_books_mutex}; // FEAT-SGT-079: before region_dirty_mutex
             if (RegionOver(address, size)) {
                 std::scoped_lock lock{region_dirty_mutex};
                 for (auto it = FirstRegion(address); // PERF-SGT-031
@@ -688,6 +691,7 @@ void NativeRenderer::FlushWritebacks() {
                      page < std::min<VAddr>(address + size, mirror.end); page += 4096) {
                     mirror.dirty_pages.push_back(page);
                 }
+                mirror.dirty_any.Set(!mirror.dirty_pages.empty()); // FEAT-SGT-079
             }
         } else {
             UNREACHABLE_MSG("native image download recording failed");

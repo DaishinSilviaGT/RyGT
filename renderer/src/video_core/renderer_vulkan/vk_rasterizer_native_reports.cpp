@@ -47,9 +47,13 @@ void NativeRenderer::VerifyMirrors() {
         for (; g < granules && hashed < budget; ++g) {
             const VAddr from = mirror.begin + g * MirrorGranule;
             const u64 size = std::min<u64>(MirrorGranule, mirror.end - from);
-            const bool dirty = std::ranges::any_of(mirror.dirty_pages, [&](VAddr page) {
-                return page >= from && page < from + size;
-            });
+            bool dirty;
+            {
+                std::scoped_lock books{write_books_mutex}; // FEAT-SGT-079
+                dirty = std::ranges::any_of(mirror.dirty_pages, [&](VAddr page) {
+                    return page >= from && page < from + size;
+                });
+            }
             if (dirty) {
                 mirror.hashes[g] = 0; // copied in at the next use, hashed again after
                 continue;
@@ -84,8 +88,12 @@ void NativeRenderer::VerifyMirrors() {
                                 mirror.begin, mirror.end - mirror.begin, from, size, frame,
                                 mirror.used_frame);
                 }
-                for (VAddr page = from; page < from + size; page += 4096) {
-                    mirror.dirty_pages.push_back(page); // copied in again at the next use
+                {
+                    std::scoped_lock books{write_books_mutex}; // FEAT-SGT-079
+                    for (VAddr page = from; page < from + size; page += 4096) {
+                        mirror.dirty_pages.push_back(page); // copied in again at the next use
+                    }
+                    mirror.dirty_any.Set(true);
                 }
                 mirror.hashes[g] = 0;
                 continue;
@@ -460,10 +468,13 @@ void NativeRenderer::DumpFrame(const std::filesystem::path& dir) {
                                            offset, bytes);
             region_manifest += " dirty_pages=";
             bool has_dirty = false;
-            for (const VAddr page : region.dirty_pages) {
-                if (page < limit && page + 4096 > begin) {
-                    region_manifest += fmt::format("{:#x},", page);
-                    has_dirty = true;
+            {
+                std::scoped_lock books{write_books_mutex}; // FEAT-SGT-079
+                for (const VAddr page : region.dirty_pages) {
+                    if (page < limit && page + 4096 > begin) {
+                        region_manifest += fmt::format("{:#x},", page);
+                        has_dirty = true;
+                    }
                 }
             }
             if (!has_dirty) region_manifest += "none";
@@ -946,6 +957,11 @@ void NativeRenderer::Report() {
              crowded,
              busiest.empty() ? std::string{" none"} : busiest);
     report_base = {uploads, upload_bytes, evicted, stale};
+    size_t dynamic_count;
+    {
+        std::scoped_lock books{write_books_mutex}; // FEAT-SGT-079
+        dynamic_count = dynamic_granules.size();
+    }
     LOG_INFO(Render_Vulkan,
              "NAT-100 native (10 s): {} draws, {} dispatches, {} skipped, {} without pipeline, "
              "{} indirect draws ({} not drawn, NAT-161); "
@@ -994,7 +1010,7 @@ void NativeRenderer::Report() {
              mirrors.size(), mirror_bytes / 1048576.0,
              stats.mirror_binds, stats.mirrors_made, stats.mirror_made_bytes / 1048576.0,
              stats.mirrors_dropped, stats.mirrors_evicted, stats.mirror_over_budget,
-             stats.mirror_refresh_pages, dynamic_granules.size(), stats.texture_memo_hits,
+             stats.mirror_refresh_pages, dynamic_count, stats.texture_memo_hits,
              stats.texture_lookups, stats.buffer_memo_hits, stats.vertex_near,
              stats.vertex_skipped, stats.prepared_used, stats.prepared_missing,
              fmt::join(stats.prepared_rejected, "/"), prepare_stats.made.load(),

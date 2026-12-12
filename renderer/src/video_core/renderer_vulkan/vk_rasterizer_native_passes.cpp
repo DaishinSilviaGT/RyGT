@@ -341,21 +341,24 @@ bool NativeRenderer::LeaveContext(RecordContext& want, u32 place) {
                 const auto take = [](std::atomic<u64>& v) { return v.exchange(0, std::memory_order_relaxed); };
                 LOG_WARNING(Render_Vulkan,
                             "FEAT-SGT-079 leaf locks in 10 s: mirror candidates taken {} times, found held "
-                            "{}; stencil owners taken {} times, found held {}",
+                            "{}; stencil owners taken {} times, found held {}; write books taken {} "
+                            "times, found held {}",
                             take(mirror_queue_mutex.taken), take(mirror_queue_mutex.contended),
-                            take(stencil_owners_mutex.taken), take(stencil_owners_mutex.contended));
+                            take(stencil_owners_mutex.taken), take(stencil_owners_mutex.contended),
+                            take(write_books_mutex.taken), take(write_books_mutex.contended));
                 if (StopRuleOn()) {
                     LOG_WARNING(Render_Vulkan,
                                 "FEAT-SGT-079 stop rule in 10 s: asked {} times, waited {}, both asked "
                                 "at once {}, gave up after 2 s {}, parked at a work's start {}, write sorts "
                                 "that did not ask {}; by site: make region {}, write sort {}, drop mirrors "
-                                "{}, drop regions {}, per-frame drops {}, pending mirrors {}, eviction {}",
+                                "{}, drop regions {}, per-frame drops {}, pending mirrors {}, eviction {}, "
+                                "page copies {}",
                                 take(stop_requests), take(stop_waits), take(stop_collisions),
                                 take(stop_gave_up), take(stop_parks), take(stop_sort_skipped),
                                 take(stop_site_requests[0]), take(stop_site_requests[1]),
                                 take(stop_site_requests[2]), take(stop_site_requests[3]),
                                 take(stop_site_requests[4]), take(stop_site_requests[5]),
-                                take(stop_site_requests[6]));
+                                take(stop_site_requests[6]), take(stop_site_requests[7]));
                 }
             }
             locks_reported = now;

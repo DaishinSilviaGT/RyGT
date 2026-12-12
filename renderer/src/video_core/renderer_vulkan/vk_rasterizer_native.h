@@ -725,6 +725,25 @@ private:
     void DropLongSets(std::span<const u64> dead_handles);
     void FlushLongSets();
 
+    /// FEAT-SGT-079: whether a dirty_pages list holds anything, kept in step with it under
+    /// write_books_mutex and read with no lock on the per-bind path (a relaxed atomic that copies
+    /// and moves, so Region and Mirror stay movable).
+    struct DirtyFlag {
+        std::atomic<bool> value{false};
+        DirtyFlag() = default;
+        DirtyFlag(bool on) noexcept : value{on} {}
+        DirtyFlag(const DirtyFlag& other) noexcept : value{other.Any()} {}
+        DirtyFlag& operator=(const DirtyFlag& other) noexcept {
+            Set(other.Any());
+            return *this;
+        }
+        bool Any() const {
+            return value.load(std::memory_order_relaxed);
+        }
+        void Set(bool on) {
+            value.store(on, std::memory_order_relaxed);
+        }
+    };
     /// NAT-114: a range shaders write that no single imported view holds lives in a buffer of
     /// its own on the GPU (a region), filled from guest memory when made; every later binding
     /// over it uses the region, and CPU writes to its pages are copied in before the next use.
@@ -733,6 +752,7 @@ private:
         VAddr end = 0;
         std::unique_ptr<Native::Rhi::Buffer> buffer;
         std::vector<VAddr> dirty_pages; ///< written by the CPU since the last use
+        DirtyFlag dirty_any; ///< FEAT-SGT-079: !dirty_pages.empty(), read with no lock
         /// FIX-194: pages the CPU wrote, with the frame of the last write, whose bytes in
         /// guest memory are what the region holds except for the CPU's new writes (what
         /// FIX-173's compare needs). Pages not here are copied in whole at the next write.
@@ -759,6 +779,7 @@ private:
                 dirty_pages.push_back(page);
             }
             dirty_sorted = false;
+            dirty_any.Set(true); // FEAT-SGT-079 (the caller holds write_books_mutex)
         }
     };
     bool read_clean_sources = false;
@@ -1056,6 +1077,7 @@ private:
         VAddr end = 0;
         std::unique_ptr<Native::Rhi::Buffer> buffer;
         std::vector<VAddr> dirty_pages; ///< written by the CPU (or written back) since copied
+        DirtyFlag dirty_any; ///< FEAT-SGT-079: !dirty_pages.empty(), read with no lock
         u64 used_frame = 0;
         std::vector<u64> hashes; ///< FIX-176: guest memory per 64 KB granule when last verified
     };
@@ -1123,7 +1145,7 @@ private:
         stop_parks{0};
     std::atomic<u64> stop_sort_skipped{0}; ///< write sorts past the early return that did not ask
     /// Outermost requests by site: make region, write sort, drop mirrors, drop regions,
-    /// per-frame drops, pending mirrors, eviction.
+    /// per-frame drops, pending mirrors, eviction, page copies.
     std::array<std::atomic<u64>, 8> stop_site_requests{};
     static inline thread_local u32 t_stop_depth = 0;
     static inline thread_local u32 t_work_depth = 0;
@@ -1144,6 +1166,11 @@ private:
     };
     CountedMutex mirror_queue_mutex;   ///< mirror_candidates and pending_mirrors
     CountedMutex stencil_owners_mutex; ///< stencil_owners
+    /// FEAT-SGT-079: the CPU-write books (the regions' and mirrors' dirty_pages, dirty_sorted and
+    /// dirty_any, mirror_writes, dynamic_granules, dynamic_strikes). Not a leaf: taken before
+    /// region_dirty_mutex and buffer_map_mutex where both are needed, never after them; no stop
+    /// is asked while it is held.
+    CountedMutex write_books_mutex;
     std::chrono::steady_clock::time_point locks_reported{};
     std::unordered_map<VAddr, MirrorCandidate> mirror_candidates; ///< by page of the range start
     std::vector<std::pair<VAddr, VAddr>> pending_mirrors;          ///< made at a list's start

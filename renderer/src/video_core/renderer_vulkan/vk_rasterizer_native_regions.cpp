@@ -196,11 +196,13 @@ NativeRenderer::Region* NativeRenderer::MakeRegion(VAddr address, u64 size, bool
                                         .size = old.end - old.begin});
         s.keep.push_back(std::move(old.buffer)); // freed once the list ran
         // FIX-173: CPU writes to it not copied in yet are copied in at the new one's next use.
+        std::scoped_lock books{write_books_mutex}; // FEAT-SGT-079
         region.dirty_pages.insert(region.dirty_pages.end(), old.dirty_pages.begin(),
                                   old.dirty_pages.end());
         region.cpu_pages->merge(*old.cpu_pages);
         region.gpu_pages->merge(*old.gpu_pages);
         region.dirty_sorted = false;
+        region.dirty_any.Set(!region.dirty_pages.empty());
     }
     s.buffers_written = true;
     // CPU writes to it from now on are copied in before its next use.
@@ -254,6 +256,9 @@ void NativeRenderer::SortRegionWrites() {
         stack_retirements.swap(pending_stack_retirements);
     }
     for (const auto& [begin, end] : stack_retirements) DropMirrors(begin, end - begin);
+    // FEAT-SGT-079: the books are filed under their lock. A mirror found CPU-written is dropped
+    // with it released (the stop is asked with no lock held) and looked up again by its start.
+    std::unique_lock books{write_books_mutex};
     for (const auto& [begin, end] : writes) {
         // PERF-GT7-003/006: regions do not overlap; start at the possible
         // predecessor and stop at the write's end instead of scanning the map.
@@ -270,6 +275,7 @@ void NativeRenderer::SortRegionWrites() {
                     (std::min(end, region.end) - std::max(begin, region.begin) + 4095) / 4096,
                     std::memory_order_relaxed); // DIAG-GTS-411
                 region.dirty_sorted = false;
+                region.dirty_any.Set(!region.dirty_pages.empty()); // FEAT-SGT-079
             }
         }
         // FIX-173: copies of pages no region holds are not needed.
@@ -331,29 +337,39 @@ void NativeRenderer::SortRegionWrites() {
                 dynamic = false;
             }
             if (dynamic) {
-                if (!turn_stop) turn_stop.emplace(*this, 1); // FEAT-SGT-079: before the map lock
-                if(mirror_diag)NoteMirrorDiagnostic(MirrorCpuDrop,begin,end,mirror.begin,mirror.end,unmap_generation.load(),blocked_granule,blocked_age);
-                mirror_bytes -= mirror.end - mirror.begin;
-                ChunkGateChange(mirror.begin, mirror.end); // FEAT-SGT-079
-                NATIVE_DIAGNOSTIC(++stats.mirrors_dropped);
-                ++buffer_generation; // OPT-003
-                buffer_log.Note(mirror.begin, mirror.end, true); // OPT-010
-                retired_watch_ranges.emplace_back(mirror.begin, mirror.end);
-                std::unique_lock map_lock{buffer_map_mutex};
-                NoteOwnedMapChange(); // PERF-GT7-133
-                it = mirrors.erase(it); // freed once the GPU is done with it
-                RebuildMirrorIndex(); // PERF-SGT-046
+                const VAddr key = it->first, mirror_end = mirror.end;
+                books.unlock(); // FEAT-SGT-079: no stop is asked under it
+                if (!turn_stop) turn_stop.emplace(*this, 1); // FEAT-SGT-079: before any lock
+                if (const auto found = mirrors.find(key);
+                    found != mirrors.end() && found->second.end == mirror_end) {
+                    Mirror& dropped = found->second;
+                    if(mirror_diag)NoteMirrorDiagnostic(MirrorCpuDrop,begin,end,dropped.begin,dropped.end,unmap_generation.load(),blocked_granule,blocked_age);
+                    mirror_bytes -= dropped.end - dropped.begin;
+                    ChunkGateChange(dropped.begin, dropped.end); // FEAT-SGT-079
+                    NATIVE_DIAGNOSTIC(++stats.mirrors_dropped);
+                    ++buffer_generation; // OPT-003
+                    buffer_log.Note(dropped.begin, dropped.end, true); // OPT-010
+                    retired_watch_ranges.emplace_back(dropped.begin, dropped.end);
+                    std::unique_lock map_lock{buffer_map_mutex};
+                    NoteOwnedMapChange(); // PERF-GT7-133
+                    mirrors.erase(found); // freed once the GPU is done with it
+                    RebuildMirrorIndex(); // PERF-SGT-046
+                }
+                books.lock();
+                it = mirrors.lower_bound(key); // FEAT-SGT-079: the mirror after it
                 continue;
             }
             for (VAddr page = from; page < to; page += 4096) {
                 mirror.dirty_pages.push_back(page);
             }
+            mirror.dirty_any.Set(!mirror.dirty_pages.empty()); // FEAT-SGT-079
             ++it;
         }
     }
     if (mirror_writes.size() > 1'000'000) {
         mirror_writes.clear();
     }
+    books.unlock();
     if (StopRuleOn() && !turn_stop && stack_retirements.empty()) {
         stop_sort_skipped.fetch_add(1, std::memory_order_relaxed); // FEAT-SGT-079
     }
@@ -417,6 +433,7 @@ void NativeRenderer::NoteMirrorDiagnostic(u32 reason,u64 requested_begin,u64 req
 
 bool NativeRenderer::IsDynamic(VAddr begin, VAddr end, u64* blocked_granule, u64* blocked_age) {
     constexpr u64 DynamicFrames = 600; // then the granule may be mirrored again
+    std::scoped_lock books{write_books_mutex}; // FEAT-SGT-079
     if (dynamic_granules.empty()) {
         return false;
     }
@@ -468,7 +485,7 @@ std::optional<std::pair<vk::Buffer, u64>> NativeRenderer::MirrorBuffer(VAddr add
     }
     SortRegionWrites();
     Mirror* mirror = MirrorHolding(address, size);
-    if (mirror && !mirror->dirty_pages.empty() && !Ctx().stream.list) {
+    if (mirror && mirror->dirty_any.Any() && !Ctx().stream.list) { // FEAT-SGT-079: no lock
         Begin(); // a new list makes the pending mirrors first (they can take this one in)
         mirror = MirrorHolding(address, size);
     }
@@ -567,7 +584,7 @@ bool NativeRenderer::RefreshMirror(Mirror& mirror) {
     Native::OrderedTiming::Scope ordered_timing{Native::OrderedTiming::RefreshMirror}; // DIAG-SGT-023
     { Native::CpuStackRegistry::Lease lease{Native::CpuStacks()};
       if (!lease.Allowed(mirror.begin, mirror.end)) return false; }
-    if (mirror.dirty_pages.empty()) {
+    if (!mirror.dirty_any.Any()) { // FEAT-SGT-079: the per-bind test, with no lock
         return true;
     }
     // PERF-SGT-062: with a list open (no Begin() that could make or drop mirrors), the pages are
@@ -579,12 +596,22 @@ bool NativeRenderer::RefreshMirror(Mirror& mirror) {
     Mirror* const original = &mirror;
     auto* direct = r.buffer_cache.GetDirectMemory();
     if (!direct) return false;
+    // FEAT-SGT-079: copies are recorded with the other recorder at rest (asked with no lock
+    // held); the generation test below and the pages taken under the lock look again after.
+    TurnStop turn_stop{*this, 7};
     const u64 generation = buffer_generation;
     Stream& s = Begin();
     if (buffer_generation != generation ||
         MirrorHolding(mirror_begin, mirror_end - mirror_begin) != original) return false;
     std::vector<VAddr> pages;
-    pages.swap(mirror.dirty_pages);
+    {
+        std::scoped_lock books{write_books_mutex}; // FEAT-SGT-079
+        pages.swap(mirror.dirty_pages);
+        mirror.dirty_any.Set(false);
+    }
+    if (pages.empty()) {
+        return true; // FEAT-SGT-079: copied by the other recorder meanwhile
+    }
     GlobalBarrier();
     const bool copied = CopiedMirrors(); // PERF-SGT-265
     const vk::Buffer dst{Handle<VkBuffer_T>(mirror.buffer->NativeHandle())};
@@ -616,14 +643,20 @@ bool NativeRenderer::RefreshMirror(Mirror& mirror) {
                                                        .size = bytes});
                                 });
         }
+        bool allowed;
         {
             Native::CpuStackRegistry::Lease lease{Native::CpuStacks()};
-            if (!lease.Allowed(mirror.begin, mirror.end)) {
+            allowed = lease.Allowed(mirror.begin, mirror.end);
+            if (allowed) WatchPages(run_begin, run_end - run_begin);
+        }
+        if (!allowed) {
+            {
+                std::scoped_lock books{write_books_mutex}; // FEAT-SGT-079: not under the lease
                 mirror.dirty_pages.insert(mirror.dirty_pages.end(), pages.begin(), pages.end());
-                s.buffers_written = true;
-                return false;
+                mirror.dirty_any.Set(!mirror.dirty_pages.empty());
             }
-            WatchPages(run_begin, run_end - run_begin);
+            s.buffers_written = true;
+            return false;
         }
         if (copied) {
             // PERF-SGT-265: read after the pages are watched, so a write racing with the read
@@ -978,10 +1011,13 @@ void NativeRenderer::MakePendingMirrors() {
             for (VAddr page = begin; page < end; page += 4096) unfilled.push_back(page);
         }
         NoteOwnedMapChange(); // PERF-GT7-133
+        // FEAT-SGT-079: no books lock (under the map lock): the mirror is not in the map yet.
+        const bool unfilled_any = !unfilled.empty();
         mirrors.emplace(begin, Mirror{.begin = begin,
                                       .end = end,
                                       .buffer = std::move(buffer),
                                       .dirty_pages = std::move(unfilled),
+                                      .dirty_any = unfilled_any,
                                       .used_frame = frame});
         RebuildMirrorIndex(); // PERF-SGT-046
         copied = true;
@@ -1454,29 +1490,45 @@ void NativeRenderer::CompleteCpuWriteback(CpuWritebackBatch& batch) {
 void NativeRenderer::RefreshRegion(Region& region, VAddr address, u64 size) {
     Native::OrderedTiming::Scope ordered_timing{Native::OrderedTiming::RefreshRegion}; // DIAG-SGT-023
     SortRegionWrites();
-    auto& dirty = region.dirty_pages;
-    if (dirty.empty() || size == 0) {
+    if (!region.dirty_any.Any() || size == 0) { // FEAT-SGT-079: the per-bind test, with no lock
         return;
     }
     if (QueueCommit(CommitKind::RefreshRegion, &region, address, size)) {
         return; // PERF-SGT-062: copied at the commit (the pages stay dirty until then)
-    }
-    if (!region.dirty_sorted) {
-        std::ranges::sort(dirty);
-        dirty.erase(std::unique(dirty.begin(), dirty.end()), dirty.end());
-        region.dirty_sorted = true;
     }
     // Regions survive scene changes and may hold unrelated allocations. Refresh only the
     // pages this operation uses; the rest stay pending, with their original CPU snapshots,
     // until a later operation uses them. GPU-written bytes still come from the region.
     const VAddr begin = Common::AlignDown(std::max(address, region.begin), 4096);
     const VAddr end = std::min(region.end, address + size);
-    const auto first = std::lower_bound(dirty.begin(), dirty.end(), begin);
-    const auto last = std::lower_bound(first, dirty.end(), end);
-    if (first == last) {
+    // FEAT-SGT-079: the list is sorted and its pages in range found under the books' lock. The
+    // copies are recorded with the other recorder at rest: the stop is asked (with no lock held)
+    // only when there are pages in range, and they are looked at again once it is granted.
+    std::vector<VAddr> pages;
+    size_t sorted_size = 0;
+    const auto pages_in_range = [&](bool take) {
+        std::scoped_lock books{write_books_mutex};
+        auto& dirty = region.dirty_pages;
+        if (!region.dirty_sorted) {
+            std::ranges::sort(dirty);
+            dirty.erase(std::unique(dirty.begin(), dirty.end()), dirty.end());
+            region.dirty_sorted = true;
+        }
+        const auto first = std::lower_bound(dirty.begin(), dirty.end(), begin);
+        const auto last = std::lower_bound(first, dirty.end(), end);
+        if (take) {
+            pages.assign(first, last);
+            sorted_size = dirty.size();
+        }
+        return first != last;
+    };
+    if (!pages_in_range(false)) {
         return;
     }
-    std::vector<VAddr> pages(first, last);
+    TurnStop turn_stop{*this, 7};
+    if (!pages_in_range(true)) {
+        return;
+    }
 #if !defined(NDEBUG)
     const auto refresh_start = std::chrono::steady_clock::now();
     struct Timed {
@@ -1645,8 +1697,19 @@ void NativeRenderer::RefreshRegion(Region& region, VAddr address, u64 size) {
             }
         }
     }
-    dirty.erase(first, last);
-    if (dedup_download_pages) region.recent_downloads = {};
+    {
+        // FEAT-SGT-079: the pages taken leave the list, found again under the lock (pages added
+        // since stay: they lie past the sorted_size entries that were sorted).
+        std::scoped_lock books{write_books_mutex};
+        auto& dirty = region.dirty_pages;
+        const auto sorted_end =
+            region.dirty_sorted ? dirty.end()
+                                : dirty.begin() + std::ptrdiff_t(std::min(sorted_size, dirty.size()));
+        const auto first = std::lower_bound(dirty.begin(), sorted_end, begin);
+        dirty.erase(first, std::lower_bound(first, sorted_end, end));
+        region.dirty_any.Set(!dirty.empty());
+        if (dedup_download_pages) region.recent_downloads = {};
+    }
     // PERF-104 (port of shadgt7's switch): consecutive pages are watched again in one call.
     // SHADGT_NATIVE_REFRESH_BATCH=0: each page on its own (diagnosis).
     static const bool watch_batch = [] {
