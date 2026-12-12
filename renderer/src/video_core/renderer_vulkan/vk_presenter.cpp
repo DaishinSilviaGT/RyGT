@@ -1456,22 +1456,8 @@ Frame* Presenter::PrepareNativeFrame(NativeRenderer& native,
     } else if (swapchain.IsHybridHDR() && RytyGtsInRace() &&
                display && scene_sequence && (RytyFrameGen::Requested() || IsHybridDlssGActive()) &&
                !rasterizer->GetTemporalDlss().Enabled()) {
-        const bool copied =
-            rasterizer->GetTemporalDlss().CopyFrameGenerationInputs(
-                scene_sequence - 1, frame->framegen_scene, false);
-
-        static u64 attempts{};
-        static u64 accepted{};
-        ++attempts;
-        if (copied) ++accepted;
-
-        if (attempts <= 10 || attempts % 600 == 0) {
-            LOG_INFO(Render_Vulkan,
-                "HYBRID-FG-SNAPSHOT: attempts={} accepted={} sequence={} copied={}",
-                attempts, accepted, scene_sequence - 1, copied);
-        }
-
-        // The captured depth and motion snapshot is consumed by FG.
+        rasterizer->GetTemporalDlss().CopyFrameGenerationInputs(
+            scene_sequence - 1, frame->framegen_scene, false);
     }
     if (!display) {
         return PrepareBlankFrame(false, frame);
@@ -1769,23 +1755,6 @@ Frame* Presenter::PrepareNativeFrame(NativeRenderer& native,
     }
     pp_settings.srgb_input =
         attribute.attrib.pixel_format == Libraries::VideoOut::PixelFormat::A2R10G10B10Srgb;
-    if (swapchain.IsHybridHDR() && (RytyFrameGen::Requested() || IsHybridDlssGActive()) &&
-        frame->framegen_scene.inputs.valid) {
-        static u64 probes{};
-        static u64 split_frames{};
-
-        const bool split = display->hud_black && display->hud_white;
-        ++probes;
-        if (split) ++split_frames;
-
-        if (probes <= 10 || probes % 600 == 0) {
-            LOG_INFO(Render_Vulkan,
-                "HYBRID-FG-HUD: frames={} split_frames={} split={} race={} output_view={} ui_layer={} image={}x{} hdr={}",
-                probes, split_frames, split, display->hud_race,
-                bool(display->output_view), bool(ui_layer_view),
-                image_size.width, image_size.height, frame->is_hdr);
-        }
-    }
 
     if (swapchain.IsHybridHDR() && (RytyFrameGen::Requested() || IsHybridDlssGActive()) &&
         frame->framegen_scene.inputs.valid &&
@@ -1794,14 +1763,6 @@ Frame* Presenter::PrepareNativeFrame(NativeRenderer& native,
         !display->output_view && !ui_layer_view) {
         PrepareHudlessReference(*frame, pass_cmdbuf, view_format,
                                  image_view, image_size);
-
-        static u64 hudless_frames{};
-        if (++hudless_frames <= 10 || hudless_frames % 600 == 0) {
-            LOG_INFO(Render_Vulkan,
-                "HYBRID-FG-HUDLESS: count={} input={}x{} output={}x{}",
-                hudless_frames, image_size.width, image_size.height,
-                frame->width, frame->height);
-        }
     } else {
         PrepareHudlessReference(*frame, pass_cmdbuf, view_format);
     }
@@ -2548,16 +2509,6 @@ void Presenter::Present(Frame* frame, bool is_reusing_frame, bool is_game_frame,
                 fg_inputs.hudless = dst;
                 fg_inputs.hudless_view = snapshot.hybrid_hudless_view.get();
                 fg_inputs.hudless_size = target;
-
-                static u64 padded{};
-                if (++padded <= 10 || padded % 600 == 0) {
-                    LOG_INFO(Render_Vulkan,
-                        "HYBRID-FG-HUD-PAD: count={} source={}x{} target={}x{} rect=({},{} {}x{})",
-                        padded, source.width, source.height,
-                        target.width, target.height,
-                        rect.offset.x, rect.offset.y,
-                        rect.extent.width, rect.extent.height);
-                }
             }
         }
 
@@ -2631,8 +2582,10 @@ void Presenter::Present(Frame* frame, bool is_reusing_frame, bool is_game_frame,
 
     const u64 present_tick = scheduler.Flush(info);
 
-    if (swapchain.IsHybridHDR()) {
+    bool ready = true;
+    if (hybrid) {
         scheduler.WaitSubmitted(present_tick);
+        ready = swapchain.WaitForHybridPresent(); // FIX-SGT-472
     }
     steps.Lap(4);
 
@@ -2649,7 +2602,7 @@ void Presenter::Present(Frame* frame, bool is_reusing_frame, bool is_game_frame,
             trace->lock_acquired = Common::FrameQueueTrace::Now(trace->ticket);
 #endif
         steps.Lap(5);
-        const bool presented = swapchain.Present(anti_lag_frame);
+        const bool presented = ready && swapchain.Present(anti_lag_frame);
 
         if (hybrid) {
             const vk::SubmitInfo completion{};
@@ -2660,13 +2613,6 @@ void Presenter::Present(Frame* frame, bool is_reusing_frame, bool is_game_frame,
             ASSERT_MSG(result == vk::Result::eSuccess,
                 "Hybrid frame completion failed: {}",
                 vk::to_string(result));
-
-            static bool logged = false;
-            if (!logged) {
-                logged = true;
-                LOG_INFO(Render_Vulkan,
-                    "HYBRID-FG-LIFETIME: deferred frame completion active");
-            }
         }
 #ifndef NDEBUG
         if (trace) {

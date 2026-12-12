@@ -1,6 +1,6 @@
 #ifdef _WIN32
 
-// FEAT-SGT-465: Present Hybrid HDR through DXGI when Vulkan cannot present HDR10.
+// FEAT-SGT-465, FIX-SGT-472
 class HybridHdrBackend {
 public:
     using DevicePtr = Microsoft::WRL::ComPtr<ID3D11Device>;
@@ -13,7 +13,8 @@ public:
         Destroy();
     }
 
-    bool Create(HWND hwnd, uint32_t width, uint32_t height, bool keyed_mutex, bool try_dlssg) {
+    bool Create(HWND hwnd, uint32_t width, uint32_t height, bool keyed_mutex, bool try_dlssg,
+                vk::PresentModeKHR mode) {
         frame_width = width;
         frame_height = height;
 #ifdef RYTY_GPU
@@ -119,15 +120,16 @@ public:
         sd.Scaling = DXGI_SCALING_STRETCH;
         sd.AlphaMode = DXGI_ALPHA_MODE_IGNORE;
 
-        const char* pacing_setting =
-            std::getenv("RYGT_HYBRID_HDR_PACING");
-
-        const bool pacing_enabled =
-            pacing_setting && pacing_setting[0] == '1';
-
-        if (pacing_enabled) {
-            sd.Flags |=
-                DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT;
+        sync_interval = mode == vk::PresentModeKHR::eFifo ? 1u : 0u;
+        if (mode == vk::PresentModeKHR::eImmediate) {
+            Microsoft::WRL::ComPtr<IDXGIFactory5> factory5;
+            BOOL tearing{};
+            if (SUCCEEDED(factory.As(&factory5)) &&
+                SUCCEEDED(factory5->CheckFeatureSupport(DXGI_FEATURE_PRESENT_ALLOW_TEARING,
+                                                        &tearing, sizeof(tearing))) && tearing) {
+                sd.Flags |= DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING;
+                present_flags = DXGI_PRESENT_ALLOW_TEARING;
+            }
         }
 
         Microsoft::WRL::ComPtr<IDXGISwapChain1> chain;
@@ -143,23 +145,6 @@ public:
         if (FAILED(chain.As(&swapchain))) {
             return false;
         }
-
-        if (pacing_enabled) {
-            if (FAILED(swapchain->SetMaximumFrameLatency(1))) {
-                return false;
-            }
-
-            latency_event =
-                swapchain->GetFrameLatencyWaitableObject();
-
-            if (!latency_event) {
-                return false;
-            }
-        }
-
-        LOG_INFO(Render_Vulkan,
-            "HYBRID-PACING: DXGI waitable object enabled={}",
-            latency_event != nullptr);
 
         constexpr auto color =
             DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020;
@@ -263,21 +248,7 @@ public:
 
         }
 
-        const char* async_setting =
-            std::getenv("RYGT_HYBRID_HDR_ASYNC");
-
-        async_enabled =
-            !async_setting || async_setting[0] != '0';
-
-        if (async_enabled) {
-            worker = std::thread([this] {
-                PresenterLoop();
-            });
-        }
-
-        LOG_INFO(Render_Vulkan,
-            "HYBRID-ASYNC: enabled={}", async_enabled);
-
+        worker = std::thread([this] { PresenterLoop(); });
         LOG_INFO(Render_Vulkan,
             "HYBRID-HDR3: DXGI HDR10 backend created {}x{}, {} slots",
             width, height, slot_count);
@@ -380,45 +351,34 @@ public:
         return true;
     }
 
-    bool Present(VkImage source, bool generated = false) {
+    bool WaitForSpace(uint32_t count) {
+#ifdef RYTY_GPU
+        if (hybrid_dlssg) {
+            return hybrid_dlssg->WaitForFrame();
+        }
+#endif
+        std::unique_lock lock(queue_mutex);
+        if (!queue_cv.wait_for(lock, std::chrono::seconds(10), [this, count] {
+                return pending + count <= slot_count || worker_failed || stopping;
+            })) {
+            LOG_ERROR(Render_Vulkan, "HYBRID-ASYNC: free slot timeout");
+            return false;
+        }
+        return !worker_failed && !stopping;
+    }
+
+    bool Present(VkImage source) {
         auto& slot = slots[next_slot];
-
-        if (!async_enabled) {
-            slot.generated = generated;
-
-            if (!SubmitCopy(slot, source) ||
-                !PresentSlotImage(slot)) {
-                return false;
-            }
-
-            next_slot = (next_slot + 1) % slot_count;
-            return true;
-        }
-
         {
-            std::unique_lock lock(queue_mutex);
-
-            if (!queue_cv.wait_for(
-                    lock, std::chrono::seconds(10), [this] {
-                        return pending < slot_count ||
-                               worker_failed || stopping;
-                    })) {
-                LOG_ERROR(Render_Vulkan,
-                    "HYBRID-ASYNC: free slot timeout");
-                return false;
-            }
-
-            if (worker_failed || stopping) {
+            std::lock_guard lock(queue_mutex);
+            if (pending >= slot_count || worker_failed || stopping) {
                 return false;
             }
         }
-
-        slot.generated = generated;
 
         if (!SubmitCopy(slot, source)) {
             return false;
         }
-
 
         {
             std::lock_guard lock(queue_mutex);
@@ -561,13 +521,6 @@ private:
             return false;
         }
 
-        if (latency_event &&
-            WaitForSingleObject(latency_event, 5000) != WAIT_OBJECT_0) {
-            LOG_ERROR(Render_Vulkan,
-                "HYBRID-PACING: DXGI latency wait failed");
-            return false;
-        }
-
         if (slot.mutex->AcquireSync(1, 5000) != S_OK) {
             return false;
         }
@@ -588,7 +541,7 @@ private:
             return false;
         }
 
-        const HRESULT presented = swapchain->Present(1, 0);
+        const HRESULT presented = swapchain->Present(sync_interval, present_flags);
 
         if (FAILED(presented)) {
             LOG_ERROR(Render_Vulkan,
@@ -597,69 +550,12 @@ private:
             return false;
         }
 
-        const auto now = std::chrono::steady_clock::now();
-
-        if (last_present.time_since_epoch().count()) {
-            const double ms =
-                std::chrono::duration<double, std::milli>(
-                    now - last_present).count();
-
-            const unsigned transition =
-                (last_generated ? 2u : 0u) |
-                (slot.generated ? 1u : 0u);
-
-            transition_sum[transition] += ms;
-            ++transition_count[transition];
-
-            pacing_sum += ms;
-            pacing_min = std::min(pacing_min, ms);
-            pacing_max = std::max(pacing_max, ms);
-
-            if (++pacing_count == 600) {
-                LOG_INFO(Render_Vulkan,
-                    "HYBRID-PACING: FPS={:.1f} avg={:.3f}ms min={:.3f}ms max={:.3f}ms",
-                    1000.0 * pacing_count / pacing_sum,
-                    pacing_sum / pacing_count,
-                    pacing_min, pacing_max);
-
-                for (unsigned i = 0; i < 4; ++i) {
-                    if (transition_count[i]) {
-                        LOG_INFO(Render_Vulkan,
-                            "HYBRID-CADENCE: {}->{} count={} avg={:.3f}ms",
-                            (i & 2) ? "FG" : "REAL",
-                            (i & 1) ? "FG" : "REAL",
-                            transition_count[i],
-                            transition_sum[i] / transition_count[i]);
-                    }
-                }
-
-                transition_sum.fill(0);
-                transition_count.fill(0);
-
-                pacing_count = 0;
-                pacing_sum = 0;
-                pacing_min = 1e9;
-                pacing_max = 0;
-            }
-        }
-
-        last_present = now;
-        last_generated = slot.generated;
-
-        if (++frames == 1 || frames % 600 == 0) {
-            LOG_INFO(Render_Vulkan,
-                "HYBRID-HDR3: presented {} HDR frames", frames);
-        }
-
         return true;
     }
 
     void PresenterLoop() {
         SetThreadDescription(
             GetCurrentThread(), L"shadGT:HybridPresenter");
-
-        LOG_INFO(Render_Vulkan,
-            "HYBRID-ASYNC: presenter thread started");
 
         for (;;) {
             {
@@ -696,9 +592,6 @@ private:
                 break;
             }
         }
-
-        LOG_INFO(Render_Vulkan,
-            "HYBRID-ASYNC: presenter thread stopped");
     }
 
     bool ImportTexture(PresentSlot& slot,
@@ -841,7 +734,6 @@ private:
                 vk.vkDestroyFence(device, slot.fence, nullptr);
             }
 
-
         }
 
         if (pool) {
@@ -875,10 +767,6 @@ private:
             slot.mutex.Reset();
             slot.texture.Reset();
         }
-        if (latency_event) {
-            CloseHandle(latency_event);
-            latency_event = nullptr;
-        }
 
         swapchain.Reset();
 
@@ -901,8 +789,6 @@ private:
         VkDeviceMemory shared_memory{};
         VkCommandBuffer command{};
         VkFence fence{};
-
-        bool generated{};
     };
 
     static constexpr uint32_t slot_count = 3;
@@ -910,8 +796,9 @@ private:
     uint32_t next_slot{};
     uint32_t read_slot{};
     uint32_t pending{};
+    UINT sync_interval{1};
+    UINT present_flags{};
 
-    bool async_enabled{};
     bool worker_failed{};
     bool stopping{};
 
@@ -924,8 +811,6 @@ private:
     std::unique_ptr<HybridDlssGBackend> hybrid_dlssg;
 #endif
 
-    HANDLE latency_event{};
-
     HMODULE dxgi_module{};
     HMODULE d3d_module{};
 
@@ -934,7 +819,6 @@ private:
 
     Microsoft::WRL::ComPtr<IDXGISwapChain3> swapchain;
 
-
     std::vector<VkImage> render_images;
     std::vector<VkDeviceMemory> render_memory;
 
@@ -942,17 +826,6 @@ private:
 
     uint32_t frame_width{};
     uint32_t frame_height{};
-    uint64_t frames{};
-
-    std::chrono::steady_clock::time_point last_present{};
-    uint32_t pacing_count{};
-    double pacing_sum{};
-    double pacing_min{1e9};
-    double pacing_max{};
-
-    bool last_generated{};
-    std::array<double, 4> transition_sum{};
-    std::array<uint32_t, 4> transition_count{};
 };
 
 #endif

@@ -99,7 +99,7 @@ bool Load() {
     HMODULE module = LoadLibraryExW(path.c_str(), nullptr, LOAD_WITH_ALTERED_SEARCH_PATH);
     if (!module) {
         if (RytyDlssG::HybridRequested()) {
-            // FEAT-GT7-267: Streamline is reserved for generation on the DXGI swapchain.
+            // FEAT-GT7-267
             LOG_WARNING(Render_Vulkan,
                         "Hybrid HDR DLSS: cannot load dlss\\ryGT_dlss.dll (error {}); using FSR",
                         GetLastError());

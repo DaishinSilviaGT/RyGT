@@ -3,6 +3,9 @@
 
 #pragma once
 
+#include <string>
+#include <string_view>
+
 #include "common/types.h"
 #include "ryty_gpu/ryty_upscale.h"
 #include "video_core/renderer_vulkan/vk_common.h"
@@ -26,9 +29,9 @@ namespace Vulkan::RytyDlssG {
 /// True when DLSS frame generation is on in the config (the AMD frame generation then stays off).
 bool Requested();
 u32 RequestedGeneratedFrames();
-/// Whether the game's settings allow the startup Vulkan HDR probe.
 bool HybridEligible();
-/// Called by the windowed renderer before initializing Streamline.
+std::wstring DlssDir();
+std::string_view HybridDlssgUnavailable(const vk::PhysicalDeviceIDProperties& adapter);
 void SetHybridRequested(bool requested);
 bool HybridRequested();
 bool HybridGameplayReady();

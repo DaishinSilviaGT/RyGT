@@ -144,7 +144,7 @@ void Apply() {
     SetIfMissing("RYGT_DRIVER_CACHE_MAX_MB", std::to_string(cacheMb));
     // FIX-RT-037: the launcher's "AMD graphics fix" is gone; a saved amd_graphics_fix=true no longer
     // sets RYGT_AMD_SINGLE_SAMPLE_BARYCENTRIC (the renderer's default, off, applies).
-    // FIX-GT7-269: Direct GT7 launch uses the same renderer switches as the launcher.
+    // FIX-GT7-269
     SetIfMissing("SHADGT_DLSSG_FRAMES", std::to_string(Clamp(Setting(config, "dlssg_frames"), 1, 1, 5)));
     const std::string quality = Setting(config, "upscale_quality");
     SetIfMissing("SHADGT_UPSCALE_QUALITY", quality.empty() ? "auto" : quality);

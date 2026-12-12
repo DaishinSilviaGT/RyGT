@@ -292,7 +292,7 @@ bool GtsDlssPass::Capture(u64 frame, GtsSceneImage color, GtsSceneImage sourceDe
                          const std::array<float, 28>& constants,
                          bool fg_only) {
     if (fg_only) {
-        // FIX-GT7-264: The D3D12 backend uses the same scene copies as Hybrid FSR FG.
+        // FIX-GT7-264
         if (Enabled() || failed || scheduler.ThreadRing() || sceneFrame == frame ||
             (!RytyFrameGen::Requested() && !IsHybridDlssGActive()))
             return false;
@@ -323,10 +323,6 @@ bool GtsDlssPass::Capture(u64 frame, GtsSceneImage color, GtsSceneImage sourceDe
 
             depthCopy->Create(bufferInfo,
                 VideoCore::MemoryType::DeviceLocal, nullptr);
-
-            LOG_INFO(Render_Vulkan,
-                "HYBRID-FG-CAPTURE: allocated {}x{} scene buffers",
-                input.width, input.height);
         }
 
         const auto now = std::chrono::steady_clock::now();
@@ -359,14 +355,6 @@ bool GtsDlssPass::Capture(u64 frame, GtsSceneImage color, GtsSceneImage sourceDe
 
         if (!motionFixed)
             copyInput(sourceMotion, motion);
-
-        static u64 captured{};
-        if (++captured <= 10 || captured % 600 == 0) {
-            LOG_INFO(Render_Vulkan,
-                "HYBRID-FG-CAPTURE: count={} frame={} size={}x{} motion_fixed={} delta_ms={}",
-                captured, frame, input.width, input.height,
-                motionFixed, frameTimeMs);
-        }
 
         return true;
     }

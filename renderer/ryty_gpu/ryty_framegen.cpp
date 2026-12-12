@@ -638,14 +638,6 @@ void FrameGen::Prepare(vk::CommandBuffer cmdbuf, vk::SwapchainKHR swapchain, vk:
 
         if (changed) {
             manual_reset = true;
-
-            static u64 resets{};
-            if (++resets <= 20 || resets % 600 == 0) {
-                LOG_INFO(Render_Vulkan,
-                    "HYBRID-FG-INPUT: reset={} frame={} real_scene={} size={}x{}",
-                    resets, frame_id, scene_valid,
-                    current_size.width, current_size.height);
-            }
         }
 
         manual_previous_scene = scene_valid;
@@ -729,25 +721,6 @@ void FrameGen::Prepare(vk::CommandBuffer cmdbuf, vk::SwapchainKHR swapchain, vk:
     config.allowAsyncWorkloads = false;
     const bool hudless_valid = scene_valid && scene->hudless && scene->hudless_size == size &&
                                scene->hudless_format == format;
-    if (manual_mode && scene_valid && scene->hudless) {
-        static u64 checked{};
-        static u64 accepted{};
-
-        ++checked;
-        if (hudless_valid) ++accepted;
-
-        if (checked <= 10 || checked % 600 == 0) {
-            LOG_INFO(Render_Vulkan,
-                "HYBRID-FG-HUD-CHECK: checked={} accepted={} valid={} size={}x{} expected={}x{} format={} expected_format={}",
-                checked, accepted, hudless_valid,
-                scene->hudless_size.width,
-                scene->hudless_size.height,
-                size.width, size.height,
-                vk::to_string(scene->hudless_format),
-                vk::to_string(format));
-        }
-    }
-
     config.HUDLessColor = hudless_valid
         ? Resource(scene->hudless, scene->hudless_format, scene->hudless_size,
                    FFX_API_RESOURCE_USAGE_READ_ONLY, FFX_API_RESOURCE_STATE_PIXEL_COMPUTE_READ)
@@ -827,11 +800,6 @@ void FrameGen::Prepare(vk::CommandBuffer cmdbuf, vk::SwapchainKHR swapchain, vk:
     result = g_api.dispatch(reinterpret_cast<ffxContext*>(&framegen_context), &prepare.header);
     g_timing.End(cmdbuf, timing);
 
-    if (manual_mode && frame_id <= 5) {
-        LOG_INFO(Render_Vulkan,
-            "HYBRID-FG: prepare frame={} result={} scene={} fresh={} hudless={}",
-            frame_id, result, scene_valid, fresh_frame, hudless_valid);
-    }
     if (result != FFX_API_RETURN_OK) {
         static bool logged = false;
         if (!logged) {
@@ -1016,12 +984,6 @@ bool FrameGen::GenerateManual(vk::CommandBuffer cmdbuf,
         vk::ImageLayout::eTransferSrcOptimal,
         vk::AccessFlagBits::eShaderWrite,
         vk::AccessFlagBits::eTransferRead);
-
-    if (frame_id <= 10 || frame_id % 600 == 0) {
-        LOG_INFO(Render_Vulkan,
-            "HYBRID-FG: dispatch frame={} result={} generated={} reset={}",
-            frame_id, result, desc.numGeneratedFrames, resetting);
-    }
 
     manual_reset = result != FFX_API_RETURN_OK;
 

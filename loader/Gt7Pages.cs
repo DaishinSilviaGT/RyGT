@@ -1290,7 +1290,7 @@ namespace RyGT
                         start.EnvironmentVariables["RYGT_MANIFEST_RECORD"] = "1";
                         start.EnvironmentVariables["RYGT_MANIFEST_PRETRANSLATE"] = "1";
                     }
-                    // FIX-GT7-269: Use the renderer's switch names and keep explicit environment overrides.
+                    // FIX-GT7-269
                     if (!start.EnvironmentVariables.ContainsKey("SHADGT_DLSSG_FRAMES"))
                         start.EnvironmentVariables["SHADGT_DLSSG_FRAMES"] = DlssgFrames(root).ToString();
                     if (!start.EnvironmentVariables.ContainsKey("SHADGT_UPSCALE_QUALITY"))

@@ -573,7 +573,7 @@ RYGT_SWITCH_EXPORT const char* const RyGT_SwitchDescriptions[] = {
     "RYGTSW1|SHADGT_ORDER_COMPACT|flag|AMD|on|0 = off (locations 30/31, as before), any other value = on|Puts the vertex order check's position copies right after the game's outputs (PERF-SGT-126), so AMD's older compiler links pipelines without compiling them again. Changes translated shaders.",
     // NVIDIA
     "RYGTSW1|SHADGT_DLSSG_FRAMES|choice|NVIDIA|1|1 = 2x; 2 = 3x; 3 = 4x; 4 = 5x; 5 = 6x|NVIDIA DLSS frame generation: how many frames are generated between game frames (GT-MFG). Multi-frame needs an RTX 50; falls back to 1 if refused.",
-    "RYGTSW1|SHADGT_HYBRID_HDR|flag|Frame pacing & present|on for GT7|0 = off, 1 = on|Allows DXGI HDR10 on Windows when native Vulkan HDR10 is unavailable. Overrides the old RYGT_HYBRID_HDR setting.",
+    "RYGTSW1|SHADGT_HYBRID_HDR|flag|Frame pacing & present|on for GT7|0 = off, 1 = on|Allows DXGI HDR10 on Windows when native Vulkan HDR10 is unavailable.",
     "RYGTSW1|SHADGT_HYBRID_DLSSG|flag|NVIDIA|on|0 = off, 1 = on|GT7 Hybrid HDR uses D3D12 for selected DLSS frame generation when Vulkan cannot present HDR10.",
     "RYGTSW1|SHADGT_DLSS_STREAMLINE|flag|NVIDIA|on (when sl.dlss.dll is present)|0 = off|DLSS upscaling goes through Streamline's sl.dlss.dll. 0 keeps it on the self-built ryGT_dlss.dll plugin.",
     "RYGTSW1|SHADGT_DLSS_TEMPORAL_UI_4K|flag|NVIDIA|on with temporal DLSS|0 = off, 1 = on whatever the upscaler|GT7 loads its own 4K interface images, so the HUD drawn at twice the size for temporal DLSS is sharp (DLSS-GT7-005; GT7 1.71 only, more texture memory).",

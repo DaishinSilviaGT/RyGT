@@ -95,7 +95,7 @@ namespace RyGT
 
         static readonly HashSet<string> Gt7Managed = new HashSet<string>
         {
-            // Set by GT7's StartGame from its own settings; the Advanced page would only
+            // Set by GT7's StartGame every time (from its own settings); the Advanced page would only
             // override them. The ones it sets only when an option is checked (RYGT_MANIFEST_*,
             // RYGT_COMPILE_PACK) stay listed.
             "RYGT_LOG_DIRECTORY", "RYGT_NATIVE_INPLACE_RANGES", "RYGT_NATIVE_INPLACE_FROM", "SHADGT_FPS_LOCK",

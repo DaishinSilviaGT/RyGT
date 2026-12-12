@@ -6,6 +6,7 @@
 #include <mutex>
 #include <memory>
 #include <optional>
+#include <span>
 #include <vector>
 #include "common/types.h"
 #include "video_core/renderer_vulkan/vk_common.h"
@@ -67,6 +68,7 @@ public:
 
     /// Presents the current image and move to the next one
     bool Present(u64 anti_lag_frame = 0);
+    bool WaitForHybridPresent();
 
     vk::SurfaceKHR GetSurface() const {
         return surface;
@@ -153,6 +155,7 @@ private:
 
     /// Selects the best available swapchain image format
     void FindPresentFormat();
+    void SelectPresentFormat(std::span<const vk::SurfaceFormatKHR> formats);
 
     /// Selects the best available present mode
     void FindPresentMode();
@@ -162,7 +165,7 @@ private:
 
     /// FIX-SGT-296: picks a new format when the surface no longer lists the current one (or
     /// always, with force).
-    void RefreshSurfaceFormat(bool force);
+    bool RefreshSurfaceFormat(bool force);
 
     /// FIX-SGT-296: logs a refused swapchain's create info beside the surface's capabilities.
     void LogCreateFailure(const vk::SwapchainCreateInfoKHR& info);

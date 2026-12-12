@@ -196,7 +196,7 @@ void HideSimulatedExtensions(std::vector<std::string>& extensions) {
 
 } // Anonymous namespace
 
-// FIX-GT7-268: Share the GPU selection policy between the startup probe and the renderer.
+// FIX-GT7-268
 vk::PhysicalDevice SelectPhysicalDevice(std::span<const vk::PhysicalDevice> physical_devices,
                                         s32 physical_device_index, std::string_view device_uuid,
                                         const vk::detail::DispatchLoaderDynamic& dispatch,
@@ -473,19 +473,13 @@ bool Instance::CreateDevice() {
 
 #ifdef _WIN32
     if (HybridHdrAllowed()) {
-        const bool shared_memory =
-            add_extension("VK_KHR_external_memory_win32");
-        const bool keyed_mutex =
-            add_extension("VK_KHR_win32_keyed_mutex");
+        add_extension("VK_KHR_external_memory_win32");
+        add_extension("VK_KHR_win32_keyed_mutex");
 #ifdef RYTY_GPU
         if (RytyDlssG::HybridRequested()) {
             add_extension("VK_KHR_external_semaphore_win32"); // FEAT-GT7-263
         }
 #endif
-
-        LOG_INFO(Render_Vulkan,
-            "HYBRID-HDR3: external memory={} keyed mutex={}",
-            shared_memory, keyed_mutex);
     }
 #endif
 
@@ -1204,17 +1198,6 @@ bool Instance::CreateDevice() {
 
     const auto family_properties = physical_device.getQueueFamilyProperties();
 
-    if (const char* diag = std::getenv("RYGT_HYBRID_HDR_DIAG");
-        diag && diag[0] == '1') {
-        for (u32 i = 0; i < family_properties.size(); ++i) {
-            const auto& family = family_properties[i];
-
-            LOG_INFO(Render_Vulkan,
-                "HYBRID-QUEUES: family={} count={} flags={}",
-                i, family.queueCount,
-                vk::to_string(family.queueFlags));
-        }
-    }
     if (family_properties.empty()) {
         LOG_CRITICAL(Render_Vulkan, "Physical device reported no queues.");
         return false;

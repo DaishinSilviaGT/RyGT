@@ -3,10 +3,14 @@
 
 #include "ryty_gpu/ryty_dlss_timing.h"
 #include <windows.h>
+#include <winternl.h>
+#include <d3dkmthk.h>
 
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <bit>
+#include <cstring>
 #include <mutex>
 #include <string>
 #include <utility>
@@ -15,6 +19,7 @@
 #include "common/guest_clock.h"
 #include "common/game_title.h"
 #include "common/logging/log.h"
+#include "common/scope_exit.h"
 #include "core/debug_state.h"
 #include "core/emulator_settings.h"
 #include "ryty_gpu/ryty_dlssg.h"
@@ -549,11 +554,97 @@ struct Streamline {
 Streamline g_sl;
 bool g_hybrid_requested{};
 
-std::wstring DlssDir() {
-    wchar_t exe[MAX_PATH] = {};
-    GetModuleFileNameW(nullptr, exe, MAX_PATH);
-    std::wstring dir{exe};
-    return dir.substr(0, dir.find_last_of(L"\\/")) + L"\\dlss";
+bool IsDllFile(const std::wstring& path) {
+    const DWORD attributes = GetFileAttributesW(path.c_str());
+    return attributes != INVALID_FILE_ATTRIBUTES && !(attributes & FILE_ATTRIBUTE_DIRECTORY);
+}
+
+bool HasDlssgArchitecture(LUID luid, u32 node_mask) {
+    // NVAPI's public nvapi.h and nvapi_interface.h ABI, loaded from the installed driver.
+    constexpr size_t max_gpus = 64;
+    constexpr u32 ada_architecture = 0x190;
+    struct LogicalGpuInfo {
+        u32 version;
+        LUID* luid;
+        u32 physical_count;
+        void* physical_gpus[max_gpus];
+        u32 reserved[8];
+    };
+    struct ArchInfo {
+        u32 version, architecture, implementation, revision;
+    };
+    using GetInterface = void*(__cdecl*)(u32);
+    using InitOrUnload = int(__cdecl*)();
+    using EnumLogicalGpus = int(__cdecl*)(void**, u32*);
+    using GetLogicalGpuInfo = int(__cdecl*)(void*, LogicalGpuInfo*);
+    using GetArchInfo = int(__cdecl*)(void*, ArchInfo*);
+
+    const HMODULE nvapi = LoadLibraryExW(L"nvapi64.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+    if (!nvapi) {
+        return false;
+    }
+    SCOPE_EXIT { FreeLibrary(nvapi); };
+    const auto get = reinterpret_cast<GetInterface>(GetProcAddress(nvapi, "nvapi_QueryInterface"));
+    if (!get) {
+        return false;
+    }
+    const auto initialize = reinterpret_cast<InitOrUnload>(get(0x0150e828));
+    const auto unload = reinterpret_cast<InitOrUnload>(get(0xd22bdd7e));
+    const auto enumerate = reinterpret_cast<EnumLogicalGpus>(get(0x48b3ea59));
+    const auto logical_info = reinterpret_cast<GetLogicalGpuInfo>(get(0x842b066e));
+    const auto arch_info = reinterpret_cast<GetArchInfo>(get(0xd8265d24));
+    if (!initialize || !unload || !enumerate || !logical_info || !arch_info || initialize() != 0) {
+        return false;
+    }
+    SCOPE_EXIT { unload(); };
+
+    std::array<void*, max_gpus> gpus{};
+    u32 count{};
+    if (!std::has_single_bit(node_mask) || enumerate(gpus.data(), &count) != 0 ||
+        count > gpus.size()) {
+        return false;
+    }
+    const auto node = static_cast<u32>(std::countr_zero(node_mask));
+    for (u32 i = 0; i < count; ++i) {
+        LUID candidate{};
+        LogicalGpuInfo info{.version = sizeof(LogicalGpuInfo) | (1u << 16), .luid = &candidate};
+        if (logical_info(gpus[i], &info) != 0 || candidate.LowPart != luid.LowPart ||
+            candidate.HighPart != luid.HighPart) {
+            continue;
+        }
+        ArchInfo arch{.version = sizeof(ArchInfo) | (2u << 16)};
+        return node < info.physical_count && arch_info(info.physical_gpus[node], &arch) == 0 &&
+               arch.architecture >= ada_architecture;
+    }
+    return false;
+}
+
+bool HardwareSchedulingEnabled(LUID luid) {
+    const HMODULE gdi = LoadLibraryExW(L"gdi32.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+    if (!gdi) {
+        return false;
+    }
+    SCOPE_EXIT { FreeLibrary(gdi); };
+    const auto open = reinterpret_cast<decltype(&D3DKMTOpenAdapterFromLuid)>(
+        GetProcAddress(gdi, "D3DKMTOpenAdapterFromLuid"));
+    const auto close = reinterpret_cast<decltype(&D3DKMTCloseAdapter)>(
+        GetProcAddress(gdi, "D3DKMTCloseAdapter"));
+    const auto query = reinterpret_cast<decltype(&D3DKMTQueryAdapterInfo)>(
+        GetProcAddress(gdi, "D3DKMTQueryAdapterInfo"));
+    D3DKMT_OPENADAPTERFROMLUID adapter{.AdapterLuid = luid};
+    if (!open || !close || !query || open(&adapter) != 0) {
+        return false;
+    }
+    const D3DKMT_CLOSEADAPTER handle{.hAdapter = adapter.hAdapter};
+    SCOPE_EXIT { close(&handle); };
+    D3DKMT_WDDM_2_7_CAPS caps{};
+    const D3DKMT_QUERYADAPTERINFO info{
+        .hAdapter = adapter.hAdapter,
+        .Type = KMTQAITYPE_WDDM_2_7_CAPS,
+        .pPrivateDriverData = &caps,
+        .PrivateDriverDataSize = sizeof(caps),
+    };
+    return query(&info) == 0 && caps.HwSchEnabled;
 }
 
 std::wstring LogDir() {
@@ -816,7 +907,7 @@ bool Requested() {
     return EmulatorSettings.IsDlssgEnabled();
 }
 
-// FEAT-GT7-265: Hybrid HDR and native Vulkan share the existing multiplier setting.
+// FEAT-GT7-265
 u32 RequestedGeneratedFrames() {
     static const u32 frames = [] {
         const char* setting = std::getenv("SHADGT_DLSSG_FRAMES");
@@ -827,21 +918,70 @@ u32 RequestedGeneratedFrames() {
     return frames;
 }
 
-// FIX-GT7-268: The ordinary DLSS-G setting opts in when Hybrid HDR is enabled.
+// FIX-GT7-268
 bool HybridEligible() {
-    const char* trial = std::getenv("SHADGT_HYBRID_DLSSG");
+    const char* hybrid = std::getenv("SHADGT_HYBRID_DLSSG");
     return Common::IsGt7() && Requested() && HybridHdrAllowed() &&
-           (!trial || !*trial || std::strcmp(trial, "1") == 0);
+           (!hybrid || !*hybrid || std::strcmp(hybrid, "1") == 0);
+}
+
+std::wstring DlssDir() {
+    wchar_t exe[MAX_PATH]{};
+    const DWORD length = GetModuleFileNameW(nullptr, exe, MAX_PATH);
+    if (!length || length == MAX_PATH) {
+        return {};
+    }
+    const std::wstring path{exe, length};
+    return path.substr(0, path.find_last_of(L"\\/")) + L"\\dlss";
+}
+
+// FIX-SGT-472: Check the prerequisites before reserving Streamline for D3D12. Probing them
+// requires no slInit, so Vulkan can still start its own Streamline session when they fail.
+std::string_view HybridDlssgUnavailable(const vk::PhysicalDeviceIDProperties& adapter) {
+    const auto plugins = DlssDir();
+    if (plugins.empty()) {
+        return "the DLSS plugin directory could not be located";
+    }
+    for (const auto* name : {L"sl.common.dll", L"sl.dlss_g.dll", L"sl.pcl.dll", L"sl.reflex.dll",
+                             L"nvngx_dlssg.dll"}) {
+        if (!IsDllFile(plugins + L"\\" + name)) {
+            return "required DLSS frame-generation plugins are missing";
+        }
+    }
+    const auto path = plugins + L"\\sl.interposer.dll";
+    const HMODULE interposer = LoadLibraryExW(path.c_str(), nullptr,
+        LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_DEFAULT_DIRS);
+    if (!interposer) {
+        return "the Streamline interposer could not be loaded";
+    }
+    SCOPE_EXIT { FreeLibrary(interposer); };
+    for (const auto* name : {"slInit", "slShutdown", "CreateDXGIFactory1", "D3D12CreateDevice",
+                             "slSetD3DDevice", "slIsFeatureSupported", "slGetFeatureFunction",
+                             "slGetNewFrameToken", "slSetConstants", "slSetTagForFrame"}) {
+        if (!GetProcAddress(interposer, name)) {
+            return "the Streamline interposer lacks the D3D12 frame-generation API";
+        }
+    }
+
+    LUID luid{};
+    static_assert(sizeof(luid) == VK_LUID_SIZE);
+    std::memcpy(&luid, adapter.deviceLUID.data(), sizeof(luid));
+    if (!HasDlssgArchitecture(luid, adapter.deviceNodeMask)) {
+        return "an Ada or newer NVIDIA architecture could not be confirmed for the selected GPU";
+    }
+    if (!HardwareSchedulingEnabled(luid)) {
+        return "hardware-accelerated GPU scheduling could not be confirmed on the selected GPU";
+    }
+    return {};
 }
 
 void SetHybridRequested(bool requested) {
-    // Streamline's device API is fixed for the lifetime of this renderer.
     if (!g_sl.tried) {
         g_hybrid_requested = requested;
     }
 }
 
-// FEAT-GT7-267: Hybrid HDR owns Streamline for D3D12 FG. Vulkan SR uses the NGX plugin.
+// FEAT-GT7-267
 bool HybridRequested() {
     return g_hybrid_requested;
 }
@@ -862,7 +1002,11 @@ bool UpscaleRequested() {
     if (const char* env = std::getenv("SHADGT_DLSS_STREAMLINE"); env && env[0] == '0') {
         return false;
     }
-    return GetFileAttributesW(DlssFile(L"sl.dlss.dll").c_str()) != INVALID_FILE_ATTRIBUTES;
+    // FIX-SGT-472: Let NGX provide upscaling if the Vulkan interposer could not start.
+    if (g_sl.tried) {
+        return g_sl.upscale_requested && Active();
+    }
+    return IsDllFile(DlssFile(L"sl.dlss.dll")) && IsDllFile(DlssFile(L"sl.interposer.dll"));
 }
 
 void PublishTelemetry(const u8* packet) {
@@ -882,11 +1026,11 @@ PFN_vkGetInstanceProcAddr LoadInterposer() {
     if (g_sl.tried) {
         return g_sl.get_instance_proc_addr;
     }
+    g_sl.upscale_requested = UpscaleRequested();
     g_sl.tried = true;
     if (HybridRequested()) {
         return nullptr;
     }
-    g_sl.upscale_requested = UpscaleRequested();
     if (!Requested() && !g_sl.upscale_requested) {
         return nullptr;
     }
@@ -1527,11 +1671,8 @@ HybridVkAfterPresentHook hybrid_vk_after_present{};
 }
 
 bool HybridPresentStart(vk::Queue queue) {
-    const char* enabled =
-        std::getenv("RYGT_HYBRID_SL_PRESENT");
-
-    if ((enabled && enabled[0] == '0') ||
-        !Active() || !UpscaleRequested() || Requested()) {
+    // FIX-SGT-472: D3D11 can also present SR after the D3D12 FG preflight declined.
+    if (!Active() || !UpscaleRequested()) {
         return false;
     }
 
@@ -1561,11 +1702,6 @@ bool HybridPresentStart(vk::Queue queue) {
             reinterpret_cast<HybridVkAfterPresentHook>(
                 get("slHookVkAfterPresent"));
 
-        LOG_INFO(Render_Vulkan,
-            "HYBRID-SL: common hooks resolved: before={} after={}",
-            hybrid_vk_present != nullptr,
-            hybrid_vk_after_present != nullptr);
-
         if (!hybrid_vk_present || !hybrid_vk_after_present) {
             return false;
         }
@@ -1573,16 +1709,8 @@ bool HybridPresentStart(vk::Queue queue) {
 
     bool skip = false;
 
-    const auto result = hybrid_vk_present(
-        static_cast<VkQueue>(queue), nullptr, skip);
-
-    static u64 calls{};
-
-    if (++calls <= 3 || calls % 600 == 0) {
-        LOG_INFO(Render_Vulkan,
-            "HYBRID-SL: before present frame={} result={} skip={}",
-            calls, static_cast<int>(result), skip);
-    }
+    const VkPresentInfoKHR info{VK_STRUCTURE_TYPE_PRESENT_INFO_KHR}; // FIX-SGT-472
+    const auto result = hybrid_vk_present(static_cast<VkQueue>(queue), &info, skip);
 
     return result == VK_SUCCESS;
 }
@@ -1594,15 +1722,7 @@ void HybridPresentEnd() {
         return;
     }
 
-    const auto result = hybrid_vk_after_present();
-
-    static u64 calls{};
-
-    if (++calls <= 3 || calls % 600 == 0) {
-        LOG_INFO(Render_Vulkan,
-            "HYBRID-SL: after present frame={} result={}",
-            calls, static_cast<int>(result));
-    }
+    hybrid_vk_after_present();
 }
 
 void Shutdown() {
