@@ -1121,6 +1121,7 @@ private:
     std::array<std::atomic<u32>, 2> turn_stop_from{};
     std::atomic<u64> stop_requests{0}, stop_waits{0}, stop_collisions{0}, stop_gave_up{0},
         stop_parks{0};
+    std::atomic<u64> stop_sort_skipped{0}; ///< write sorts past the early return that did not ask
     static inline thread_local u32 t_stop_depth = 0;
     static inline thread_local u32 t_work_depth = 0;
     static bool StopRuleOn();

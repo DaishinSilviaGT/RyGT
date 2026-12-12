@@ -347,9 +347,10 @@ bool NativeRenderer::LeaveContext(RecordContext& want, u32 place) {
                 if (StopRuleOn()) {
                     LOG_WARNING(Render_Vulkan,
                                 "FEAT-SGT-079 stop rule in 10 s: asked {} times, waited {}, both asked "
-                                "at once {}, gave up after 2 s {}, parked at a work's start {}",
+                                "at once {}, gave up after 2 s {}, parked at a work's start {}, write sorts "
+                                "that did not ask {}",
                                 take(stop_requests), take(stop_waits), take(stop_collisions),
-                                take(stop_gave_up), take(stop_parks));
+                                take(stop_gave_up), take(stop_parks), take(stop_sort_skipped));
                 }
             }
             locks_reported = now;

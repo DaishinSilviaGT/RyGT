@@ -229,7 +229,9 @@ void NativeRenderer::SortRegionWrites() {
     if (!has_pending_region_writes.exchange(false, std::memory_order_acq_rel)) {
         return;
     }
-    TurnStop turn_stop{*this}; // FEAT-SGT-079: before any lock
+    // FEAT-SGT-079: asked only before a mirror is dropped here (no lock held there); marking
+    // pages dirty does not ask. Stack retirements ask in DropMirrors.
+    std::optional<TurnStop> turn_stop;
     const bool mirror_diag=MirrorDiagnosticEnabled();
     // PERF-GT7-134: the lists taken are this thread's, kept from one call to the next, and the
     // pending ones get their emptied storage back: local lists freed both at every call (and the
@@ -329,6 +331,7 @@ void NativeRenderer::SortRegionWrites() {
                 dynamic = false;
             }
             if (dynamic) {
+                if (!turn_stop) turn_stop.emplace(*this); // FEAT-SGT-079: before the map lock
                 if(mirror_diag)NoteMirrorDiagnostic(MirrorCpuDrop,begin,end,mirror.begin,mirror.end,unmap_generation.load(),blocked_granule,blocked_age);
                 mirror_bytes -= mirror.end - mirror.begin;
                 ChunkGateChange(mirror.begin, mirror.end); // FEAT-SGT-079
@@ -350,6 +353,9 @@ void NativeRenderer::SortRegionWrites() {
     }
     if (mirror_writes.size() > 1'000'000) {
         mirror_writes.clear();
+    }
+    if (StopRuleOn() && !turn_stop && stack_retirements.empty()) {
+        stop_sort_skipped.fetch_add(1, std::memory_order_relaxed); // FEAT-SGT-079
     }
 }
 
