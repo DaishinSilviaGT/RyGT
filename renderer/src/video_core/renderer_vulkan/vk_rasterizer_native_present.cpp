@@ -39,6 +39,9 @@ void NativeRenderer::StampJob(Stream& s) {
         s.job_first = s.job_last = number;
         s.chunk_first = s.chunk_last = chunk;
     } else if (number != 0) {
+        if (number != s.job_last && gate_mode.load(std::memory_order_relaxed) != 0) {
+            GateSpan(s, number); // FEAT-SGT-079
+        }
         if (s.job_first == 0) {
             s.job_first = number;
             s.chunk_first = chunk;
@@ -892,9 +895,10 @@ void NativeRenderer::Splice(std::source_location where) {
     const u64 boundary_signal=ActiveSubmitSignal()?ActiveSubmitSignal():r.scheduler.CurrentTick();
     EndRendering();
     GridScratch(nullptr, 0, 0); // PERF-SGT-284: the occlusion block back before the list ends
-    if (!writebacks.empty()) {
+    if (WbPending()) {
         GlobalBarrier(); // NAT-112: written back in this submission
     }
+    if (gate_mode.load(std::memory_order_relaxed) == 2) GateListEnd(); // FEAT-SGT-079
     const bool wrapped = s.wrapped_list != nullptr; // FIX-188: Intel Arc (#65)
     GpuTimeEnd(s, r.scheduler.CurrentTick()); // DIAG-GT7-001
     if (!wrapped) {

@@ -813,7 +813,7 @@ void NativeRenderer::EvictImages() {
         }
         held_versions.erase(&entry);
         std::erase(Ctx().stream.written, &entry);
-        std::erase(writebacks, &entry);
+        EraseQueuedWriteback(&entry); // FEAT-SGT-079: every context's queue
         pending_linear_downloads.erase(&entry);
         std::erase(frame_writebacks, &entry);
         std::erase(dump_entries, &entry);

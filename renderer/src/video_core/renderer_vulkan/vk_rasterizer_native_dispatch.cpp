@@ -393,6 +393,7 @@ void NativeRenderer::ApplyRewrite(Native::ImageEntry& entry) {
                     entry.rewrite_pattern[0], entry.rewrite_pattern[1], entry.rewrite_clock,
                     static_cast<const void*>(&entry)); // DIAG-208 (diagnosis)
     }
+    GateNote(GateSite::Rewrite); // FEAT-SGT-079: the rewrite is this taker's
     const Rewrite rewrite = std::exchange(entry.rewrite, Rewrite::None);
     const bool stencil = std::exchange(entry.stencil_clear_pending, false) &&
                          info.props.has_stencil && entry.image;
@@ -620,6 +621,7 @@ void NativeRenderer::DispatchDirect() {
     AmdGpu::RecorderParts::Scope recorder_part{AmdGpu::RecorderParts::Part::Dispatches};
     TurnWork turn_work{*this}; // FEAT-SGT-079
     RecorderBDeal(true, r.liverpool->DrawRegs()); // FEAT-SGT-079
+    GateWorkStart(); // FEAT-SGT-079
     r.liverpool->SelectRecorderCopy(ContextIndex() != 0);
 #if !defined(NDEBUG)
     const auto start = std::chrono::steady_clock::now();
@@ -1107,6 +1109,7 @@ void NativeRenderer::DispatchIndirect(VAddr address, u32 offset, u32 size) {
     AmdGpu::RecorderParts::Scope recorder_part{AmdGpu::RecorderParts::Part::Dispatches};
     TurnWork turn_work{*this}; // FEAT-SGT-079
     RecorderBDeal(true, r.liverpool->DrawRegs()); // FEAT-SGT-079
+    GateWorkStart(); // FEAT-SGT-079
     r.liverpool->SelectRecorderCopy(ContextIndex() != 0);
 #if !defined(NDEBUG)
     t_timed = false; // OPT-001

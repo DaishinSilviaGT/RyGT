@@ -188,6 +188,14 @@ public:
         const u64 second = job_before[number & (JobInfoSize - 1)].load(std::memory_order_relaxed);
         return owner ? second : number - 1 - second;
     }
+    /// FEAT-SGT-079: the owners there are books for, and how far back (in job numbers) the books
+    /// OwnerJobsBefore reads still hold.
+    static u32 OwnerCount() noexcept {
+        return static_cast<u32>(std::tuple_size_v<decltype(jobs_done)>);
+    }
+    static constexpr u64 JobBooksWindow() noexcept {
+        return JobInfoSize;
+    }
     /// FEAT-SGT-079: how many of an owner's jobs have been recorded. Each thread counts the jobs
     /// it finishes; a second owner's job the recorder kept is counted by the recorder (and in
     /// OwnerJobsKept: one thread writing the other's count, which must go before overlap).

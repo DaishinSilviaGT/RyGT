@@ -340,7 +340,7 @@ bool NativeRenderer::TargetsFromMemo(const AmdGpu::Regs& regs, const GraphicsPip
         entry->last_use.store(frame, std::memory_order_relaxed);
         ApplyRewrite(*entry); // NAT-120
         auto& attachment = out.state.color_attachments[cb];
-        const bool is_clear = m.cmasks[cb] != 0 && cleared_meta.erase(m.cmasks[cb]) != 0;
+        const bool is_clear = m.cmasks[cb] != 0 && TakeClearedMeta(m.cmasks[cb]);
         attachment.clear_value =
             is_clear ? LiverpoolToVK::ColorBufferClearValue(regs.color_buffers[cb]).color.uint32
                      : std::array<u32, 4>{};
@@ -352,7 +352,7 @@ bool NativeRenderer::TargetsFromMemo(const AmdGpu::Regs& regs, const GraphicsPip
         SyncDepthTwin(*entry); // FIX-212
         bool meta_clear = false;
         if (m.htile != 0) {
-            meta_clear = cleared_meta.erase(m.htile) != 0;
+            meta_clear = TakeClearedMeta(m.htile);
             if (!meta_clear && m.htile_meta && !entry->from_cpu &&
                 entry->write_version.load(std::memory_order_relaxed) == 0) {
                 meta_clear = true; // FIX-156
@@ -447,7 +447,7 @@ bool NativeRenderer::ResolveTargets(const AmdGpu::Regs& regs, const GraphicsPipe
         bool is_clear = false;
         if (cmask != 0) {
             known_meta.insert(cmask);
-            is_clear = cleared_meta.erase(cmask) != 0;
+            is_clear = TakeClearedMeta(cmask);
         }
         attachment.image_view = view;
         attachment.clear_value =
@@ -483,7 +483,7 @@ bool NativeRenderer::ResolveTargets(const AmdGpu::Regs& regs, const GraphicsPipe
             htile_meta = desc.info.meta_info.htile_addr != 0; // OPT-013
             if (htile != 0) {
                 known_meta.insert(htile);
-                meta_clear = cleared_meta.erase(htile) != 0;
+                meta_clear = TakeClearedMeta(htile);
                 // FIX-156: a depth buffer with HTILE the GPU never drew into starts out cleared,
                 // as in the old renderer (a new depth image's HTILE counts as cleared). The game
                 // fast-clears the HTILE before the first pass that uses the buffer, while that

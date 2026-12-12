@@ -77,7 +77,7 @@ bool NativeRenderer::RunNeedsBarrier(const Stream& s, const DrawBindings& b, con
     if (const auto& guest = AmdGpu::t_guest_dispatch;
         guest_sync && guest.unsynced && guest.queue != ~0u && guest.queue == s.run_queue &&
         s.run_commands == s.commands && s.run_serial == s.resource_recording_serial && !recorded &&
-        writebacks.empty() && !s.buffers_written.foreign && s.attach_dirty.empty()) {
+        !WbPending() && !s.buffers_written.foreign && s.attach_dirty.empty()) {
         return false;
     }
     const u64 program = cs.pgm_hash;
@@ -106,7 +106,7 @@ bool NativeRenderer::RunNeedsBarrier(const Stream& s, const DrawBindings& b, con
         note(1, s.run_commands != s.commands);
         note(2, s.buffers_written.foreign);
         note(3, recorded);
-        note(4, !writebacks.empty());
+        note(4, WbPending());
         note(5, b.writes_buffers);
         note(6, !s.attach_dirty.empty());
         ++g_run_barrier_reasons[7]; // listed dispatches seen
@@ -121,7 +121,7 @@ bool NativeRenderer::RunNeedsBarrier(const Stream& s, const DrawBindings& b, con
                              !b.stored.empty(); // PERF-GT7-136
     if ((!is_listed && !texel && !independent) ||
         s.run_program != program || s.run_commands != s.commands || s.buffers_written.foreign ||
-        recorded || !writebacks.empty() || b.writes_buffers || !s.attach_dirty.empty()) {
+        recorded || WbPending() || b.writes_buffers || !s.attach_dirty.empty()) {
         return true;
     }
     const auto meets = [](const std::vector<const Native::ImageEntry*>& pictures,
@@ -525,6 +525,7 @@ void NativeRenderer::CheckAndRefreshSources(Native::ImageEntry& texture) {
         }
         return;
     }
+    GateNote(GateSite::Sources); // FEAT-SGT-079: the flag is this taker's
     // FIX-207: textures made of a target that is itself made of targets. GT7 draws each
     // reflection probe into a 128x128 cube target and its mips 1-7 as targets of their own
     // (FIX-197 copies those into the cube target), and the lighting samples the probe through a
@@ -1273,8 +1274,7 @@ void NativeRenderer::NoteWrites(const Targets* targets, const DrawBindings& b) {
                     size, NativeInplaceFrom(), 0, 0, extra_cpu_writebacks, writeback_size(*entry));
                 if (initial == Native::HighCpuWriteback::Existing) {
                     QueueWriteback(entry); // Preserve all pre-existing GTS cases.
-                } else if (initial == Native::HighCpuWriteback::Admit &&
-                           std::ranges::find(writebacks, entry) == writebacks.end()) {
+                } else if (initial == Native::HighCpuWriteback::Admit && !WbQueued(entry)) {
                     auto* direct = r.buffer_cache.GetDirectMemory();
                     if (!direct || !direct->EnsureImported(entry->info.guest_address, size) ||
                         !direct->PlanLeasedParts(entry->info.guest_address, size, 4, 4)) continue;
@@ -1282,21 +1282,29 @@ void NativeRenderer::NoteWrites(const Targets* targets, const DrawBindings& b) {
                     u64 usage = budget ? r.instance.GetDeviceMemoryUsage() : 0;
                     // Pending downloads have not allocated their scatter/batch
                     // scratch yet; reserve their worst-case GPU footprint too.
-                    if (budget) for (const auto* pending : writebacks) {
-                        const u64 bytes = pending->info.guest_size;
-                        if (bytes > (budget - std::min(usage, budget)) / 3) {
-                            usage = budget;
-                            break;
+                    // FEAT-SGT-079: with the gate in use, this context's queue as well.
+                    bool full = false;
+                    const auto reserve = [&](const std::vector<Native::ImageEntry*>& queue) {
+                        for (const auto* pending : queue) {
+                            const u64 bytes = pending->info.guest_size;
+                            if (full || bytes > (budget - std::min(usage, budget)) / 3) {
+                                usage = budget;
+                                full = true;
+                                return;
+                            }
+                            usage += bytes * 3;
                         }
-                        usage += bytes * 3;
+                    };
+                    if (budget) {
+                        reserve(writebacks);
+                        reserve(Ctx().writebacks);
                     }
                     if (Native::ClassifyHighCpuWriteback(entry->info.guest_address, size,
                             NativeInplaceFrom(), budget, usage, true) == Native::HighCpuWriteback::Admit) {
                         QueueWriteback(entry);
                     }
                 } else if (initial == Native::HighCpuWriteback::OverLimit &&
-                           size <= ~u64{0} - entry->info.guest_address &&
-                           std::ranges::find(writebacks, entry) == writebacks.end()) {
+                           size <= ~u64{0} - entry->info.guest_address && !WbQueued(entry)) {
                     // Large plain linear images can be written directly into
                     // leased views in bounded row rectangles, without a full-image scratch.
                     try {

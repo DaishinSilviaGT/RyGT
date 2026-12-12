@@ -378,6 +378,7 @@ bool NativeRenderer::LeaveContext(RecordContext& want, u32 place) {
             const u64 tick = SecondOwnerHere() ? (second_feeds_left.fetch_add(1, std::memory_order_relaxed), 0)
                                                : r.scheduler.CurrentTick();
             if (tick > 1 && r.scheduler.IsFree(tick - 1)) {
+                GateNote(GateSite::Submit); // FEAT-SGT-079
                 r.scheduler.Flush();
                 b_deal.unfed = 0;
             }
@@ -430,6 +431,7 @@ bool NativeRenderer::LeaveContext(RecordContext& want, u32 place) {
                                 "left to the first owner {}, GPU feeds {}",
                                 take(second_main_emits), take(second_main_submits), opens,
                                 take(second_flushes_left), take(second_feeds_left));
+                    if (Gate() != 0) ReportGate(); // FEAT-SGT-079
                 }
             }
             locks_reported = now;
@@ -466,6 +468,231 @@ bool NativeRenderer::SecondRecorderMayTake() {
     }
     const RecordContext& from = main_record_context;
     return from.stream.list || !(from.hud_stream.list || from.hud_black_stream.list);
+}
+
+u8 NativeRenderer::ResolveGate() {
+    static const u8 wanted = [] {
+        const char* env = std::getenv("SHADGT_RECORDER_B_GATE2");
+        return env && (env[0] == '1' || env[0] == '2') ? u8(env[0] - '0') : u8{0};
+    }();
+    if (wanted == 0) {
+        gate_mode.store(0, std::memory_order_relaxed);
+        return 0;
+    }
+    const char* why = nullptr;
+    if (!PerThreadCtxOn()) {
+        why = "it needs SHADGT_RECORDER_B_QUEUE=1 with SHADGT_RECORDER_B_CTX=1";
+    } else if (!t_ctx) {
+        // Decided on a recorder thread once it records with its own context; a numbered job with
+        // none and no queue mode means none will.
+        if (!r.liverpool || r.liverpool->SecondQueueOn() || AmdGpu::DrawPipe::JobNumber() == 0) {
+            return 0;
+        }
+        why = "it needs SHADGT_RECORDER_B_QUEUE=1 (on, with its switches)";
+    } else if (!r.liverpool || !r.liverpool->SecondQueueOn()) {
+        why = "it needs SHADGT_RECORDER_B_QUEUE=1 (on, with its switches)";
+    }
+    u8 expected = 0xff;
+    if (gate_mode.compare_exchange_strong(expected, why ? u8{0} : wanted)) {
+        if (why) {
+            LOG_WARNING(Render_Vulkan, "FEAT-SGT-079: SHADGT_RECORDER_B_GATE2 is off: {}", why);
+        } else {
+            LOG_WARNING(Render_Vulkan, "FEAT-SGT-079: content work checked against job order ({}); "
+                                       "10 s content gate line with SHADGT_RECORDER_B_LOCKS=1",
+                        wanted == 2 ? "in use: write-backs per context, lists ended before another "
+                                      "owner's jobs"
+                                    : "counted only");
+        }
+    }
+    return gate_mode.load(std::memory_order_relaxed);
+}
+
+bool NativeRenderer::InFront(u64 job) const {
+    using Pipe = AmdGpu::DrawPipe;
+    const u32 me = OwnerHere();
+    for (u32 owner = 0; owner < Pipe::OwnerCount(); ++owner) {
+        if (owner != me && Pipe::OwnerMark(owner) < Pipe::OwnerJobsBefore(owner, job)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool NativeRenderer::SpansOtherOwner(u64 first, u64 job) const {
+    using Pipe = AmdGpu::DrawPipe;
+    if (first == 0 || job <= first || job - first >= Pipe::JobBooksWindow() / 2) {
+        return false; // no number, or books that no longer hold the first job
+    }
+    const u32 me = OwnerHere();
+    for (u32 owner = 0; owner < Pipe::OwnerCount(); ++owner) {
+        if (owner != me && Pipe::OwnerJobsBefore(owner, job) != Pipe::OwnerJobsBefore(owner, first)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+void NativeRenderer::GateNoteSlow(GateSite site) {
+    if (Gate() == 0) {
+        return;
+    }
+    using Pipe = AmdGpu::DrawPipe;
+    GateCheck& g = gate_check;
+    const size_t at = size_t(site);
+    g.reached[at].fetch_add(1, std::memory_order_relaxed);
+    // Work with no job (idle hook, urgent work, leave and end items, other threads) runs while
+    // every recorder is between works: in place.
+    const u64 job = t_ctx && !Pipe::JobItem() ? Pipe::JobNumber() : 0;
+    if (job == 0) {
+        g.no_job.fetch_add(1, std::memory_order_relaxed);
+        g.in_place.fetch_add(1, std::memory_order_relaxed);
+        return;
+    }
+    if (InFront(job)) {
+        g.in_place.fetch_add(1, std::memory_order_relaxed);
+        return;
+    }
+    // Behind another owner: the rule waits at the work's start until in front. That keeps the
+    // work's place in job order; mid-work, under `mutex`, it can only be counted.
+    g.would.fetch_add(1, std::memory_order_relaxed);
+    g.behind[at].fetch_add(1, std::memory_order_relaxed);
+}
+
+void NativeRenderer::GateNoteOwn(GateSite site, bool differs, u64 acted) {
+    GateCheck& g = gate_check;
+    const size_t at = size_t(site);
+    g.reached[at].fetch_add(1, std::memory_order_relaxed);
+    if (differs) { // today's place is not the rule's
+        g.would.fetch_add(1, std::memory_order_relaxed);
+        g.differs.fetch_add(1, std::memory_order_relaxed);
+        g.behind[at].fetch_add(1, std::memory_order_relaxed);
+    } else {
+        g.in_place.fetch_add(1, std::memory_order_relaxed);
+    }
+    g.closed.fetch_add(acted, std::memory_order_relaxed);
+}
+
+void NativeRenderer::GateSpan(const Stream& s, u64 number) {
+    if (Gate() == 0 || !t_ctx) {
+        return;
+    }
+    GateCheck& g = gate_check;
+    const size_t at = size_t(GateSite::Span);
+    g.reached[at].fetch_add(1, std::memory_order_relaxed);
+    if (SpansOtherOwner(s.job_first, number)) {
+        // Replayed by its first job, the list would run wholly before the other owner's jobs.
+        g.would.fetch_add(1, std::memory_order_relaxed);
+        g.differs.fetch_add(1, std::memory_order_relaxed);
+        g.behind[at].fetch_add(1, std::memory_order_relaxed);
+    }
+}
+
+void NativeRenderer::GateWorkStart() {
+    if (gate_mode.load(std::memory_order_relaxed) != 2 || !t_ctx) {
+        return;
+    }
+    using Pipe = AmdGpu::DrawPipe;
+    const u64 job = Pipe::JobItem() ? 0 : Pipe::JobNumber();
+    const Stream& s = Ctx().stream;
+    if (job == 0 || !s.list || job == s.job_last || !SpansOtherOwner(s.job_first, job)) {
+        return;
+    }
+    // FEAT-SGT-079 (R1): this owner's own list ends before another owner's jobs; this work's
+    // job begins the next one, which the command thread places after them.
+    gate_check.closed.fetch_add(1, std::memory_order_relaxed);
+    Splice();
+}
+
+void NativeRenderer::TagWritebackSlow(const Native::ImageEntry* entry, bool deferred) {
+    using Pipe = AmdGpu::DrawPipe;
+    const u64 job = t_ctx && !Pipe::JobItem() ? Pipe::JobNumber() : 0;
+    writeback_tags.insert_or_assign(entry,
+                                    WritebackTag{job, u8(t_ctx ? ContextIndex() + 1 : 0), deferred});
+}
+
+u32 NativeRenderer::OwnerHere() {
+    return AmdGpu::Liverpool::OnSecondRecorder() ? 1u : 0u; // the two threads there are today
+}
+
+void NativeRenderer::EraseQueuedWriteback(const Native::ImageEntry* entry) {
+    std::erase(writebacks, entry);
+    std::erase(main_record_context.writebacks, entry);
+    if (b_record_context) std::erase(b_record_context->writebacks, entry);
+    writeback_tags.erase(entry);
+}
+
+void NativeRenderer::GateWritebacks(std::vector<Native::ImageEntry*>& held) {
+    const u8 mode = Gate();
+    if (mode == 0) {
+        return;
+    }
+    RecordContext& list_ctx = Ctx(); // the context whose list this flush records into, on any thread
+    if (mode == 2) { // this context's own queue is flushed here, with the shared one
+        for (auto* entry : list_ctx.writebacks) {
+            if (std::ranges::find(writebacks, entry) == writebacks.end()) writebacks.push_back(entry);
+        }
+        list_ctx.writebacks.clear();
+    }
+    if (writebacks.empty()) {
+        return;
+    }
+    using Pipe = AmdGpu::DrawPipe;
+    const u64 job = t_ctx && !Pipe::JobItem() ? Pipe::JobNumber() : 0;
+    const u8 me = u8(ContextIndex() + 1);
+    bool differs = false;
+    // Another context's picture (today's shared queue) or one drawn by a later job: not this
+    // list's. With the gate in use the later ones stay queued for a flush at their job or after.
+    std::erase_if(writebacks, [&](Native::ImageEntry* entry) {
+        const auto it = writeback_tags.find(entry);
+        if (it == writeback_tags.end()) return false;
+        const bool other = !it->second.deferred && it->second.owner != 0 && it->second.owner != me;
+        const bool later = job != 0 && it->second.job > job;
+        if (!other && !later) return false;
+        differs = true;
+        if (mode < 2 || !later) return false;
+        held.push_back(entry);
+        return true;
+    });
+    // With queues per context, another context's queue left full at this flush would have gone
+    // here with today's shared queue (each list end empties its own).
+    if (mode == 2) {
+        const auto left_full = [&](const RecordContext* ctx) {
+            return ctx && ctx != &list_ctx && !ctx->writebacks.empty();
+        };
+        differs |= left_full(&main_record_context) || left_full(b_record_context.get());
+    }
+    GateNoteOwn(GateSite::Writebacks, differs, held.size());
+}
+
+void NativeRenderer::GateListEnd() {
+    // R3 in turn: every list end sends what its context queued, as today's shared queue did.
+    if (!Ctx().writebacks.empty()) {
+        gate_check.would.fetch_add(1, std::memory_order_relaxed);
+        gate_check.differs.fetch_add(1, std::memory_order_relaxed);
+        gate_check.behind[size_t(GateSite::Writebacks)].fetch_add(1, std::memory_order_relaxed);
+    }
+}
+
+void NativeRenderer::ReportGate() {
+    static constexpr std::array<const char*, GateSites> names{
+        "write-backs flushed", "write-backs before a write", "pending mirrors", "image inits and uploads",
+        "region page copies", "mirror page copies", "regions made", "cleared metadata", "picture rewrites",
+        "source copies", "submits", "HUD batches closed", "list extensions"};
+    const auto take = [](std::atomic<u64>& v) { return v.exchange(0, std::memory_order_relaxed); };
+    GateCheck& g = gate_check;
+    std::string sites;
+    u64 total = 0;
+    for (size_t at = 0; at < GateSites; ++at) {
+        const u64 reached = take(g.reached[at]), behind = take(g.behind[at]);
+        if (at != size_t(GateSite::Span)) total += reached;
+        sites += fmt::format("{}{} {}/{}", at ? ", " : "", names[at], reached, behind);
+    }
+    LOG_WARNING(Render_Vulkan,
+                "FEAT-SGT-079 content gate in 10 s: content work {} (by site: reached/not in place: {}), "
+                "in place {}, would close {}, position differs from today {}, closed by the rule {}; "
+                "with no job {}",
+                total, sites, take(g.in_place), take(g.would), take(g.differs), take(g.closed),
+                take(g.no_job));
 }
 
 bool NativeRenderer::StopRuleOn() {
@@ -810,6 +1037,7 @@ NativeRenderer::Stream& NativeRenderer::Begin() {
     Native::OrderedTiming::Scope ordered_timing{Native::OrderedTiming::Begin}; // DIAG-SGT-023
     // DLSS-GT7-001: work other than a HUD draw of the open batch runs after the batch.
     if (temporal.hud_batch_open && !Ctx().display_draw_now) {
+        GateNote(GateSite::HudBatch); // FEAT-SGT-079
         CloseHudBatch();
     }
     Stream& s = Ctx().stream;

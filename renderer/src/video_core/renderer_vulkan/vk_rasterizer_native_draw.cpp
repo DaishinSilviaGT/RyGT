@@ -783,6 +783,7 @@ void NativeRenderer::RecordDraw(bool is_indexed, u32 index_offset, const Indirec
     } stream_unwind_guard{*this};
     TurnWork turn_work{*this}; // FEAT-SGT-079
     RecorderBDeal(false, r.liverpool->DrawRegs()); // FEAT-SGT-079
+    GateWorkStart(); // FEAT-SGT-079
     r.liverpool->SelectRecorderCopy(ContextIndex() != 0);
     if (ParallelRecordingRequested() && !parallel_sidecar_init_failed.load(std::memory_order_relaxed) && RytyGtsInRace() && !r.instance.IsIntel() && !FindParallelRuntime(this)) {
         try {
@@ -989,7 +990,7 @@ void NativeRenderer::RecordDraw(bool is_indexed, u32 index_offset, const Indirec
         if (UiHires::Enabled() && UiHires::KnownAddress(col_buf.Address())) {
             ResolveUiDisplay(col_buf.Address(), false);
         }
-        if (col_buf && col_buf.info.fast_clear && cleared_meta.erase(col_buf.CmaskAddress())) {
+        if (col_buf && col_buf.info.fast_clear && TakeClearedMeta(col_buf.CmaskAddress())) {
             const VideoCore::TextureCache::ImageDesc desc{col_buf, r.liverpool->DrawCbExtent(0)};
             if (Native::ImageEntry* entry = registry->Find(desc.info, true, frame)) {
                 Stream& s = Begin();
@@ -2307,7 +2308,7 @@ void NativeRenderer::RecordDraw(bool is_indexed, u32 index_offset, const Indirec
         return !(env && env[0] == '0');
     }();
     const auto feedback_merges = [&] {
-        if (!merge_feedback || !writebacks.empty()) return false;
+        if (!merge_feedback || WbPending()) return false;
         for (size_t i = 0; i < feedback.size(); ++i) {
             if (feedback_locations(i)) return false;
         }

@@ -153,6 +153,7 @@ NativeRenderer::Region* NativeRenderer::MakeRegion(VAddr address, u64 size, bool
     const auto gaps = Native::RegionInitGaps(begin,end,covered);
     u64 guest_init_bytes = 0;
     for (const auto gap : gaps) guest_init_bytes += gap.end-gap.begin;
+    GateNote(GateSite::MakeRegion); // FEAT-SGT-079
     Stream& s = Begin();
     GlobalBarrier();
     const vk::Buffer dst{Handle<VkBuffer_T>(region.buffer->NativeHandle())};
@@ -613,6 +614,7 @@ bool NativeRenderer::RefreshMirror(Mirror& mirror) {
     if (pages.empty()) {
         return true; // FEAT-SGT-079: copied by the other recorder meanwhile
     }
+    GateNote(GateSite::MirrorPages); // FEAT-SGT-079
     GlobalBarrier();
     const bool copied = CopiedMirrors(); // PERF-SGT-265
     const vk::Buffer dst{Handle<VkBuffer_T>(mirror.buffer->NativeHandle())};
@@ -715,6 +717,7 @@ void NativeRenderer::MakePendingMirrors() {
         std::scoped_lock lock{mirror_queue_mutex};
         pending.swap(pending_mirrors);
     }
+    if (!pending.empty()) GateNote(GateSite::Mirrors); // FEAT-SGT-079
     std::ranges::sort(pending);
     std::vector<std::pair<VAddr, VAddr>> ranges; // overlapping or touching ranges joined
     for (const auto& [begin, end] : pending) {
@@ -1563,6 +1566,7 @@ void NativeRenderer::RefreshRegion(Region& region, VAddr address, u64 size) {
     if (!pages_in_range(true)) {
         return;
     }
+    GateNote(GateSite::RegionPages); // FEAT-SGT-079
 #if !defined(NDEBUG)
     const auto refresh_start = std::chrono::steady_clock::now();
     struct Timed {

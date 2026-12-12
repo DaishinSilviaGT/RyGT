@@ -57,8 +57,9 @@ void NativeRenderer::QueueWriteback(const Native::ImageEntry* entry) {
         return;
     }
     if (each || entry->info.guest_size > 64_KB || GtsCpuWritebackNow(entry)) {
-        if (std::ranges::find(writebacks, entry) == writebacks.end()) {
-            writebacks.push_back(const_cast<Native::ImageEntry*>(entry));
+        TagWriteback(entry, false); // FEAT-SGT-079
+        if (!WbQueued(entry)) {
+            WbQueue().push_back(const_cast<Native::ImageEntry*>(entry));
         }
         return;
     }
@@ -69,6 +70,7 @@ void NativeRenderer::QueueWriteback(const Native::ImageEntry* entry) {
                other->info.guest_size == entry->info.guest_size;
     });
     frame_writebacks.push_back(const_cast<Native::ImageEntry*>(entry));
+    TagWriteback(entry, true); // FEAT-SGT-079
 }
 
 // PERF-GT7-044: work that writes memory a waiting picture covers comes after that picture, as the
@@ -77,23 +79,52 @@ void NativeRenderer::QueueWriteback(const Native::ImageEntry* entry) {
 void NativeRenderer::WritebacksBefore(VAddr address, u64 size) {
     // FIX-GT7-040: a picture moved here when its frame ended counts too: unnoticed, it reached the
     // region only at the region's next use, over what this work writes.
-    if (std::ranges::any_of(writebacks, [&](const Native::ImageEntry* entry) {
-            const VAddr begin = entry->info.guest_address;
-            return address + std::max<u64>(size, 1) > begin && begin + entry->info.guest_size > address;
-        })) {
+    const auto meets = [&](const Native::ImageEntry* entry) {
+        const VAddr begin = entry->info.guest_address;
+        return address + std::max<u64>(size, 1) > begin && begin + entry->info.guest_size > address;
+    };
+    if (std::ranges::any_of(writebacks, meets) || std::ranges::any_of(Ctx().writebacks, meets)) {
         writebacks_due = true;
     }
+    // FEAT-SGT-079 (SHADGT_RECORDER_B_GATE2): a waiting picture is this work's to send only if
+    // a job up to this one drew it; another context's queued picture is not this list's.
+    const u8 gate = gate_mode.load(std::memory_order_relaxed);
+    const bool gated = gate != 0 && gate != 0xff && t_ctx;
+    const u64 job = gated && !AmdGpu::DrawPipe::JobItem() ? AmdGpu::DrawPipe::JobNumber() : 0;
+    bool reached = false, differs = false;
+    u64 left = 0;
+    if (gated) {
+        const u8 me = u8(ContextIndex() + 1);
+        for (const auto* entry : writebacks) {
+            if (!meets(entry)) continue;
+            reached = true;
+            const auto it = writeback_tags.find(entry);
+            differs |= it != writeback_tags.end() && !it->second.deferred && it->second.owner != 0 &&
+                       it->second.owner != me;
+        }
+    }
     std::erase_if(frame_writebacks, [&](Native::ImageEntry* entry) {
-        const VAddr begin = entry->info.guest_address;
-        if (address + std::max<u64>(size, 1) <= begin || begin + entry->info.guest_size <= address) {
+        if (!meets(entry)) {
             return false;
         }
-        if (std::ranges::find(writebacks, entry) == writebacks.end()) {
-            writebacks.push_back(entry);
+        if (gated) {
+            reached = true;
+            const auto it = writeback_tags.find(entry);
+            if (it != writeback_tags.end() && job != 0 && it->second.job > job) {
+                differs = true;
+                if (gate == 2) { // drawn after this work: it goes back after it
+                    ++left;
+                    return false;
+                }
+            }
+        }
+        if (!WbQueued(entry)) {
+            WbQueue().push_back(entry);
         }
         writebacks_due = true;
         return true;
     });
+    if (reached) GateNoteOwn(GateSite::WritebacksBefore, differs, left);
 }
 
 void NativeRenderer::WritebacksBefore(DrawBindings& b) {
@@ -170,11 +201,11 @@ void NativeRenderer::WritebackForCpu(const Native::ImageEntry* entry) {
         const char* env = std::getenv("SHADGT_NATIVE_WRITEBACK_CPU");
         return !(env && env[0] == '0');
     }();
-    if (!on || entry->info.guest_address < InplaceFrom() ||
-        std::ranges::find(writebacks, entry) != writebacks.end()) {
+    if (!on || entry->info.guest_address < InplaceFrom() || WbQueued(entry)) {
         return;
     }
-    writebacks.push_back(const_cast<Native::ImageEntry*>(entry));
+    TagWriteback(entry, false); // FEAT-SGT-079
+    WbQueue().push_back(const_cast<Native::ImageEntry*>(entry));
     static std::atomic<u32> logged{};
     if (const u32 n = logged++; n < 64) {
         LOG_WARNING(Render_Vulkan, "FIX-GT7-041: picture {:#x} {}x{} goes back for the CPU ({} so far)",
@@ -204,7 +235,23 @@ bool NativeRenderer::SendWritebacksDue() {
 
 void NativeRenderer::FlushWritebacks() {
     Native::OrderedTiming::Scope ordered_timing{Native::OrderedTiming::FlushWritebacks}; // DIAG-SGT-023
-    if (writebacks.empty() || !Ctx().stream.list) {
+    if (!Ctx().stream.list) {
+        return;
+    }
+    // FEAT-SGT-079 (SHADGT_RECORDER_B_GATE2): this context's own queue joins the shared one here;
+    // pictures drawn by a later job stay queued (put back when this returns).
+    std::vector<Native::ImageEntry*> held;
+    struct Requeue {
+        std::vector<Native::ImageEntry*>& to;
+        std::vector<Native::ImageEntry*>& held;
+        ~Requeue() {
+            to.insert(to.end(), held.begin(), held.end());
+        }
+    } requeue{writebacks, held};
+    if (gate_mode.load(std::memory_order_relaxed) != 0) {
+        GateWritebacks(held);
+    }
+    if (writebacks.empty()) {
         return;
     }
     AmdGpu::RecorderParts::Scope recorder_part{AmdGpu::RecorderParts::Part::WriteBacks};
@@ -747,6 +794,7 @@ void NativeRenderer::PrepareImages(std::span<const Native::ImageEntry* const> bo
     if (!init && !uploads) {
         return;
     }
+    GateNote(GateSite::Images); // FEAT-SGT-079: device-wide queues, recorded by who comes first
     Stream& s = Ctx().stream;
     trace.Next(2);
     EndRendering();
@@ -805,6 +853,7 @@ void NativeRenderer::ChunkFlushCheck() {
             return;
         }
         Splice();
+        GateNote(GateSite::Submit); // FEAT-SGT-079
         r.scheduler.Flush();
         return;
     }
@@ -834,6 +883,7 @@ void NativeRenderer::ChunkFlushCheck() {
             return;
         }
         Splice();
+        GateNote(GateSite::Submit); // FEAT-SGT-079
         r.scheduler.Flush();
     }
 }

@@ -2216,6 +2216,9 @@ private:
         /// FIX-210: source copies made, counted as stats.source_copies is; a draw compares it
         /// before and after its targets' sources to know whether to put a barrier in.
         u64 source_copies = 0;
+        /// FEAT-SGT-079 (SHADGT_RECORDER_B_GATE2=2): the pictures this context's own jobs queued
+        /// to go back to guest memory, flushed into its own lists only.
+        std::vector<Native::ImageEntry*> writebacks;
         Bound last_bound = Bound::InPlace;
         MemoKind memo_kind = MemoKind::None;
         Region* memo_region = nullptr;
@@ -2842,6 +2845,82 @@ private:
     }
     u64 JobWriteVersion(u32 site, u64 clock);
     void ReportVersions();
+
+    /// FEAT-SGT-079 (SHADGT_RECORDER_B_GATE2, test, with SHADGT_RECORDER_B_QUEUE=1): content work
+    /// (work whose place in the GPU stream matters against other recorders' lists) checked
+    /// against the job numbers. Shared state is taken in place only by a recorder in front (every
+    /// other owner has published its jobs before this one); a list does not span another owner's
+    /// jobs; what a context's jobs queued goes into its own lists. 1 counts; 2 also keeps the
+    /// write-backs per context, leaves those of a later job queued, and ends a list at the start
+    /// of a work that would make it span another owner's jobs. 0xff: not decided yet.
+    enum class GateSite : u8 {
+        Writebacks, WritebacksBefore, Mirrors, Images, RegionPages, MirrorPages, MakeRegion,
+        ClearedMeta, Rewrite, Sources, Submit, HudBatch, Span, Count
+    };
+    static constexpr size_t GateSites = size_t(GateSite::Count);
+    std::atomic<u8> gate_mode{0xff};
+    struct GateCheck {
+        std::array<std::atomic<u64>, GateSites> reached{}, behind{};
+        std::atomic<u64> in_place{0}, would{0}, differs{0}, closed{0}, no_job{0};
+    } gate_check;
+    /// The job and context (index + 1, 0 none) that queued a write-back, and whether it waits for
+    /// the frame's end (shared on purpose: any later writer sends it); kept while the gate is on.
+    struct WritebackTag {
+        u64 job = 0;
+        u8 owner = 0;
+        bool deferred = false;
+    };
+    std::unordered_map<const Native::ImageEntry*, WritebackTag> writeback_tags;
+    u8 Gate() {
+        const u8 mode = gate_mode.load(std::memory_order_relaxed);
+        return mode != 0xff ? mode : ResolveGate();
+    }
+    u8 ResolveGate();
+    /// Every other owner has recorded and published all its jobs queued before `job`.
+    bool InFront(u64 job) const;
+    /// An open list whose first job is `first` would hold jobs on both sides of another owner's.
+    bool SpansOtherOwner(u64 first, u64 job) const;
+    void GateNote(GateSite site) {
+        if (gate_mode.load(std::memory_order_relaxed) != 0) GateNoteSlow(site);
+    }
+    void GateNoteSlow(GateSite site);
+    void GateNoteOwn(GateSite site, bool differs, u64 acted);
+    void GateSpan(const Stream& s, u64 number);
+    void GateWorkStart();
+    void GateWritebacks(std::vector<Native::ImageEntry*>& held);
+    void ReportGate();
+    void TagWriteback(const Native::ImageEntry* entry, bool deferred) {
+        if (const u8 mode = gate_mode.load(std::memory_order_relaxed); mode != 0 && mode != 0xff) {
+            TagWritebackSlow(entry, deferred);
+        }
+    }
+    void TagWritebackSlow(const Native::ImageEntry* entry, bool deferred);
+    /// The recording thread's owner (one thread per owner): whose job books its job is in.
+    static u32 OwnerHere();
+    /// The write-back queue a recorder thread queues into: its context's own with the gate in use,
+    /// else the shared one (also for every thread that is not a recorder's). Reads and flushes go
+    /// by Ctx(), the context whose list is open, on any thread.
+    std::vector<Native::ImageEntry*>& WbQueue() {
+        RecordContext* mine = t_ctx;
+        return mine && gate_mode.load(std::memory_order_relaxed) == 2 ? mine->writebacks : writebacks;
+    }
+    bool WbPending() const {
+        return !writebacks.empty() || !Ctx().writebacks.empty();
+    }
+    bool WbQueued(const Native::ImageEntry* entry) const {
+        const auto& own = Ctx().writebacks;
+        return std::ranges::find(writebacks, entry) != writebacks.end() ||
+               std::ranges::find(own, entry) != own.end();
+    }
+    /// A list end left this context's own write-backs queued (mode 2; counted as a difference).
+    void GateListEnd();
+    /// A picture going away leaves every queue (eviction and cancelled downloads).
+    void EraseQueuedWriteback(const Native::ImageEntry* entry);
+    bool TakeClearedMeta(VAddr address) {
+        const bool cleared = cleared_meta.erase(address) != 0;
+        if (cleared) GateNote(GateSite::ClearedMeta); // FEAT-SGT-079
+        return cleared;
+    }
 
     /// NAT-105: the pages native textures watch (each watched once in the page manager, which
     /// counts at most 255 watchers a page; many textures share pages).
