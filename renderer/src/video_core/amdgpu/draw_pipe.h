@@ -300,6 +300,40 @@ public:
         return recorder_id.load(std::memory_order_acquire);
     }
 
+    /// FEAT-SGT-079 (SHADGT_RECORDER_B_QUEUE=1): the command thread queues the second owner's
+    /// draws (work kind 2) into a queue of the second recorder thread's own; that thread takes
+    /// them in its own loop (RunSecond). Still in turn: before a job (or a hand-over) each thread
+    /// waits, outside every lock, until the other owner has ended its run before it and its
+    /// mark covers the jobs before it. Each owner ends its own run: the first at a leave item the
+    /// command thread queues before the second owner's first job of a run, the second at an end
+    /// item queued before the next job of the first owner, or when it runs dry.
+    struct SecondQueueHooks {
+        std::function<void(u32 owner)> leave; ///< on the owner's thread: end its run, hand the turn over
+        std::function<Work()> catch_up;       ///< command thread, before a first owner's job (may be empty)
+        std::function<bool(bool before_work)> poll; ///< second thread: true while a held list is not due
+    };
+    /// Command thread, before the second thread runs RunSecond and before any job is queued.
+    void EnableSecondQueue(SecondQueueHooks hooks);
+    bool SecondQueue() const noexcept {
+        return split;
+    }
+    /// The second recorder thread's loop; returns once the pipe stops.
+    void RunSecond();
+    struct SplitStats {
+        std::array<u64, 2> taken{};       ///< jobs taken from each owner's queue
+        std::array<u64, 2> waits{};       ///< times a thread waited for the other owner
+        std::array<u64, 2> wait_us{};     ///< and for how long in all
+        std::array<u64, 2> wait_max_us{}; ///< the longest
+        std::array<u64, 2> mark_short{};  ///< the other owner's mark did not cover the jobs before (it left a list open)
+        u64 leaves{};          ///< the first owner ended its run (leave items)
+        u64 gc_ends{};         ///< end items the command thread queued for the second owner
+        u64 self_ends{};       ///< runs the second owner ended when it ran dry
+        u64 catch_ups{};       ///< register catch-ups queued for the first owner
+        u64 idle_deferred{};   ///< the idle hook waited for the turn
+        u64 urgent_deferred{}; ///< urgent work waited for the turn
+    };
+    SplitStats TakeSplitStats();
+
     struct Stats {
         u64 pushed;
         u64 drains;
@@ -422,6 +456,42 @@ private:
     std::function<void()> thread_init;
     const std::function<void()> idle_hook; // D5
     Stats stats{};
+    // FEAT-SGT-079 (SHADGT_RECORDER_B_QUEUE): the numbers the command thread queued each item
+    // with, beside each queue; the flags mark items that are not jobs.
+    static constexpr u64 LeaveItem = u64{1} << 63; ///< first owner's queue: end its run (the second's first job)
+    static constexpr u64 EndItem = u64{1} << 62;   ///< second owner's queue: end its run (the next job, or 0)
+    static constexpr u64 RegsItem = u64{1} << 61;  ///< first owner's queue: register catch-up
+    static constexpr u64 NumberMask = RegsItem - 1;
+    bool split{};
+    SecondQueueHooks split_hooks;
+    std::deque<u64> queue_numbers;   // under mutex
+    std::deque<Work> queue_b;        // under mutex
+    std::deque<u64> queue_b_numbers; // under mutex
+    std::condition_variable_any second_cv;
+    bool second_waiting{};  // under mutex
+    bool second_stop{};     // under mutex
+    bool b_open{};          // under mutex: the second owner's run is queued and not ended
+    u64 b_ends_queued{};    // under mutex
+    std::atomic<bool> has_work_b{};
+    std::atomic<bool> second_running{};
+    alignas(64) std::atomic<u64> a_left{};  ///< leave items the recorder has done
+    alignas(64) std::atomic<u64> b_ended{}; ///< end items the second thread has done
+    u64 a_left_local{};   // recorder thread
+    u64 b_ended_local{};  // second thread
+    bool idle_owed{};     // recorder thread: the idle hook waits for the turn
+    /// Recorder thread: no run of the second owner is open after its own leave items.
+    bool FirstHoldsTurn() const noexcept {
+        return !split || b_ended.load(std::memory_order_acquire) >= a_left_local;
+    }
+    void WaitTurn(u32 me, u64 number);
+    /// Under mutex: no run of the second owner is open or waiting to end.
+    bool SecondEnded() const noexcept {
+        return !split || (!b_open && b_ended.load(std::memory_order_acquire) >= b_ends_queued);
+    }
+    struct SplitCounts {
+        std::array<std::atomic<u64>, 2> taken{}, waits{}, wait_us{}, wait_max_us{}, mark_short{};
+        std::atomic<u64> leaves{}, gc_ends{}, self_ends{}, catch_ups{}, idle_deferred{}, urgent_deferred{};
+    } split_counts;
     std::jthread recorder;
     std::mutex idle_mutex; // DIAG-114
     std::array<Idle, 512> idle_ring{};

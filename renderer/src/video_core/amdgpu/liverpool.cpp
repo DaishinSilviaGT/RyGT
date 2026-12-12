@@ -527,6 +527,66 @@ void Liverpool::StartDrawPipe() {
         }
     });
     if (chunk_tag_mode == 3) { // FEAT-SGT-079
+        // FEAT-SGT-079 (SHADGT_RECORDER_B_QUEUE=1, test): the command thread feeds the second
+        // thread its own queue; still in turn. Only where today's hand-over is never refused for
+        // a static reason (the deal on, no buffer stage) and with each thread's own lists.
+        if (const char* env = std::getenv("SHADGT_RECORDER_B_QUEUE"); env && env[0] == '1') {
+            const auto is = [](const char* name, char value) {
+                const char* v = std::getenv(name);
+                return v && v[0] == value;
+            };
+            if (job_tags && is("SHADGT_RECORDER_B_NUMBERS", '2') && is("SHADGT_RECORDER_B_OWN_LISTS", '1') &&
+                is("SHADGT_RECORDER_B_CTX", '1') && is("SHADGT_RECORDER_B", '1') && !draw_pipe->HasStage()) {
+                second_queue = true;
+                if (!recorder_b) {
+                    recorder_b = std::make_unique<RecorderState>(*recorder);
+                }
+                regs_pending_b = {};
+                first_catch_up.clear();
+                cs_for_b.reset();
+                DrawPipe::SecondQueueHooks hooks;
+                hooks.leave = [this](u32 owner) {
+                    // The owner's own list is published and the turn handed to the other owner.
+                    if (rasterizer) rasterizer->LeaveToOwner(owner == 0);
+                };
+                hooks.catch_up = [this]() -> DrawPipe::Work {
+                    if (first_catch_up.empty()) {
+                        return {};
+                    }
+                    std::vector<u32> delta;
+                    delta.swap(first_catch_up);
+                    return [this, delta = std::move(delta), cb = catch_up_cb, db = catch_up_db] {
+                        auto& state = *recorder;
+                        RegsDelta<Regs::NumRegs>::Apply(delta, std::span<u32, Regs::NumRegs>{state.regs.reg_array});
+                        state.cb_extent = cb;
+                        state.db_extent = db;
+                    };
+                };
+                hooks.poll = [this](bool before_work) {
+                    // The late-publish test: a list the second thread held back goes when due,
+                    // and before its next work.
+                    const u64 due = DrawPipe::LateListDue();
+                    if (due == 0 || !rasterizer) {
+                        return false;
+                    }
+                    const u64 now = u64(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                            std::chrono::steady_clock::now().time_since_epoch())
+                                            .count());
+                    if (before_work || now >= due) {
+                        rasterizer->PublishLateList();
+                        return false;
+                    }
+                    return true;
+                };
+                draw_pipe->EnableSecondQueue(std::move(hooks));
+                LOG_WARNING(Render, "FEAT-SGT-079: the command thread queues the second owner's draws to "
+                                    "the second thread's own queue; each thread waits for the other "
+                                    "owner's earlier jobs and ends its own runs (in turn)");
+            } else {
+                LOG_WARNING(Render, "FEAT-SGT-079: SHADGT_RECORDER_B_QUEUE=1 is off: it needs "
+                                    "SHADGT_RECORDER_B=1, _NUMBERS=2, _OWN_LISTS=1, _CTX=1 and no buffer stage");
+            }
+        }
         second_recorder = std::make_unique<SecondRecorder>();
         second_recorder->thread = std::jthread{[this](std::stop_token) {
             Common::SetCurrentThreadName("shadGT:GpuRecorderB");
@@ -539,6 +599,10 @@ void Liverpool::StartDrawPipe() {
             if (rasterizer) rasterizer->UseSecondRecorderStages();
             auto& s = *second_recorder;
             s.id.store(std::this_thread::get_id(), std::memory_order_release);
+            if (second_queue) {
+                draw_pipe->RunSecond(); // FEAT-SGT-079: its own queue, until the pipe stops
+                return;
+            }
             for (;;) {
                 u32 spins = 0;
                 u32 state;
@@ -579,7 +643,9 @@ void Liverpool::StartDrawPipe() {
             std::this_thread::yield();
         }
         draw_pipe->SetSecondRecorder(second_recorder->id.load(std::memory_order_acquire));
-        if (const char* env = std::getenv("SHADGT_RECORDER_B_OWN_LISTS"); env && env[0] == '1' && job_tags) {
+        if (second_queue) {
+            own_lists = true; // FEAT-SGT-079: each owner ends its own runs from its own queue
+        } else if (const char* env = std::getenv("SHADGT_RECORDER_B_OWN_LISTS"); env && env[0] == '1' && job_tags) {
             own_lists = true;
             draw_pipe->SetBeforeWork([this] {
                 // Anything but a second owner's draw is the first owner's: the second thread
@@ -1021,14 +1087,36 @@ void Liverpool::RecordDraw(Common::UniqueFunction<void>&& draw, bool compute, bo
     // PERF-056: the delta vectors go back and forth between the threads with their capacity.
     std::vector<u32> delta = delta_recycler.Take();
     delta.clear();
+    // FEAT-SGT-079 (SHADGT_RECORDER_B_QUEUE): each owner's copy gets its own jobs' changes. The
+    // second's job takes every block written since its last job; the first's job its own changes,
+    // after the second's (queued before it as a catch-up).
+    const bool to_second = second_queue && (chunk_tag & 2) != 0;
+    if (second_queue) {
+        if (to_second) {
+            regs_dirty.Absorb(regs_pending_b);
+        } else {
+            regs_dirty.OrInto(regs_pending_b);
+        }
+    }
     regs_dirty.Collect(std::span<const u32, Regs::NumRegs>{regs.reg_array}, delta);
     std::optional<ComputeProgram> cs;
     if (compute) {
         cs = GetCsRegs();
+        if (second_queue) cs_for_b = cs; // FEAT-SGT-079
     }
     std::unique_ptr<Regs> expected;
     if (verify_interval != 0 && ++verify_count % verify_interval == 0) {
         expected = std::make_unique<Regs>(regs);
+    }
+    if (to_second) {
+        first_catch_up.insert(first_catch_up.end(), delta.begin(), delta.end());
+        catch_up_cb = last_cb_extent;
+        catch_up_db = last_db_extent;
+        cs = std::exchange(cs_for_b, std::nullopt);
+        // The second copy against the registers as they are now, every so many of its jobs.
+        if (recorder_b_check && ++second_queue_pushed % recorder_b_check == 0 && !expected) {
+            expected = std::make_unique<Regs>(regs);
+        }
     }
     // PERF-047: the pipeline is selected now, on this thread, from these registers; the
     // recorder checks the selection against the memory it sees before using it.
@@ -1182,7 +1270,7 @@ void Liverpool::RecordDraw(Common::UniqueFunction<void>&& draw, bool compute, bo
                      db_extent = last_db_extent, expected = std::move(expected),
                      selected = std::move(selected), draw = std::move(draw),
                      decode_epoch, capture = std::move(capture), staged, indirect_selected, ahead_sequence,
-                     chunk_tag
+                     chunk_tag, to_second
 #ifndef NDEBUG
                      , trace_id, pair_token
 #endif
@@ -1225,17 +1313,25 @@ void Liverpool::RecordDraw(Common::UniqueFunction<void>&& draw, bool compute, bo
             reinterpret_cast<std::uintptr_t>(sel->pipeline),
             reinterpret_cast<std::uintptr_t>(sel->compute), indirect_selected, bool(staged));
 #endif
-        auto& state = *recorder;
+        // FEAT-SGT-079 (SHADGT_RECORDER_B_QUEUE): a second owner's job runs on the second thread
+        // and brings its own copy up to date.
+        auto& state = to_second ? *recorder_b : *recorder;
         RegsDelta<Regs::NumRegs>::Apply(delta, std::span<u32, Regs::NumRegs>{state.regs.reg_array});
         if (cs) {
             state.cs = *cs;
         }
         state.cb_extent = cb_extent;
         state.db_extent = db_extent;
-        if (expected) {
+        if (expected && to_second) {
+            if (std::memcmp(&state.regs, expected.get(), sizeof(Regs)) != 0) {
+                ++second_recorder->differs; // the second copy against the command thread's registers
+            }
+        } else if (expected) {
             VerifyRecorderRegs(*expected);
         }
-        if (recorder_b && second_recorder) {
+        if (second_queue) {
+            // FEAT-SGT-079: each thread applied its own jobs' changes above.
+        } else if (recorder_b && second_recorder) {
             // FEAT-SGT-079: the second thread applies the changes to its copy itself.
             auto& s = *second_recorder;
             s.pending_delta.insert(s.pending_delta.end(), delta.begin(), delta.end());
@@ -1281,9 +1377,10 @@ void Liverpool::RecordDraw(Common::UniqueFunction<void>&& draw, bool compute, bo
         };
         // FEAT-SGT-079: on the second thread, in turn. Whether the second context can take the
         // draw is settled here, before the thread is chosen: the thread follows the context.
-        const bool second_takes = second_recorder && (chunk_tag & 2) != 0 &&
+        // FEAT-SGT-079 (SHADGT_RECORDER_B_QUEUE): the job is already on its owner's thread.
+        const bool second_takes = !second_queue && second_recorder && (chunk_tag & 2) != 0 &&
                                   rasterizer->SecondRecorderMayTake();
-        if (second_recorder && (chunk_tag & 2) != 0 && !second_takes) {
+        if (!second_queue && second_recorder && (chunk_tag & 2) != 0 && !second_takes) {
             ++second_recorder_kept;
         }
         if (own_lists && second_takes) {
@@ -1319,11 +1416,21 @@ void Liverpool::RecordDraw(Common::UniqueFunction<void>&& draw, bool compute, bo
             } else if (!recorder_b) {
                 ++second_recorder_jobs;
             }
+        } else if (to_second) {
+            // FEAT-SGT-079 (SHADGT_RECORDER_B_QUEUE): on the second thread, from its own queue,
+            // after its owner's turn came. A turn it does not hold (the second context not made
+            // yet, or a refused hand-over) is counted; the deal then decides as before.
+            if (!rasterizer->SecondContextCurrent()) ++second_queue_not_own;
+            record();
+            ++second_recorder_jobs;
+            auto& s = *second_recorder;
+            ++s.applied_jobs;
+            s.applied_words += delta.size();
         } else {
             record();
-            if ((chunk_tag & 2) != 0) DrawPipe::NoteOwnerJobKept(); // FEAT-SGT-079
+            if (!second_queue && (chunk_tag & 2) != 0) DrawPipe::NoteOwnerJobKept(); // FEAT-SGT-079
         }
-        if (second_recorder) {
+        if (second_recorder && (!second_queue || to_second)) {
             const auto now = std::chrono::steady_clock::now();
             if (now - second_recorder_reported >= std::chrono::seconds{10}) {
                 if (second_recorder_reported != std::chrono::steady_clock::time_point{}) {
@@ -1336,6 +1443,21 @@ void Liverpool::RecordDraw(Common::UniqueFunction<void>&& draw, bool compute, bo
                                 second_recorder_kept);
                     second_recorder_kept = 0;
                     s.applied_jobs = s.applied_words = s.differs = 0;
+                    if (second_queue) {
+                        const auto q = draw_pipe->TakeSplitStats();
+                        LOG_WARNING(Render, "FEAT-SGT-079 second queue in 10 s: jobs taken by the recorder {}, by the "
+                                            "second thread {}; waits for the other owner: recorder {} ({} us, longest "
+                                            "{} us), second thread {} ({} us, longest {} us); runs ended by the "
+                                            "recorder {}, by the second thread at an end item {} / when it ran dry {}; "
+                                            "register catch-ups {}; the other owner's mark short: recorder {}, second "
+                                            "thread {}; idle hook deferred {}, urgent work deferred {}; fallback: second "
+                                            "owner's draws recorded while the turn was not its context's {}",
+                                    q.taken[0], q.taken[1], q.waits[0], q.wait_us[0], q.wait_max_us[0], q.waits[1],
+                                    q.wait_us[1], q.wait_max_us[1], q.leaves, q.gc_ends, q.self_ends, q.catch_ups,
+                                    q.mark_short[0], q.mark_short[1], q.idle_deferred, q.urgent_deferred,
+                                    second_queue_not_own);
+                        second_queue_not_own = 0;
+                    }
                 }
                 second_recorder_reported = now;
                 second_recorder_jobs = 0;

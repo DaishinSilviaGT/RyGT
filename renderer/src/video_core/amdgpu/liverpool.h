@@ -472,6 +472,19 @@ private:
         }
     };
     std::unique_ptr<SecondRecorder> second_recorder;
+    /// FEAT-SGT-079 (SHADGT_RECORDER_B_QUEUE=1): the command thread queues the second owner's
+    /// draws to the second thread's own queue; each owner's copy of the registers gets its own
+    /// jobs' changes. Command thread: the blocks the first owner's jobs collected since the
+    /// second's last job, and the second owner's changes (with its extents) the first applies
+    /// before its next job; the compute program for the second's next job.
+    bool second_queue = false;
+    RegsDelta<Regs::NumRegs> regs_pending_b;
+    std::vector<u32> first_catch_up;
+    std::array<CbDbExtent, NUM_COLOR_BUFFERS> catch_up_cb{};
+    CbDbExtent catch_up_db{};
+    std::optional<ComputeProgram> cs_for_b;
+    u64 second_queue_pushed = 0;   ///< command thread: second owner's draws queued
+    u64 second_queue_not_own = 0;  ///< second thread: draws recorded while the turn was not its context's
     u64 second_recorder_jobs = 0;
     u64 second_recorder_kept = 0; ///< second-owner draws the recorder kept (the hand-over would be refused)
     std::chrono::steady_clock::time_point second_recorder_reported{};
