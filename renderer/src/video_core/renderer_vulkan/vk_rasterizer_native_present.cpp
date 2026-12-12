@@ -336,6 +336,12 @@ void NativeRenderer::PublishOrdered(CommandRing* own, u64 start, u64 end,
             }
             LOG_WARNING(Render_Vulkan, "FEAT-SGT-079: the command thread makes the order from the "
                                        "job numbers (two queues, one per context)");
+            // FEAT-SGT-079 (SHADGT_RECORDER_B_FOLLOW=1): set before the first run is recorded.
+            if (const char* env = std::getenv("SHADGT_RECORDER_B_FOLLOW"); env && env[0] == '1') {
+                f.strict = true;
+                LOG_WARNING(Render_Vulkan, "FEAT-SGT-079: the command thread follows the job numbers "
+                                           "and waits up to 50 ms for the next job's list");
+            }
         }
         if (!order_run_open) {
             main_ring->SetBeforeEmit(nullptr, nullptr);
@@ -595,7 +601,8 @@ void NativeRenderer::ExecuteList(const CmdBuf& list, const Stream* s) {
                                             "not the next published, {} same key, {} no job number; the other "
                                             "queue changed while it was read {} times; {} lists whose first job "
                                             "is before the last job already run; it waited {} times with both "
-                                            "queues empty",
+                                            "queues empty; waited for the next job's list {} times, timed "
+                                            "out {}",
                                             f.picks.exchange(0, std::memory_order_relaxed),
                                             f.fallback[0].exchange(0, std::memory_order_relaxed),
                                             f.fallback[1].exchange(0, std::memory_order_relaxed),
@@ -603,7 +610,9 @@ void NativeRenderer::ExecuteList(const CmdBuf& list, const Stream* s) {
                                             f.fallback[3].exchange(0, std::memory_order_relaxed),
                                             f.rereads.exchange(0, std::memory_order_relaxed),
                                             f.back.exchange(0, std::memory_order_relaxed),
-                                            f.waits.exchange(0, std::memory_order_relaxed));
+                                            f.waits.exchange(0, std::memory_order_relaxed),
+                                            f.follow_waits.exchange(0, std::memory_order_relaxed),
+                                            f.follow_timeouts.exchange(0, std::memory_order_relaxed));
                             }
                             MergeShadow& m = order_merge;
                             LOG_WARNING(Render_Vulkan,

@@ -202,6 +202,8 @@ void Scheduler::ReplayMerged(MergeFollow& m, u64 run) {
     using Entry = MergeFollow::Entry;
     MergeFollow::Stop& stop = m.stops[run & (MergeFollow::Size - 1)];
     u32 spins = 0;
+    bool waiting = false; // FEAT-SGT-079 (strict): this pick waits for the other owner's list
+    std::chrono::steady_clock::time_point wait_from{};
     for (;;) {
         // The heads first, then whether the run is closed: lists seen before an open run's
         // close are this run's. A closed run ends at the heads its closer noted.
@@ -259,7 +261,28 @@ void Scheduler::ReplayMerged(MergeFollow& m, u64 run) {
             }
         }
         Entry* chosen = pick == 0 ? a : pick == 1 ? b : nullptr;
-        if (!chosen || chosen->seq != m.consumed) {
+        bool timed_out = false;
+        if (m.strict && !chosen && reason == 0) {
+            // FEAT-SGT-079 (strict): a lone list in an open run, and the other owner has jobs
+            // from before it not published yet: wait for its list, its mark or the run's close.
+            const auto now = std::chrono::steady_clock::now();
+            if (!waiting) {
+                waiting = true;
+                wait_from = now;
+                m.follow_waits.fetch_add(1, std::memory_order_relaxed);
+            }
+            if (u64(std::chrono::duration_cast<std::chrono::nanoseconds>(now - wait_from).count()) <
+                MergeFollow::FollowWaitNs) {
+                if (++spins < 4096) {
+                    _mm_pause();
+                } else {
+                    std::this_thread::yield();
+                }
+                continue;
+            }
+            timed_out = true; // publish order for this pick, as without the switch
+        }
+        if (!chosen || (chosen->seq != m.consumed && !m.strict)) {
             // Publish order instead, counted by reason.
             Entry* next = a && a->seq == m.consumed ? a : b && b->seq == m.consumed ? b : nullptr;
             if (!next) {
@@ -272,19 +295,36 @@ void Scheduler::ReplayMerged(MergeFollow& m, u64 run) {
                 continue;
             }
             m.fallback[chosen ? 1 : reason].fetch_add(1, std::memory_order_relaxed);
+            if (timed_out) m.follow_timeouts.fetch_add(1, std::memory_order_relaxed);
             chosen = next;
             pick = next == a ? 0 : 1;
         } else {
             m.picks.fetch_add(1, std::memory_order_relaxed);
         }
         spins = 0;
+        waiting = false;
         if (chosen->first != 0) {
             if (chosen->first < m.last_job) m.back.fetch_add(1, std::memory_order_relaxed);
             m.last_job = std::max(m.last_job, chosen->last);
         }
         ReplayChunk(*chosen->ring, chosen->start, chosen->end);
         sessions.back().primary.executeCommands(*chosen->list);
-        ++m.consumed;
+        if (chosen->seq == m.consumed) {
+            ++m.consumed;
+            // FEAT-SGT-079 (strict): lists already run ahead of publish order are passed over,
+            // so `consumed` stays the lowest seq not run (always published, at a queue's head).
+            for (auto it = m.ran_ahead.begin(); it != m.ran_ahead.end();) {
+                if (*it == m.consumed) {
+                    m.ran_ahead.erase(it);
+                    ++m.consumed;
+                    it = m.ran_ahead.begin();
+                } else {
+                    ++it;
+                }
+            }
+        } else {
+            m.ran_ahead.push_back(chosen->seq); // strict only
+        }
         if (m.stamps[pick].signal) {
             m.stamps[pick].executed = tail[pick] + 1;
             m.pending_guess.push_back(chosen->guess);

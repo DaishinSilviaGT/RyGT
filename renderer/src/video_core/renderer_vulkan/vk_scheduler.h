@@ -527,6 +527,15 @@ public:
         u64 consumed = 0, last_job = 0; ///< command thread
         std::atomic<u64> picks{0}, waits{0}, rereads{0}, back{0};
         std::array<std::atomic<u64>, 4> fallback{}; ///< not ready, not next, same key, no number
+        /// FEAT-SGT-079 (SHADGT_RECORDER_B_FOLLOW=1): the merge's pick runs even when it is not
+        /// the next published, and a lone list whose other owner still has earlier jobs to
+        /// publish waits for that owner's list (or its mark, or the run's close) up to
+        /// FollowWaitNs, then the next published runs. Set once, before the first run.
+        bool strict = false;
+        static constexpr u64 FollowWaitNs = 50'000'000; ///< 50 ms
+        std::atomic<u64> follow_waits{0}, follow_timeouts{0};
+        /// Strict only (command thread): lists run before `consumed`, the lowest seq not run.
+        std::vector<u64> ran_ahead;
         /// SHADGT_RECORDER_B_MARKS=2: which submit carried each list of a context (its lists
         /// counted from 1 in the order it published them), noted by the command thread when it
         /// makes the submit. Only the last StampSize are kept; signals only go up.
