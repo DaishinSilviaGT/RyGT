@@ -504,6 +504,8 @@ public:
     /// decide or decides otherwise, the list next in `seq` runs and that is counted.
     struct MergeFollow {
         static constexpr u64 Size = 1024;
+        /// FEAT-SGT-079 (S2): owners the requests are kept for (the list merge still takes two heads).
+        static constexpr u32 Owners = 2;
         struct Entry {
             CommandRing* ring = nullptr;
             u64 start = 0, end = 0;
@@ -520,6 +522,7 @@ public:
         /// Where a run ends: both queues' heads when it was closed.
         struct Stop {
             std::atomic<u64> at0{0}, at1{0};
+            std::array<std::atomic<u64>, Owners> rq_at{}; ///< FEAT-SGT-079 (S2): the request queues' heads
             std::atomic<u32> set{0};
         };
         std::unique_ptr<Stop[]> stops;
@@ -558,6 +561,54 @@ public:
             u64 executed = 0;            ///< lists run (the command thread)
         };
         std::array<Stamps, 2> stamps;
+        /// FEAT-SGT-079 (SHADGT_RECORDER_B_DOWNSTREAM=2, S2): requests. A small record an owner's
+        /// thread writes into a queue of its own beside its lists, for the command thread to do at
+        /// its place in job order. `key`: the job it goes with (an owner's keys only go up);
+        /// `anchor`: the owner's list it goes before (its lists counted from 0 in publish order),
+        /// so it runs once that owner's lists before `anchor` have run and before list `anchor`.
+        /// Across owners it is merged by key as a list is (lower key first; alone, once the other
+        /// owner's mark covers `need`, or in a closed run). `sub`: its place among the owner's
+        /// requests with the same key.
+        struct Request {
+            u64 key = 0, anchor = 0, sub = 0;
+            std::array<u64, Owners> need{}; ///< each other owner's jobs queued before `key`
+            u32 kind = 0;
+            std::array<u64, 3> words{};
+            u64 written_ns = 0;
+        };
+        enum RequestKind : u32 {
+            ListEnd = 1,  ///< after each list: the tick its publisher allotted, its commands
+            HandOver = 2, ///< after an owner's own list end: bit 0 fed the GPU, bit 1 rotated retires
+            KindCount = 8,
+        };
+        struct Requests {
+            std::unique_ptr<Request[]> table;
+            std::atomic<u64> head{0}; ///< written (the owner's thread, under the renderer's order lock)
+            std::atomic<u64> tail{0}; ///< run (the command thread)
+            u64 prev_key = 0, sub = 0; ///< the writer's
+        };
+        std::array<Requests, Owners> requests;
+        bool requests_on = false; ///< set once, before the first run
+        /// Kinds the renderer adds (KindCount and up); run on the command thread.
+        std::function<void(u32 owner, const Request&)> on_request;
+        std::array<std::atomic<u64>, KindCount> req_done{};
+        /// Checks (0 in order): run below the last job run; run after its owner's next list ran;
+        /// run after waiting FollowWaitNs for the other owner's mark.
+        std::atomic<u64> req_back{0}, req_past{0}, req_timeouts{0}, req_waits{0}, req_wait_max_ns{0};
+        /// Check (0 in order): a request at an owner's head while another owner's list with a
+        /// lower key was at its head (the other list runs first when it may, else the request).
+        std::atomic<u64> req_cross{0};
+        std::atomic<u64> handovers{0}, handover_feeds{0}, handover_rotations{0}, handover_moved{0};
+        std::array<u64, Owners> ct_spliced{}; ///< command thread: commands of each owner's lists, in job order
+        std::vector<u64> pending_ticks;  ///< command thread: ticks allotted to the lists run since the last submit
+        std::atomic<u64> tick_same{0}, tick_later{0}, tick_earlier{0};
+        void ResolveTicks(u64 signal) {
+            for (const u64 tick : pending_ticks) {
+                (tick == signal ? tick_same : tick < signal ? tick_later : tick_earlier)
+                    .fetch_add(1, std::memory_order_relaxed);
+            }
+            pending_ticks.clear();
+        }
         std::vector<u64> pending_guess; ///< command thread
         std::atomic<u64> guess_same{0}, guess_later{0}, guess_earlier{0};
         void Stamp(u64 signal) {
@@ -582,7 +633,10 @@ public:
         }
     };
     MergeFollow* follow_stamps = nullptr; ///< set once, before the first list is published
+    MergeFollow* follow_requests = nullptr; ///< FEAT-SGT-079 (S2): set once, before the first run
     void ReplayMerged(MergeFollow& m, u64 run);
+    /// FEAT-SGT-079 (S2): the command thread does a request at its place.
+    void RunRequest(MergeFollow& m, u32 owner, const MergeFollow::Request& request, u64 list_tail);
     /// FEAT-SGT-079: called before a thread waits for the command thread to catch up: a run of
     /// ordered chunks ends first, or the command thread would go on waiting for the next chunk.
     std::function<void()> before_command_thread_wait;

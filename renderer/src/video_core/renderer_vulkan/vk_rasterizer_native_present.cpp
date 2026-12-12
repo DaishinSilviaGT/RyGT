@@ -331,6 +331,8 @@ void NativeRenderer::PublishOrdered(CommandRing* own, u64 start, u64 end,
             const int owner = ThreadOwner();
             if (owner < 0) {
                 downstream_books.unowned_publish.fetch_add(1, std::memory_order_relaxed);
+                downstream_books.unowned_where[AmdGpu::DrawPipe::JobWhere() == 5 ? 0 : 1].fetch_add(
+                    1, std::memory_order_relaxed);
             } else if (u32(owner) != context) {
                 downstream_books.foreign_publish.fetch_add(1, std::memory_order_relaxed);
             }
@@ -381,6 +383,10 @@ void NativeRenderer::PublishOrdered(CommandRing* own, u64 start, u64 end,
             return;
         }
         PushMerged(context, own, start, end, list, first, last, guess);
+        if (merge_follow.requests_on) {
+            // FEAT-SGT-079 (S2): after the list, the tick its publisher allotted it.
+            PushRequestLocked(context, Follow::ListEnd, {guess, s ? s->commands : 0, 0}, last);
+        }
         // The list is in the queue: this owner's mark may move again (unless it has another
         // list open).
         const Stream& open = context ? b_record_context->stream : main_record_context.stream;
@@ -442,6 +448,14 @@ void NativeRenderer::PrepareOrderLocked() {
             }
             LOG_WARNING(Render_Vulkan, "FEAT-SGT-079: the command thread makes the order from the "
                                        "job numbers (two queues, one per context)");
+            if (DownstreamLevel() >= 2 && Downstream()) {
+                // FEAT-SGT-079 (S2): each owner's request queue beside its lists.
+                for (auto& q : f.requests) q.table = std::make_unique<Follow::Request[]>(Follow::Size);
+                f.requests_on = true;
+                r.scheduler.follow_requests = &f;
+                LOG_WARNING(Render_Vulkan, "FEAT-SGT-079: requests (S2): each owner writes requests beside "
+                                           "its lists; the command thread does them in job order");
+            }
             // FEAT-SGT-079 (SHADGT_RECORDER_B_FOLLOW=1): set before the first run is recorded.
             if (const char* env = std::getenv("SHADGT_RECORDER_B_FOLLOW"); env && env[0] == '1') {
                 f.strict = true;
@@ -483,6 +497,48 @@ void NativeRenderer::OpenRunForSecond() {
     if (order_shutdown || !r.scheduler.CommandThreadRing()) return;
     PrepareOrderLocked();
     if (!order_run_open) OpenMergedRunLocked();
+}
+
+void NativeRenderer::PushRequestLocked(u32 context, u32 kind, const std::array<u64, 3>& words, u64 key) {
+    using Follow = Scheduler::MergeFollow;
+    Follow& f = merge_follow;
+    auto& d = downstream_books;
+    if (!f.requests_on || order_shutdown || !r.scheduler.CommandThreadRing()) {
+        d.req_dropped.fetch_add(1, std::memory_order_relaxed); // nothing meets it any more
+        return;
+    }
+    // With no run open it waits in its queue for the next run (it opens none: the second owner
+    // writes nothing on the main ring).
+    Follow::Requests& q = f.requests[context];
+    const u64 at = q.head.load(std::memory_order_relaxed);
+    if (at - q.tail.load(std::memory_order_acquire) >= Follow::Size) {
+        // The command thread is a whole queue behind: as a full list queue does (counted). With
+        // no run open nothing would empty it: one is opened first.
+        d.req_full.fetch_add(1, std::memory_order_relaxed);
+        if (!order_run_open) {
+            if (AmdGpu::Liverpool::OnSecondRecorder()) ++second_run_opens;
+            OpenMergedRunLocked();
+        }
+        while (at - q.tail.load(std::memory_order_acquire) >= Follow::Size) {
+            std::this_thread::yield();
+        }
+    }
+    key = std::max({key, q.prev_key, merge_prev_key[context]});
+    Follow::Request& request = q.table[at & (Follow::Size - 1)];
+    request.sub = key == q.prev_key ? ++q.sub : (q.sub = 0);
+    q.prev_key = key;
+    request.key = key;
+    for (u32 o = 0; o < Follow::Owners; ++o) {
+        request.need[o] = o == context ? 0 : AmdGpu::DrawPipe::OwnerJobsBefore(o, key);
+    }
+    request.anchor = f.queue[context].head.load(std::memory_order_relaxed);
+    request.kind = kind;
+    request.words = words;
+    request.written_ns = u64(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                 std::chrono::steady_clock::now().time_since_epoch())
+                                 .count());
+    q.head.store(at + 1, std::memory_order_release);
+    d.req_written[std::min<u32>(kind, 7)].fetch_add(1, std::memory_order_relaxed);
 }
 
 void NativeRenderer::PushMerged(u32 context, CommandRing* own, u64 start, u64 end,
@@ -646,6 +702,9 @@ void NativeRenderer::CloseOrderedRun(u32 trigger) {
         }
         stop.at0.store(f.queue[0].head.load(std::memory_order_relaxed), std::memory_order_relaxed);
         stop.at1.store(f.queue[1].head.load(std::memory_order_relaxed), std::memory_order_relaxed);
+        for (u32 o = 0; o < Scheduler::MergeFollow::Owners; ++o) {
+            stop.rq_at[o].store(f.requests[o].head.load(std::memory_order_relaxed), std::memory_order_relaxed);
+        }
         stop.set.store(1, std::memory_order_release);
         ++merge_run;
         order_run_open = false;

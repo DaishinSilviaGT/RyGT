@@ -198,12 +198,45 @@ void Scheduler::ReplayOrdered(OrderedChunk* table, u64 mask, u64 from, std::atom
     }
 }
 
+void Scheduler::RunRequest(MergeFollow& m, u32 owner, const MergeFollow::Request& request, u64 list_tail) {
+    using Follow = MergeFollow;
+    const u64 now_ns = u64(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                               std::chrono::steady_clock::now().time_since_epoch())
+                               .count());
+    const u64 waited = now_ns > request.written_ns ? now_ns - request.written_ns : 0;
+    if (waited > m.req_wait_max_ns.load(std::memory_order_relaxed)) {
+        m.req_wait_max_ns.store(waited, std::memory_order_relaxed); // this thread only
+    }
+    const bool back = request.key < m.last_job;
+    const bool past = request.anchor < list_tail;
+    if (back) m.req_back.fetch_add(1, std::memory_order_relaxed);
+    if (past) m.req_past.fetch_add(1, std::memory_order_relaxed);
+    m.req_done[std::min<u32>(request.kind, Follow::KindCount - 1)].fetch_add(1, std::memory_order_relaxed);
+    switch (request.kind) {
+    case Follow::ListEnd:
+        m.ct_spliced[owner] += request.words[1];
+        m.pending_ticks.push_back(request.words[0]);
+        break;
+    case Follow::HandOver:
+        m.handovers.fetch_add(1, std::memory_order_relaxed);
+        if (request.words[0] & 1) m.handover_feeds.fetch_add(1, std::memory_order_relaxed);
+        if (request.words[0] & 2) m.handover_rotations.fetch_add(1, std::memory_order_relaxed);
+        if (back || past) m.handover_moved.fetch_add(1, std::memory_order_relaxed);
+        break;
+    default:
+        if (m.on_request) m.on_request(owner, request);
+        break;
+    }
+}
+
 void Scheduler::ReplayMerged(MergeFollow& m, u64 run) {
     using Entry = MergeFollow::Entry;
     MergeFollow::Stop& stop = m.stops[run & (MergeFollow::Size - 1)];
     u32 spins = 0;
     bool waiting = false; // FEAT-SGT-079 (strict): this pick waits for the other owner's list
     std::chrono::steady_clock::time_point wait_from{};
+    bool req_waiting = false; // FEAT-SGT-079 (S2): a request waits for the other owner's mark
+    std::chrono::steady_clock::time_point req_wait_from{};
     for (;;) {
         // FEAT-SGT-079 (late publish test): read before the heads, so a held list published
         // since is in them or shows as a change below.
@@ -212,16 +245,112 @@ void Scheduler::ReplayMerged(MergeFollow& m, u64 run) {
         // close are this run's. A closed run ends at the heads its closer noted.
         std::array<u64, 2> head{m.queue[0].head.load(std::memory_order_acquire),
                                 m.queue[1].head.load(std::memory_order_acquire)};
+        // FEAT-SGT-079 (S2): the request heads after the list heads: a request is written before
+        // the list it goes before is published.
+        constexpr u32 owners = MergeFollow::Owners;
+        std::array<u64, owners> rq_head{};
+        for (u32 o = 0; m.requests_on && o < owners; ++o) {
+            rq_head[o] = m.requests[o].head.load(std::memory_order_acquire);
+        }
         const bool closed = stop.set.load(std::memory_order_acquire) != 0;
         if (closed) {
             head = {stop.at0.load(std::memory_order_relaxed), stop.at1.load(std::memory_order_relaxed)};
+            for (u32 o = 0; m.requests_on && o < owners; ++o) {
+                rq_head[o] = stop.rq_at[o].load(std::memory_order_relaxed);
+            }
         }
         const std::array<u64, 2> tail{m.queue[0].tail.load(std::memory_order_relaxed),
                                       m.queue[1].tail.load(std::memory_order_relaxed)};
         Entry* a = tail[0] < head[0] ? &m.queue[0].table[tail[0] & (MergeFollow::Size - 1)] : nullptr;
         Entry* b = tail[1] < head[1] ? &m.queue[1].table[tail[1] & (MergeFollow::Size - 1)] : nullptr;
+        bool requests_left = false;
+        if (m.requests_on) {
+            // FEAT-SGT-079 (S2): an owner's next item is its first request once the owner's
+            // lists before its anchor have run; then the request goes before that owner's list.
+            // The lowest-key request ready at any owner's head, then every other owner is asked.
+            const std::array<Entry*, 2> list_head{a, b}; // the list merge's two heads
+            std::array<const MergeFollow::Request*, owners> req{};
+            std::array<u64, owners> rq_tail{};
+            int o_pick = -1;
+            for (u32 o = 0; o < owners; ++o) {
+                rq_tail[o] = m.requests[o].tail.load(std::memory_order_relaxed);
+                requests_left = requests_left || rq_tail[o] < rq_head[o];
+                if (rq_tail[o] < rq_head[o]) {
+                    const auto& r = m.requests[o].table[rq_tail[o] & (MergeFollow::Size - 1)];
+                    if (r.anchor <= tail[o]) {
+                        req[o] = &r;
+                        if (o_pick < 0 || r.key < req[o_pick]->key) o_pick = int(o);
+                    }
+                }
+            }
+            if (o_pick >= 0) {
+                const u32 o = u32(o_pick);
+                const MergeFollow::Request& r = *req[o];
+                bool run_it = true;
+                bool other_first = false; // another owner's list is before it in job order
+                bool reread = false, mark_short = false;
+                for (u32 p = 0; p < owners; ++p) {
+                    if (p == o || req[p]) {
+                        continue; // its request's key is not lower
+                    }
+                    const Entry* other = p < list_head.size() ? list_head[p] : nullptr;
+                    if (other) {
+                        if (other->first != 0 && other->key < r.key) {
+                            m.req_cross.fetch_add(1, std::memory_order_relaxed);
+                            if (closed || AmdGpu::DrawPipe::OwnerMark(o) >= other->need) other_first = true;
+                        }
+                    } else if (!closed) {
+                        const u64 mark = AmdGpu::DrawPipe::OwnerMark(p);
+                        if (m.queue[p].head.load(std::memory_order_acquire) != head[p] ||
+                            m.requests[p].head.load(std::memory_order_acquire) != rq_head[p]) {
+                            reread = true;
+                        } else if (mark < r.need[p]) {
+                            mark_short = true;
+                        }
+                    }
+                }
+                if (reread) {
+                    m.rereads.fetch_add(1, std::memory_order_relaxed);
+                    continue;
+                }
+                if (other_first) {
+                    run_it = false;
+                } else if (mark_short) {
+                    {
+                        const auto now = std::chrono::steady_clock::now();
+                        if (!req_waiting) {
+                            req_waiting = true;
+                            req_wait_from = now;
+                            m.req_waits.fetch_add(1, std::memory_order_relaxed);
+                        }
+                        if (u64(std::chrono::duration_cast<std::chrono::nanoseconds>(now - req_wait_from)
+                                    .count()) < MergeFollow::FollowWaitNs) {
+                            if (++spins < 4096) {
+                                _mm_pause();
+                            } else {
+                                std::this_thread::yield();
+                            }
+                            continue;
+                        }
+                        m.req_timeouts.fetch_add(1, std::memory_order_relaxed);
+                        run_it = true;
+                    }
+                }
+                if (run_it) {
+                    RunRequest(m, o, r, tail[o]);
+                    m.requests[o].tail.store(rq_tail[o] + 1, std::memory_order_release);
+                    spins = 0;
+                    req_waiting = false;
+                    continue;
+                }
+                if (other_first) {
+                    (o == 0 ? a : b) = nullptr; // this owner's list waits behind its request
+                    static_assert(MergeFollow::Owners == 2, "the list merge takes two heads");
+                }
+            }
+        }
         if (!a && !b) {
-            if (closed) {
+            if (closed && !requests_left) {
                 m.runs_done.store(run + 1, std::memory_order_release);
                 return;
             }
@@ -820,6 +949,9 @@ u64 Scheduler::SubmitExecution(SubmitInfo& info) {
 void Scheduler::SubmitSessions(SubmitInfo& info, u64 signal_value) {
     if (follow_stamps) { // FEAT-SGT-079: the lists run since the last submit go with this one
         follow_stamps->Stamp(signal_value);
+    }
+    if (follow_requests) { // FEAT-SGT-079 (S2): the ticks their publishers allotted, against this one
+        follow_requests->ResolveTicks(signal_value);
     }
     boost::container::small_vector<vk::CommandBuffer, 4> cmd_buffers;
     for (const auto& session : sessions) {

@@ -612,8 +612,8 @@ void Liverpool::StartDrawPipe() {
             } else {
                 LOG_WARNING(Render, "FEAT-SGT-079: SHADGT_RECORDER_B_QUEUE=1 is off: it needs "
                                     "SHADGT_RECORDER_B=1, _NUMBERS=2, _OWN_LISTS=1, _CTX=1 and no buffer stage");
-                if (is("SHADGT_RECORDER_B_DOWNSTREAM", '1')) {
-                    LOG_WARNING(Render, "FEAT-SGT-079: SHADGT_RECORDER_B_DOWNSTREAM=1 is off: it needs "
+                if (is("SHADGT_RECORDER_B_DOWNSTREAM", '1') || is("SHADGT_RECORDER_B_DOWNSTREAM", '2')) {
+                    LOG_WARNING(Render, "FEAT-SGT-079: SHADGT_RECORDER_B_DOWNSTREAM is off: it needs "
                                         "SHADGT_RECORDER_B_QUEUE=1 in force");
                 }
             }

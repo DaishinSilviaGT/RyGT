@@ -160,7 +160,7 @@ bool NativeRenderer::DownstreamWanted() {
             const char* env = std::getenv(name);
             return env && env[0] == value;
         };
-        if (!is("SHADGT_RECORDER_B_DOWNSTREAM", '1')) {
+        if (DownstreamLevel() == 0) {
             return false;
         }
         const char* late = std::getenv("SHADGT_RECORDER_B_LATE_PUBLISH");
@@ -184,6 +184,22 @@ bool NativeRenderer::DownstreamWanted() {
         return true;
     }();
     return on;
+}
+
+int NativeRenderer::DownstreamLevel() {
+    static const int level = [] {
+        const char* env = std::getenv("SHADGT_RECORDER_B_DOWNSTREAM");
+        return env && (env[0] == '1' || env[0] == '2') ? env[0] - '0' : 0;
+    }();
+    return level;
+}
+
+void NativeRenderer::PushRequest(u32 kind, const std::array<u64, 3>& words) {
+    const Stream& s = Ctx().stream;
+    const u64 key = s.list && s.job_first != 0 ? s.job_first : AmdGpu::DrawPipe::JobNumber();
+    const u32 context = ContextIndex();
+    std::scoped_lock lock{order_mutex};
+    PushRequestLocked(context, kind, words, key);
 }
 
 bool NativeRenderer::Downstream() const {
@@ -284,14 +300,16 @@ bool NativeRenderer::EndOwnList(u32 place) {
     }
     d.ends.fetch_add(1, std::memory_order_relaxed);
     d.ends_short.fetch_add(out_of_place, std::memory_order_relaxed);
+    const u64 list_last = own.stream.job_last; // FEAT-SGT-079 (S2): the hand-over request's job
     d.spliced[me].fetch_add(own.stream.commands, std::memory_order_release);
     order_place = place;
     Splice();
     order_place = 0;
     // The GPU feed by the hand-over's rule (PERF-SGT-450), from each owner's own count of the
     // commands it spliced; only the first owner, the main ring's one producer, submits.
+    bool feed = false;
+    std::array<u64, DownstreamOwners> now{};
     if (const u32 feed_min = FeedGpuMin(); feed_min != 0) {
-        std::array<u64, DownstreamOwners> now{};
         u64 unfed = 0;
         for (u32 o = 0; o < owners; ++o) {
             now[o] = d.spliced[o].load(std::memory_order_acquire);
@@ -301,13 +319,24 @@ bool NativeRenderer::EndOwnList(u32 place) {
             if (me != 0) {
                 second_feeds_left.fetch_add(1, std::memory_order_relaxed);
             } else if (const u64 tick = r.scheduler.CurrentTick(); tick > 1 && r.scheduler.IsFree(tick - 1)) {
-                GateNote(GateSite::Submit);
-                r.scheduler.Flush();
-                for (u32 o = 0; o < owners; ++o) d.fed_through[o].store(now[o], std::memory_order_relaxed);
-                d.feeds.fetch_add(1, std::memory_order_relaxed);
-                d.feeds_short.fetch_add(out_of_place, std::memory_order_relaxed);
+                feed = true;
             }
         }
+    }
+    if (DownstreamLevel() >= 2) {
+        // FEAT-SGT-079 (S2): what this end does, for the command thread to meet in job order after
+        // the list; written before the feed's submit closes the run, so it is in the list's run.
+        // The feed and the rotation are still done here (see the design note).
+        std::scoped_lock lock{order_mutex};
+        PushRequestLocked(me, Scheduler::MergeFollow::HandOver,
+                          {u64(feed) | (u64(retires_held) << 1) | (u64(out_of_place) << 2), 0, 0}, list_last);
+    }
+    if (feed) {
+        GateNote(GateSite::Submit);
+        r.scheduler.Flush();
+        for (u32 o = 0; o < owners; ++o) d.fed_through[o].store(now[o], std::memory_order_relaxed);
+        d.feeds.fetch_add(1, std::memory_order_relaxed);
+        d.feeds_short.fetch_add(out_of_place, std::memory_order_relaxed);
     }
     DrainOwnBinder(); // no bind job still reads the list just ended
     if (retires_held) { // the list beside what was given up is published
@@ -347,8 +376,33 @@ void NativeRenderer::ReportDownstream() {
                     take(d.rotations), take(d.rotations_short), take(d.closes), take(d.late_not_made),
                     take(d.bound), take(d.bound_none), take(d.writebacks_other), take(d.unowned_open),
                     p.urgent_runs, p.idle_runs, p.ahead_of_turn, p.gave_up, p.windows, p.windows_differ);
+        if (DownstreamLevel() >= 2) ReportRequests();
     }
     d.reported = now;
+}
+
+void NativeRenderer::ReportRequests() {
+    using Follow = Scheduler::MergeFollow;
+    Follow& f = merge_follow;
+    auto& d = downstream_books;
+    const auto take = [](std::atomic<u64>& v) { return v.exchange(0, std::memory_order_relaxed); };
+    u64 other_done = 0;
+    for (u32 k = Follow::HandOver + 1; k < Follow::KindCount; ++k) other_done += take(f.req_done[k]);
+    LOG_WARNING(Render_Vulkan,
+                "FEAT-SGT-079 downstream requests in 10 s: written: list ends {}, hand-overs {} (dropped {}, "
+                "queue full {}); run by the command thread: list ends {}, hand-overs {}, other {}; met below "
+                "the last job run {}, after their owner's next list had run {}, after waiting 50 ms for a mark "
+                "{} (waits {}), beside another owner's lower-key list {}; longest in the queue {} us; hand-over "
+                "records met {} (reporting a GPU feed {} and a retire rotation {}, both still done on the "
+                "recorder), at a different place than the recorder's {}; list ticks against the submit "
+                "that carried them: as allotted {}, later {}, earlier {}; lists published off the recorders: "
+                "by the game-command thread {}, by others {}",
+                take(d.req_written[Follow::ListEnd]), take(d.req_written[Follow::HandOver]), take(d.req_dropped),
+                take(d.req_full), take(f.req_done[Follow::ListEnd]), take(f.req_done[Follow::HandOver]),
+                other_done, take(f.req_back), take(f.req_past), take(f.req_timeouts), take(f.req_waits),
+                take(f.req_cross), take(f.req_wait_max_ns) / 1000, take(f.handovers), take(f.handover_feeds),
+                take(f.handover_rotations), take(f.handover_moved), take(f.tick_same), take(f.tick_later),
+                take(f.tick_earlier), take(d.unowned_where[0]), take(d.unowned_where[1]));
 }
 
 void NativeRenderer::ChunkGateClose(bool next_on) {

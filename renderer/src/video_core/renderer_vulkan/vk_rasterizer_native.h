@@ -2541,6 +2541,15 @@ private:
     /// lists in job-number order. Still in turn (WaitTurn stays).
     static bool DownstreamWanted();
     bool Downstream() const;
+    /// 1: slice 1; 2: with the request carrier (S2) and the list-tick shadow (FEAT-SGT-079).
+    static int DownstreamLevel();
+    /// FEAT-SGT-079 (S2, under order_mutex): a request into `context`'s own queue, after the lists
+    /// that context published so far and before its next; `key` the job it goes with.
+    void PushRequestLocked(u32 context, u32 kind, const std::array<u64, 3>& words, u64 key);
+    /// The calling thread's own context: before its open list (keyed by the list's first job) or,
+    /// with none open, at the job it is in.
+    void PushRequest(u32 kind, const std::array<u64, 3>& words);
+    void ReportRequests(); ///< first owner's thread
     /// 0 the first recorder thread, 1 the second, -1 any other thread.
     static int ThreadOwner();
     RecordContext* OwnContext(u32 owner) {
@@ -2561,6 +2570,9 @@ private:
         /// Commands each owner spliced (written by that owner only), and the counts at the
         /// first owner's last feed (written by it only).
         std::array<std::atomic<u64>, DownstreamOwners> spliced{}, fed_through{};
+        std::array<std::atomic<u64>, 8> req_written{}; ///< S2: by kind
+        std::atomic<u64> req_dropped{0}, req_full{0};
+        std::array<std::atomic<u64>, 2> unowned_where{}; ///< lists published off the recorders: the game-command thread, others
         std::chrono::steady_clock::time_point reported{}; ///< first owner's thread
     } downstream_books;
     /// FEAT-SGT-079 (SHADGT_RECORDER_B_MARKS=1, counted only): a free mark is the submission
@@ -2713,7 +2725,7 @@ private:
     /// FEAT-SGT-079: SHADGT_RECORDER_B_DOWNSTREAM=1 set at all (keeps the off path inline).
     static inline const bool downstream_env = [] {
         const char* env = std::getenv("SHADGT_RECORDER_B_DOWNSTREAM");
-        return env && env[0] == '1';
+        return env && (env[0] == '1' || env[0] == '2');
     }();
     RecordContext& Ctx() {
         RecordContext* mine = t_ctx;
