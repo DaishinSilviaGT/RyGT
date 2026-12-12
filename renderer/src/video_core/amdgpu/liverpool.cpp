@@ -526,7 +526,9 @@ void Liverpool::StartDrawPipe() {
             VideoCore::BufferCache::MarkRecorderThread();
             Common::SamplingProfiler::RegisterCurrentThread("GpuRecorderB");
             Common::GuestClock::MarkGpuCommandThread();
-            recorder_state = recorder.get();
+            // Its own copy of the draw registers and its own stages.
+            recorder_state = recorder_b ? recorder_b.get() : recorder.get();
+            if (rasterizer) rasterizer->UseSecondRecorderStages();
             auto& s = *second_recorder;
             s.id.store(std::this_thread::get_id(), std::memory_order_release);
             for (;;) {
@@ -1161,7 +1163,15 @@ void Liverpool::RecordDraw(Common::UniqueFunction<void>&& draw, bool compute, bo
         if (expected) {
             VerifyRecorderRegs(*expected);
         }
-        if (recorder_b) { // FEAT-SGT-079
+        if (recorder_b && second_recorder) {
+            // FEAT-SGT-079: the second thread applies the changes to its copy itself.
+            auto& s = *second_recorder;
+            s.pending_delta.insert(s.pending_delta.end(), delta.begin(), delta.end());
+            if (cs) {
+                s.pending_cs = *cs;
+            }
+            ++s.pending_jobs;
+        } else if (recorder_b) { // FEAT-SGT-079
             auto& second = *recorder_b;
             RegsDelta<Regs::NumRegs>::Apply(delta, std::span<u32, Regs::NumRegs>{second.regs.reg_array});
             if (cs) {
@@ -1194,9 +1204,34 @@ void Liverpool::RecordDraw(Common::UniqueFunction<void>&& draw, bool compute, bo
             draw();
         };
         if (second_recorder && (chunk_tag & 2) != 0) { // FEAT-SGT-079: on the second thread, in turn
-            Common::UniqueFunction<void> on_second{[&] { record(); }};
+            Common::UniqueFunction<void> on_second{[&] {
+                if (recorder_b) {
+                    auto& s = *second_recorder;
+                    auto& second = *recorder_b;
+                    RegsDelta<Regs::NumRegs>::Apply(s.pending_delta,
+                                                    std::span<u32, Regs::NumRegs>{second.regs.reg_array});
+                    if (s.pending_cs) {
+                        second.cs = *s.pending_cs;
+                        s.pending_cs.reset();
+                    }
+                    second.cb_extent = cb_extent;
+                    second.db_extent = db_extent;
+                    s.applied_words += s.pending_delta.size();
+                    s.applied_jobs += s.pending_jobs;
+                    s.pending_delta.clear();
+                    s.pending_jobs = 0;
+                }
+                record();
+            }};
             second_recorder->Run(on_second);
-            ++second_recorder_jobs;
+            // The second thread is parked and up to date with this job: the copies must agree.
+            if (recorder_b && ++second_recorder_jobs % 256 == 0 &&
+                (std::memcmp(&recorder_b->regs, &state.regs, sizeof(Regs)) != 0 ||
+                 std::memcmp(&recorder_b->cs, &state.cs, sizeof(state.cs)) != 0)) {
+                ++second_recorder->differs;
+            } else if (!recorder_b) {
+                ++second_recorder_jobs;
+            }
         } else {
             record();
         }
@@ -1204,8 +1239,12 @@ void Liverpool::RecordDraw(Common::UniqueFunction<void>&& draw, bool compute, bo
             const auto now = std::chrono::steady_clock::now();
             if (now - second_recorder_reported >= std::chrono::seconds{10}) {
                 if (second_recorder_reported != std::chrono::steady_clock::time_point{}) {
-                    LOG_WARNING(Render, "FEAT-SGT-079 second thread in 10 s: {} draws recorded on it",
-                                second_recorder_jobs);
+                    auto& s = *second_recorder;
+                    LOG_WARNING(Render, "FEAT-SGT-079 second thread in 10 s: {} draws recorded on it; it applied "
+                                        "the register changes of {} jobs to its own copy ({} words); the copies "
+                                        "differed at {} of the checks (one every 256 of its draws)",
+                                second_recorder_jobs, s.applied_jobs, s.applied_words, s.differs);
+                    s.applied_jobs = s.applied_words = s.differs = 0;
                 }
                 second_recorder_reported = now;
                 second_recorder_jobs = 0;

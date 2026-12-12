@@ -229,6 +229,10 @@ public:
         buffer_cache.SetDrawEpoch(epoch);
     }
     /// PERF-047: on the recorder thread, around the draw it selected the pipeline for.
+    /// FEAT-SGT-079: the calling thread is the second recorder: it binds through its own stages.
+    void UseSecondRecorderStages() {
+        t_recorder_stages = &second_recorder_stages;
+    }
     void SetSelectedPipeline(SelectedPipeline* selected) {
         Rec().selected_pipeline = selected;
     }
@@ -527,6 +531,7 @@ private:
         BufferPlan* buffer_plan{};             ///< PERF-067
     };
     RecorderStages main_recorder_stages;
+    RecorderStages second_recorder_stages; ///< FEAT-SGT-079: the second recorder thread's
     /// FEAT-SGT-079: a second recorder thread's own stages, set by that thread; none today.
     static inline thread_local RecorderStages* t_recorder_stages = nullptr;
     RecorderStages& Rec() {

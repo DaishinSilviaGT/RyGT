@@ -121,7 +121,9 @@ public:
     /// draw registers while it records into the second record context, the first otherwise.
     /// Both are brought up to date by every job. Nothing on other threads or without the copy.
     void SelectRecorderCopy(bool second) {
-        if (recorder_b && (recorder_state == recorder.get() || recorder_state == recorder_b.get())) {
+        // With a second recorder thread each thread reads its own copy, whatever the context.
+        if (recorder_b && !second_recorder &&
+            (recorder_state == recorder.get() || recorder_state == recorder_b.get())) {
             recorder_state = second ? recorder_b.get() : recorder.get();
         }
     }
@@ -443,6 +445,12 @@ private:
         Common::UniqueFunction<void>* work = nullptr;
         std::atomic<std::thread::id> id{};
         std::exception_ptr failed; ///< what the job threw, rethrown by Run
+        /// The register changes of every job since the second thread's last draw, in order,
+        /// which it applies to its own copy before it records. Written by the recorder while
+        /// the second thread is parked.
+        std::vector<u32> pending_delta;
+        std::optional<ComputeProgram> pending_cs;
+        u64 pending_jobs = 0, applied_jobs = 0, applied_words = 0, differs = 0;
         std::jthread thread;
         void Run(Common::UniqueFunction<void>& job);
         ~SecondRecorder() {
