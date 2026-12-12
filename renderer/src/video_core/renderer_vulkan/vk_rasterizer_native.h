@@ -1095,8 +1095,36 @@ private:
     std::vector<Mirror*> mirror_ptrs;
     void RebuildMirrorIndex();
     u64 mirror_bytes = 0;
+    /// FEAT-SGT-079: a leaf lock (nothing else is locked while it is held) that counts how
+    /// often it was taken and how often it was found held.
+    struct CountedMutex {
+        std::mutex m;
+        std::atomic<u64> taken{0}, contended{0};
+        void lock() {
+            if (!m.try_lock()) {
+                contended.fetch_add(1, std::memory_order_relaxed);
+                m.lock();
+            }
+            taken.fetch_add(1, std::memory_order_relaxed);
+        }
+        void unlock() {
+            m.unlock();
+        }
+    };
+    CountedMutex mirror_queue_mutex;   ///< mirror_candidates and pending_mirrors
+    CountedMutex stencil_owners_mutex; ///< stencil_owners
+    std::chrono::steady_clock::time_point locks_reported{};
     std::unordered_map<VAddr, MirrorCandidate> mirror_candidates; ///< by page of the range start
     std::vector<std::pair<VAddr, VAddr>> pending_mirrors;          ///< made at a list's start
+    void QueueMirror(const std::pair<VAddr, VAddr>& range) {
+        std::scoped_lock lock{mirror_queue_mutex};
+        pending_mirrors.emplace_back(range);
+    }
+    template <typename It>
+    void QueueMirrors(It first, It last) {
+        std::scoped_lock lock{mirror_queue_mutex};
+        pending_mirrors.insert(pending_mirrors.end(), first, last);
+    }
     VAddr mirror_promotion_resume = 0; ///< fairness hint for merged pending ranges
     OptionalMirrorBudget mirror_promotion_budget{
         OptionalMirrorBudget::FromEnvironment()}; ///< shared across lists of this frame (PERF-GTS-525)
@@ -1185,7 +1213,8 @@ private:
             return value.load(std::memory_order_relaxed);
         }
         RecorderCounter& operator++() {
-            value.store(value.load(std::memory_order_relaxed) + 1, std::memory_order_relaxed);
+            // FEAT-SGT-079: an atomic add; with two recorders a load and a store lose bumps.
+            value.fetch_add(1, std::memory_order_relaxed);
             return *this;
         }
     };

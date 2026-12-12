@@ -472,6 +472,7 @@ bool NativeRenderer::ResolveTargets(const AmdGpu::Regs& regs, const GraphicsPipe
             ApplyRewrite(*entry); // NAT-120
             SyncDepthTwin(*entry); // FIX-212
             if (regs.depth_buffer.StencilValid() && entry->info.props.has_stencil) {
+                std::scoped_lock stencil_lock{stencil_owners_mutex}; // FEAT-SGT-079
                 auto& owners = stencil_owners[regs.depth_buffer.StencilAddress()];
                 if (std::ranges::find(owners, entry) == owners.end()) {
                     owners.push_back(entry);

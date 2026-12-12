@@ -817,6 +817,7 @@ void NativeRenderer::EvictImages() {
         std::erase(frame_writebacks, &entry);
         std::erase(dump_entries, &entry);
         std::erase_if(dump_textures, [&](const auto& sampled) { return sampled.second == &entry; });
+        std::scoped_lock stencil_lock{stencil_owners_mutex}; // FEAT-SGT-079
         for (auto it = stencil_owners.begin(); it != stencil_owners.end();) {
             auto& owners = it->second;
             owners.erase(std::remove(owners.begin(), owners.end(), &entry), owners.end());

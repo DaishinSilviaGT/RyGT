@@ -118,6 +118,7 @@ void NativeRenderer::GpuWrote(VAddr address, u64 size, const std::array<u32, 2>*
         registry->GpuWrote(address, size, pattern, exact, clock, frame, guest_authoritative);
     }
     // A fill of a stencil plane: depth images whose stencil is there clear it at next use.
+    std::scoped_lock stencil_lock{stencil_owners_mutex}; // FEAT-SGT-079
     const auto it = stencil_owners.find(address);
     if (it == stencil_owners.end() || !pattern) {
         return;

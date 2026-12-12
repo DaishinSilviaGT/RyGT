@@ -493,33 +493,51 @@ std::optional<std::pair<vk::Buffer, u64>> NativeRenderer::MirrorBuffer(VAddr add
     }();
     const u64 reach = slack != 0 ? r.memory->ClampRangeSize(address, size + slack) : size;
     const VAddr end = Common::AlignUp(address + std::max(size, reach), 4096);
-    if (mirror_candidates.size() > 65536) {
-        mirror_candidates.clear(); // per-frame data at ever-new addresses
+    // FEAT-SGT-079: the candidate books under their own lock; nothing else is called with it held.
+    VAddr candidate_end = end;
+    u32 seen = 0; // 1 new, 2 looked at this frame already
+    {
+        std::scoped_lock lock{mirror_queue_mutex};
+        if (mirror_candidates.size() > 65536) {
+            mirror_candidates.clear(); // per-frame data at ever-new addresses
+        }
+        const auto [it, inserted] = mirror_candidates.try_emplace(begin, MirrorCandidate{end, frame});
+        MirrorCandidate& candidate = it->second;
+        if (inserted) {
+            seen = 1;
+        } else {
+            candidate.end = std::max(candidate.end, end);
+            candidate_end = candidate.end;
+            if (candidate.frame == frame) {
+                seen = 2;
+            } else {
+                candidate.frame = frame; // looked at again next frame at the earliest
+            }
+        }
     }
-    const auto [it, inserted] = mirror_candidates.try_emplace(begin, MirrorCandidate{end, frame});
-    MirrorCandidate& candidate = it->second;
     const bool mirror_diag=MirrorDiagnosticEnabled();
-    if (inserted) {
+    if (seen == 1) {
         if(mirror_diag)NoteMirrorDiagnostic(MirrorCandidateNew,address,address+size,begin,end,unmap_generation.load());
         g_mirror_miss = 3;
         return std::nullopt;
     }
-    candidate.end = std::max(candidate.end, end);
-    if (candidate.frame == frame) {
-        if(mirror_diag)NoteMirrorDiagnostic(MirrorCandidateSameFrame,address,address+size,begin,candidate.end,unmap_generation.load());
+    if (seen == 2) {
+        if(mirror_diag)NoteMirrorDiagnostic(MirrorCandidateSameFrame,address,address+size,begin,candidate_end,unmap_generation.load());
         g_mirror_miss = 4;
         return std::nullopt;
     }
-    candidate.frame = frame; // looked at again next frame at the earliest
     u64 blocked_granule=~u64{0},blocked_age=~u64{0};
-    if (IsDynamic(begin, candidate.end,mirror_diag?&blocked_granule:nullptr,mirror_diag?&blocked_age:nullptr)) {
-        if(mirror_diag)NoteMirrorDiagnostic(MirrorCandidateDynamic,address,address+size,begin,candidate.end,unmap_generation.load(),blocked_granule,blocked_age);
+    if (IsDynamic(begin, candidate_end,mirror_diag?&blocked_granule:nullptr,mirror_diag?&blocked_age:nullptr)) {
+        if(mirror_diag)NoteMirrorDiagnostic(MirrorCandidateDynamic,address,address+size,begin,candidate_end,unmap_generation.load(),blocked_granule,blocked_age);
         g_mirror_miss = 5;
         return std::nullopt;
     }
-    pending_mirrors.emplace_back(begin, candidate.end);
-    if(mirror_diag)NoteMirrorDiagnostic(MirrorCandidateQueued,address,address+size,begin,candidate.end,unmap_generation.load());
-    mirror_candidates.erase(it);
+    {
+        std::scoped_lock lock{mirror_queue_mutex};
+        pending_mirrors.emplace_back(begin, candidate_end);
+        mirror_candidates.erase(begin);
+    }
+    if(mirror_diag)NoteMirrorDiagnostic(MirrorCandidateQueued,address,address+size,begin,candidate_end,unmap_generation.load());
     g_mirror_miss = 6;
     return std::nullopt;
 }
@@ -630,7 +648,13 @@ bool NativeRenderer::RefreshMirror(Mirror& mirror) {
 
 void NativeRenderer::MakePendingMirrors() {
     Native::OrderedTiming::Scope ordered_timing{Native::OrderedTiming::MakePendingMirrors}; // DIAG-SGT-023
-    if (pending_mirrors.empty() || !Ctx().stream.list) {
+    {
+        std::scoped_lock lock{mirror_queue_mutex};
+        if (pending_mirrors.empty()) {
+            return;
+        }
+    }
+    if (!Ctx().stream.list) {
         return;
     }
     mirror_promotion_budget.BeginFrame(frame);
@@ -640,7 +664,10 @@ void NativeRenderer::MakePendingMirrors() {
         return; // Later draws still bind the original imported guest ranges.
     }
     std::vector<std::pair<VAddr, VAddr>> pending;
-    pending.swap(pending_mirrors);
+    {
+        std::scoped_lock lock{mirror_queue_mutex};
+        pending.swap(pending_mirrors);
+    }
     std::ranges::sort(pending);
     std::vector<std::pair<VAddr, VAddr>> ranges; // overlapping or touching ranges joined
     for (const auto& [begin, end] : pending) {
@@ -660,7 +687,7 @@ void NativeRenderer::MakePendingMirrors() {
     MirrorWorker::Request owner{};
     const auto snapshot = mirror_preparation->TrySnapshot(owner);
     if (snapshot == MirrorWorker::Snapshot::Busy) {
-        pending_mirrors.insert(pending_mirrors.end(), ranges.begin(), ranges.end());
+        QueueMirrors(ranges.begin(), ranges.end());
         return;
     }
     if (snapshot == MirrorWorker::Snapshot::Present && owner.generation == unmap_generation.load()) {
@@ -781,12 +808,12 @@ void NativeRenderer::MakePendingMirrors() {
                 if (mirror_diag && warm_queued) ++mirror_diagnostic.warm_queued;
                 mirror_promotion_budget.Account(std::chrono::steady_clock::now() - warm_start);
             }
-            pending_mirrors.emplace_back(ranges[range_index]);
+            QueueMirror(ranges[range_index]);
             if (source_outcome == PartOutcome::Busy || warm_queued || budget_denied || !mirror_promotion_budget.Available()) {
                 const size_t next = range_index + 1;
                 mirror_promotion_resume = source_outcome == PartOutcome::Busy || warm_queued || budget_denied ?
                     ranges[range_index].first : (next < ranges.size() ? ranges[next].first : ranges[0].first);
-                pending_mirrors.insert(pending_mirrors.end(), ranges.begin() + next, ranges.end());
+                QueueMirrors(ranges.begin() + next, ranges.end());
                 break;
             }
             continue;
@@ -797,7 +824,7 @@ void NativeRenderer::MakePendingMirrors() {
             // storage. Mapping, CPU/GPU writes and overlaps are checked again
             // when a later frame has budget. Nothing incomplete is published.
             mirror_promotion_resume = ranges[range_index].first;
-            pending_mirrors.insert(pending_mirrors.end(), ranges.begin() + range_index,
+            QueueMirrors(ranges.begin() + range_index,
                                    ranges.end());
             break;
         }
@@ -879,14 +906,14 @@ void NativeRenderer::MakePendingMirrors() {
             NoteMirrorDiagnostic(why,~u64{0},~u64{0},begin,end,unmap_generation.load());
         }
         if (!ready) {
-            pending_mirrors.emplace_back(ranges[range_index]);
+            QueueMirror(ranges[range_index]);
             if (!source_callback || observation == MirrorWorker::Observation::Queued ||
                 observation == MirrorWorker::Observation::Pending ||
                 observation == MirrorWorker::Observation::Busy ||
                 observation == MirrorWorker::Observation::DiscardSize ||
                 observation == MirrorWorker::Observation::DiscardGeneration) {
                 mirror_promotion_resume = ranges[range_index].first;
-                pending_mirrors.insert(pending_mirrors.end(), ranges.begin() + range_index + 1,
+                QueueMirrors(ranges.begin() + range_index + 1,
                                        ranges.end());
                 break;
             }

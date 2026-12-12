@@ -329,6 +329,24 @@ bool NativeRenderer::LeaveContext(RecordContext& want, u32 place) {
     if (retires_held) device->RotateRetires(); // FEAT-SGT-079: the chunk left is published
     if (ChunkGateWanted()) ChunkGateClose(RecorderBOn());
     current_context.store(&want, std::memory_order_release);
+    static const bool locks_line = [] {
+        const char* env = std::getenv("SHADGT_RECORDER_B_LOCKS");
+        return env && env[0] == '1';
+    }();
+    if (locks_line) {
+        const auto now = std::chrono::steady_clock::now();
+        if (now - locks_reported >= std::chrono::seconds{10}) {
+            if (locks_reported != std::chrono::steady_clock::time_point{}) {
+                const auto take = [](std::atomic<u64>& v) { return v.exchange(0, std::memory_order_relaxed); };
+                LOG_WARNING(Render_Vulkan,
+                            "FEAT-SGT-079 leaf locks in 10 s: mirror candidates taken {} times, found held "
+                            "{}; stencil owners taken {} times, found held {}",
+                            take(mirror_queue_mutex.taken), take(mirror_queue_mutex.contended),
+                            take(stencil_owners_mutex.taken), take(stencil_owners_mutex.contended));
+            }
+            locks_reported = now;
+        }
+    }
     if (PerThreadCtxOn()) {
         const auto now = std::chrono::steady_clock::now();
         if (now - ctx_reported >= std::chrono::seconds{10}) {
