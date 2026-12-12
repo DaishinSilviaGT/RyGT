@@ -459,6 +459,16 @@ void Liverpool::StartDrawPipe() {
         LOG_WARNING(Render, "FEAT-SGT-079: the second record context reads its own copy of the "
                             "draw registers{}", recorder_b_check ? ", compared every 256 jobs" : "");
     }
+    if (const char* env = std::getenv("SHADGT_RECORDER_B_TAG"); env && (env[0] == '1' || env[0] == '2')) {
+        const char* chunk = std::getenv("SHADGT_RECORDER_B_CHUNK");
+        chunk_tag_size = chunk ? u32(std::strtoul(chunk, nullptr, 10)) : 0;
+        chunk_tag_mode = chunk_tag_size != 0 ? u32(env[0] - '0') : 0;
+        if (chunk_tag_mode) {
+            LOG_WARNING(Render, "FEAT-SGT-079: the command thread tags each draw with its chunk "
+                                "(chunks of {} draws){}", chunk_tag_size,
+                        chunk_tag_mode == 2 ? "; the recorder follows the tag" : "; compared only");
+        }
+    }
     regs_dirty = {};
     // PERF-034: the pipeline read-ahead goes on with the draw pipe; -DisablePerf 49 (or 19)
     // turns it off.
@@ -887,6 +897,23 @@ void Liverpool::RecordDraw(Common::UniqueFunction<void>&& draw, bool compute, bo
         return;
     }
     const u64 ahead_sequence = read_ahead_states && !compute ? read_ahead_states->NextDrawSequence() : 0;
+    u32 chunk_tag = 0; // FEAT-SGT-079
+    if (chunk_tag_mode) {
+        u64 key = 1;
+        if (!compute) {
+            key = XXH3_64bits(&regs.color_buffers, sizeof(regs.color_buffers));
+            key = XXH3_64bits_withSeed(&regs.depth_buffer, sizeof(regs.depth_buffer), key) | 2;
+        }
+        if (key != chunk_tag_key) {
+            chunk_tag_key = key;
+            chunk_tag_index = 0;
+        } else {
+            ++chunk_tag_index;
+        }
+        const bool second = !compute && chunk_tag_index != 0 &&
+                            ((chunk_tag_index - 1) / chunk_tag_size) % 2 == 1;
+        chunk_tag = 1 | (second ? 2 : 0) | (compute ? 4 : 0) | (std::min<u32>(chunk_tag_index, 0xffffff) << 8);
+    }
     // PERF-056: the delta vectors go back and forth between the threads with their capacity.
     std::vector<u32> delta = delta_recycler.Take();
     delta.clear();
@@ -1050,7 +1077,8 @@ void Liverpool::RecordDraw(Common::UniqueFunction<void>&& draw, bool compute, bo
     DrawPipe::Work job{[this, delta = std::move(delta), cs, cb_extent = last_cb_extent,
                      db_extent = last_db_extent, expected = std::move(expected),
                      selected = std::move(selected), draw = std::move(draw),
-                     decode_epoch, capture = std::move(capture), staged, indirect_selected, ahead_sequence
+                     decode_epoch, capture = std::move(capture), staged, indirect_selected, ahead_sequence,
+                     chunk_tag
 #ifndef NDEBUG
                      , trace_id, pair_token
 #endif
@@ -1099,7 +1127,9 @@ void Liverpool::RecordDraw(Common::UniqueFunction<void>&& draw, bool compute, bo
         rasterizer->SetDrawEpoch(sel && !indirect_selected ? decode_epoch : 0);
         rasterizer->SetReadCapture(capture.get());
         rasterizer->SetBufferPlan(staged ? &staged->plan : nullptr);
+        t_chunk_tag = chunk_tag; // FEAT-SGT-079
         draw();
+        t_chunk_tag = 0;
 #ifndef NDEBUG
         if (trace_id) GeometryTrace::Record("recorder_end", trace_id);
 #endif

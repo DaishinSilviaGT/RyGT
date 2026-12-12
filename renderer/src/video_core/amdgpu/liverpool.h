@@ -427,6 +427,23 @@ private:
     std::unique_ptr<RecorderState> recorder_b; ///< FEAT-SGT-079: a second recorder's copy
     u32 recorder_b_check = 0;                  ///< compare the copies every that many jobs (0: never)
     u32 recorder_b_jobs = 0;
+    /// FEAT-SGT-079 (SHADGT_RECORDER_B_TAG=1 or 2): the command thread decides which chunk a draw
+    /// belongs to when it queues it, by the rule the recorder uses (the targets' registers, the
+    /// draw's place in its pass), and the job carries that. 0: off.
+    u32 chunk_tag_mode = 0;
+    u32 chunk_tag_size = 0;
+    u64 chunk_tag_key = 0;   ///< command thread: the pass of the last job queued
+    u32 chunk_tag_index = 0; ///< command thread: that job's place in its pass
+    static inline thread_local u32 t_chunk_tag = 0;
+
+public:
+    /// FEAT-SGT-079: the tag of the job the calling thread is running: 0 none; else bit 0 set,
+    /// bit 1 the second recorder's, bit 2 a dispatch, bits 8 up the place in the pass.
+    static u32 ChunkTag() {
+        return t_chunk_tag;
+    }
+
+private:
     std::unique_ptr<DrawPipe> draw_pipe;
     // PERF-063: early fences. The work queued since the last fence ("window") reads guest
     // memory through a capture taken at decode; when all of it does, the fence that ends the

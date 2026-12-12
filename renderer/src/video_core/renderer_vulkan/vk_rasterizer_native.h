@@ -2191,6 +2191,14 @@ private:
     } chunk_gate;
     static bool ChunkGateWanted();
     u64 retire_rotated_frame = ~0ULL; ///< FEAT-SGT-079: the frame RotateRetires last ran for
+    /// FEAT-SGT-079 (SHADGT_RECORDER_B_TAG): the command thread's chunk tags against the deal's
+    /// own rule: works compared, without a tag, where the owner differs, where the place in
+    /// the pass differs, where one says dispatch and the other draw.
+    struct ChunkTagCheck {
+        u64 compared = 0, untagged = 0, owner = 0, place = 0, kind = 0, repeats = 0;
+        u32 last_tag = 0;
+        std::chrono::steady_clock::time_point reported{};
+    } chunk_tag_check;
     bool retires_held = false;
     std::array<u64, 4> ChunkGateGenerations() const {
         return {u64(buffer_generation), u64(buffer_hard_generation),
