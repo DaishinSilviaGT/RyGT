@@ -524,6 +524,7 @@ public:
             std::atomic<u64> at0{0}, at1{0};
             std::array<std::atomic<u64>, Owners> rq_at{}; ///< FEAT-SGT-079 (S2): the request queues' heads
             std::atomic<u32> set{0};
+            std::atomic<u64> opened_ns{0}; ///< FEAT-SGT-079 (S3): when the run was opened (steady clock)
         };
         std::unique_ptr<Stop[]> stops;
         std::atomic<u64> runs_done{0};
@@ -599,6 +600,37 @@ public:
         /// lower key was at its head (the other list runs first when it may, else the request).
         std::atomic<u64> req_cross{0};
         std::atomic<u64> handovers{0}, handover_feeds{0}, handover_rotations{0}, handover_moved{0};
+        /// FEAT-SGT-079 (S3): requests written while no run was open wait for the next one; their
+        /// wait is timed from the run's start, and they are counted apart (with their longest
+        /// wait from being written).
+        std::atomic<u64> req_parked{0}, req_parked_max_ns{0};
+        /// FEAT-SGT-079 (S3): the command thread's time on requests and on resolving list marks
+        /// at its submits (nanoseconds).
+        std::atomic<u64> ct_request_ns{0}, ct_stamp_ns{0};
+        /// FEAT-SGT-079 (S3): called on the command thread at each submit, after Stamp. Set once,
+        /// before the first run; it must take no lock a recorder can hold while it waits for
+        /// this thread.
+        std::function<void()> on_stamp;
+        /// FEAT-SGT-079 (S3): the GPU feed decided on the command thread at each hand-over
+        /// record, in job order, from the commands the records carry (the recorder still feeds;
+        /// this is its shadow). feed_min: 0 off. Set once, before the first run.
+        u32 feed_min = 0;
+        u64 ct_handover_spliced = 0, ct_fed_through = 0; ///< command thread
+        std::atomic<u64> ct_would_feed{0}, recorder_feeds{0}, feed_threshold_differs{0}, feed_idle_differs{0};
+        /// FEAT-SGT-079 (S3): GPU work keyed to a list (see Scheduler::ListKeyScope), when the
+        /// submit that carried the list was known: as allotted, later, earlier.
+        std::atomic<u64> keyed_same{0}, keyed_later{0}, keyed_earlier{0}, keyed_timeouts{0};
+        /// The signal of the submit that carried list `n` (from 1) of `owner`, once stamped (any
+        /// thread; a list stamped too long ago gives the latest signal, which is later).
+        bool StampedSignal(u32 owner, u64 n, u64& signal) const {
+            const Stamps& s = stamps[owner];
+            if (!s.signal) return false;
+            const u64 stamped = s.stamped.load(std::memory_order_acquire);
+            if (n == 0 || stamped < n) return false;
+            const u64 at = stamped - n >= StampSize / 2 ? stamped : n;
+            signal = s.signal[at & (StampSize - 1)].load(std::memory_order_relaxed);
+            return true;
+        }
         std::array<u64, Owners> ct_spliced{}; ///< command thread: commands of each owner's lists, in job order
         std::vector<u64> pending_ticks;  ///< command thread: ticks allotted to the lists run since the last submit
         std::atomic<u64> tick_same{0}, tick_later{0}, tick_earlier{0};
@@ -636,7 +668,8 @@ public:
     MergeFollow* follow_requests = nullptr; ///< FEAT-SGT-079 (S2): set once, before the first run
     void ReplayMerged(MergeFollow& m, u64 run);
     /// FEAT-SGT-079 (S2): the command thread does a request at its place.
-    void RunRequest(MergeFollow& m, u32 owner, const MergeFollow::Request& request, u64 list_tail);
+    void RunRequest(MergeFollow& m, u32 owner, const MergeFollow::Request& request, u64 list_tail,
+                    u64 run_opened_ns);
     /// FEAT-SGT-079: called before a thread waits for the command thread to catch up: a run of
     /// ordered chunks ends first, or the command thread would go on waiting for the next chunk.
     std::function<void()> before_command_thread_wait;
@@ -688,12 +721,31 @@ public:
         DeferPriorityOperationAt(CurrentTick(), std::move(func));
     }
     void DeferPriorityOperationAt(u64 tick, Common::UniqueFunction<void>&& func) {
+        const ListKey key = ThreadListKey(); // FEAT-SGT-079 (S3)
         {
             std::unique_lock lk(priority_pending_ops_mutex);
-            priority_pending_ops.emplace(std::move(func), tick);
+            priority_pending_ops.emplace(std::move(func), tick, key.owner, key.list);
         }
         priority_pending_ops_cv.notify_one();
     }
+    /// FEAT-SGT-079 (S3): while one is in scope on a thread, the priority operations it defers
+    /// belong to list `list` (from 1) of `owner`'s queue: each runs once the GPU reached its tick
+    /// and the submit that really carried that list (MergeFollow::Stamps), whichever is later.
+    struct ListKey {
+        u32 owner = 0;
+        u64 list = 0; ///< 0: none
+    };
+    static ListKey ThreadListKey() noexcept;
+    class ListKeyScope {
+    public:
+        ListKeyScope(u32 owner, u64 list) noexcept;
+        ~ListKeyScope();
+        ListKeyScope(const ListKeyScope&) = delete;
+        ListKeyScope& operator=(const ListKeyScope&) = delete;
+
+    private:
+        ListKey saved;
+    };
 
     static std::mutex submit_mutex;
 
@@ -748,6 +800,8 @@ private:
     struct PendingOp {
         Common::UniqueFunction<void> callback;
         u64 gpu_tick;
+        u32 owner = 0; ///< FEAT-SGT-079 (S3): the list it is keyed to (priority operations)
+        u64 list = 0;
     };
     std::queue<PendingOp> pending_ops;
     std::recursive_mutex pending_ops_mutex;

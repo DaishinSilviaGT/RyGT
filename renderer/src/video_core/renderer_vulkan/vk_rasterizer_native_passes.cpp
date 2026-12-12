@@ -175,7 +175,7 @@ bool NativeRenderer::DownstreamWanted() {
                           : SnapshotLease::Requested()             ? "snapshot leases off"
                                                                    : nullptr;
         if (why) {
-            LOG_WARNING(Render_Vulkan, "FEAT-SGT-079: SHADGT_RECORDER_B_DOWNSTREAM=1 is off: it needs {}", why);
+            LOG_WARNING(Render_Vulkan, "FEAT-SGT-079: SHADGT_RECORDER_B_DOWNSTREAM (1-3) is off: it needs {}", why);
             return false;
         }
         LOG_WARNING(Render_Vulkan, "FEAT-SGT-079: downstream ordering (test): each recorder records into and "
@@ -189,7 +189,7 @@ bool NativeRenderer::DownstreamWanted() {
 int NativeRenderer::DownstreamLevel() {
     static const int level = [] {
         const char* env = std::getenv("SHADGT_RECORDER_B_DOWNSTREAM");
-        return env && (env[0] == '1' || env[0] == '2') ? env[0] - '0' : 0;
+        return env && env[0] >= '1' && env[0] <= '3' ? env[0] - '0' : 0; // FEAT-SGT-079: 3 = S3
     }();
     return level;
 }
@@ -210,7 +210,7 @@ bool NativeRenderer::Downstream() const {
         return true;
     }
     static const bool logged = [] {
-        LOG_WARNING(Render_Vulkan, "FEAT-SGT-079: SHADGT_RECORDER_B_DOWNSTREAM=1 is off: SHADGT_RECORDER_B_QUEUE=1 "
+        LOG_WARNING(Render_Vulkan, "FEAT-SGT-079: SHADGT_RECORDER_B_DOWNSTREAM (1-3) is off: SHADGT_RECORDER_B_QUEUE=1 "
                                    "is not in force");
         return true;
     }();
@@ -272,6 +272,8 @@ bool NativeRenderer::EndOwnList(u32 place) {
     RecordContext& own = Ctx();
     const u32 me = ContextIndex();
     auto& d = downstream_books;
+    const bool s3 = S3();
+    if (s3) ResolveParkedEnds(int(me), false); // FEAT-SGT-079 (S3): its earlier lists' ends
     if (!own.stream.list && (own.hud_stream.list || own.hud_black_stream.list)) {
         if (temporal.hud_batch_open) {
             // Before, the next owner's first draw that is not a HUD draw closed this owner's batch
@@ -301,6 +303,7 @@ bool NativeRenderer::EndOwnList(u32 place) {
     d.ends.fetch_add(1, std::memory_order_relaxed);
     d.ends_short.fetch_add(out_of_place, std::memory_order_relaxed);
     const u64 list_last = own.stream.job_last; // FEAT-SGT-079 (S2): the hand-over request's job
+    const u64 list_commands = own.stream.commands;
     d.spliced[me].fetch_add(own.stream.commands, std::memory_order_release);
     order_place = place;
     Splice();
@@ -308,6 +311,7 @@ bool NativeRenderer::EndOwnList(u32 place) {
     // The GPU feed by the hand-over's rule (PERF-SGT-450), from each owner's own count of the
     // commands it spliced; only the first owner, the main ring's one producer, submits.
     bool feed = false;
+    bool enough = false, idle = false; // FEAT-SGT-079 (S3): the decision's halves, for the shadow
     std::array<u64, DownstreamOwners> now{};
     if (const u32 feed_min = FeedGpuMin(); feed_min != 0) {
         u64 unfed = 0;
@@ -316,20 +320,26 @@ bool NativeRenderer::EndOwnList(u32 place) {
             unfed += now[o] - d.fed_through[o].load(std::memory_order_relaxed);
         }
         if (unfed >= feed_min) {
+            enough = true;
             if (me != 0) {
                 second_feeds_left.fetch_add(1, std::memory_order_relaxed);
             } else if (const u64 tick = r.scheduler.CurrentTick(); tick > 1 && r.scheduler.IsFree(tick - 1)) {
                 feed = true;
+                idle = true;
             }
         }
     }
+    // FEAT-SGT-079 (S3): what one list gives up waits for list marks, not rotations.
+    const bool rotate = retires_held && !s3;
     if (DownstreamLevel() >= 2) {
         // FEAT-SGT-079 (S2): what this end does, for the command thread to meet in job order after
         // the list; written before the feed's submit closes the run, so it is in the list's run.
-        // The feed and the rotation are still done here (see the design note).
+        // The feed is still made here (see the design note); with S3 the command thread decides
+        // it again from what these records carry, compared only.
         std::scoped_lock lock{order_mutex};
-        PushRequestLocked(me, Scheduler::MergeFollow::HandOver,
-                          {u64(feed) | (u64(retires_held) << 1) | (u64(out_of_place) << 2), 0, 0}, list_last);
+        u64 bits = u64(feed) | (u64(rotate) << 1) | (u64(out_of_place) << 2);
+        if (s3) bits |= (u64(enough) << 3) | (u64(idle) << 4) | (u64{1} << 5);
+        PushRequestLocked(me, Scheduler::MergeFollow::HandOver, {bits, s3 ? list_commands : 0, 0}, list_last);
     }
     if (feed) {
         GateNote(GateSite::Submit);
@@ -339,10 +349,12 @@ bool NativeRenderer::EndOwnList(u32 place) {
         d.feeds_short.fetch_add(out_of_place, std::memory_order_relaxed);
     }
     DrainOwnBinder(); // no bind job still reads the list just ended
-    if (retires_held) { // the list beside what was given up is published
+    if (rotate) { // the list beside what was given up is published
         device->RotateRetires();
         d.rotations.fetch_add(1, std::memory_order_relaxed);
         d.rotations_short.fetch_add(out_of_place, std::memory_order_relaxed);
+    } else if (retires_held) {
+        retire_marks.rotations_skipped.fetch_add(1, std::memory_order_relaxed); // FEAT-SGT-079 (S3)
     }
     // Its targets are looked up again after the other owner's work.
     own.targets_memo.valid = false;
@@ -403,6 +415,52 @@ void NativeRenderer::ReportRequests() {
                 take(f.req_cross), take(f.req_wait_max_ns) / 1000, take(f.handovers), take(f.handover_feeds),
                 take(f.handover_rotations), take(f.handover_moved), take(f.tick_same), take(f.tick_later),
                 take(f.tick_earlier), take(d.unowned_where[0]), take(d.unowned_where[1]));
+    if (!S3()) {
+        return;
+    }
+    // FEAT-SGT-079 (S3): list-marked retires, list-keyed list ends, the feed's shadow.
+    u64 in_queue = 0;
+    for (auto& q : f.requests) {
+        in_queue += q.head.load(std::memory_order_relaxed) - q.tail.load(std::memory_order_relaxed);
+    }
+    RetireMarks& k = retire_marks;
+    u64 batches_waiting = 0;
+    {
+        std::scoped_lock lock{k.mutex};
+        batches_waiting = k.entries.size();
+    }
+    const auto [objects_waiting, objects_freed] = device->RetireMarkCounts();
+    ParkBooks& p = park_books;
+    static constexpr std::array<const char*, ParkSites> sites{
+        "lists done", "temporal seals", "pipeline owners", "write-back plans", "upload chunks and pools",
+        "snapshots", "HUD lists", "seals with no list"};
+    std::string by_site;
+    const u64 parked_now = p.kept.load(std::memory_order_relaxed);
+    for (u32 i = 0; i < ParkSites; ++i) {
+        by_site += fmt::format("{}{} {}/{}/{}", i ? ", " : "", sites[i], take(p.parked[i]), take(p.resolved[i]),
+                               take(p.differ[i]));
+    }
+    LOG_WARNING(Render_Vulkan,
+                "FEAT-SGT-079 downstream S3 in 10 s: retire batches marked {} ({} objects, {} given up off the "
+                "recorders); resolved by the command thread {} ({} objects timed); resolved while a list they "
+                "name had not run yet {} (must be 0); still waiting {} batches, {} objects (checks that waited "
+                "for an open list {}, for a submit {}); rotations no longer made {}; lists not merged {}; lists "
+                "no mark can name {} (must be 0) | list "
+                "ends kept/done/with another tick than allotted: {}; kept now {}; done at teardown unstamped {} | "
+                "GPU work keyed to its list: CPU write-backs {}, fill receipts {}, leases {}; its list's submit "
+                "was the one allotted {}, a later one {} (0 in turn), an earlier one (allotted kept) {}, not "
+                "stamped in 2 s {} (must be 0) | "
+                "feed: by the recorder {}, the command "
+                "thread would {}; enough commands differs {} (must be 0), GPU idle differs {} | command thread: "
+                "on requests {} us, at submits {} us | requests written with no run open {} (longest {} us), "
+                "in the queues now {}",
+                take(k.made), take(k.objects), take(k.unowned), take(k.resolved), objects_freed, take(k.early),
+                batches_waiting, objects_waiting, take(k.waits_open), take(k.waits_stamp),
+                take(k.rotations_skipped), take(k.unmerged), take(k.untracked), by_site, parked_now,
+                take(p.forced), take(p.keyed[0]), take(p.keyed[1]), take(p.keyed[2]), take(f.keyed_same),
+                take(f.keyed_later), take(f.keyed_earlier), take(f.keyed_timeouts), take(f.recorder_feeds), take(f.ct_would_feed),
+                take(f.feed_threshold_differs), take(f.feed_idle_differs), take(f.ct_request_ns) / 1000,
+                take(f.ct_stamp_ns) / 1000, take(f.req_parked), take(f.req_parked_max_ns) / 1000, in_queue);
 }
 
 void NativeRenderer::ChunkGateClose(bool next_on) {
@@ -1252,11 +1310,16 @@ void NativeRenderer::RecorderBDeal(bool dispatch, const AmdGpu::Regs& regs) {
     if (RecorderBChunk() != 0) {
         if (!retires_held) {
             retires_held = true;
+            if (S3()) InstallRetireMarks(); // FEAT-SGT-079 (S3): before the hold, so nothing waits for rotations
             device->HoldRetires(true);
         }
         if (retire_rotated_frame != frame) {
             retire_rotated_frame = frame;
-            device->RotateRetires();
+            if (S3()) {
+                retire_marks.rotations_skipped.fetch_add(1, std::memory_order_relaxed);
+            } else {
+                device->RotateRetires();
+            }
         }
     }
     if (ChunkGateWanted()) { // FEAT-SGT-079: the gate's books
@@ -1362,6 +1425,7 @@ void NativeRenderer::RecorderBDeal(bool dispatch, const AmdGpu::Regs& regs) {
 void NativeRenderer::AcquireList(Stream& s) {
     chunk_tag_check.recorder_in_second += ContextIndex() != 0 &&
                                           !AmdGpu::Liverpool::OnSecondRecorder(); // FEAT-SGT-079
+    if (S3()) NoteListBegun(s); // FEAT-SGT-079 (S3): open from here, for retire marks
     if (ContextIndex() != 0 && RecorderBOwnRing() && RingEnabled() &&
         r.scheduler.CommandThreadRing() && !Native::GpuCheckpoints::Requested() &&
         !Scheduler::ThreadRing()) { // FEAT-SGT-079

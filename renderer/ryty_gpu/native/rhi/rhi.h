@@ -21,6 +21,7 @@
 #include <source_location>
 #include <span>
 #include <string_view>
+#include <utility>
 
 #include "common/types.h"
 
@@ -578,6 +579,15 @@ public:
     virtual void HoldRetires(bool) {}
     /// FEAT-SGT-079: a chunk was published (or the frame ended).
     virtual void RotateRetires() {}
+    /// FEAT-SGT-079 (S3): while the hold is on and `mark` is set, an object given up takes the
+    /// mark `mark` returns (the lists that may still use it, named by the renderer) instead of
+    /// waiting for rotations; it is timed once the renderer resolves that mark to the submit that
+    /// carried the last of those lists (ResolveRetireMark), and never before its own tick + 2.
+    virtual void SetRetireMarks(std::function<u64()> mark) {}
+    /// All objects with a mark up to `mark` are freed once `tick` (and their own floor) is done.
+    virtual void ResolveRetireMark(u64 mark, u64 tick) {}
+    /// Objects waiting for their mark to be resolved, and those resolved so far (counts).
+    virtual std::pair<u64, u64> RetireMarkCounts() { return {0, 0}; }
 
     /// For lists another renderer submits (secondary lists run in its command buffers): GPU
     /// progress is read from `fence`, and `current` gives the value the work recorded now will

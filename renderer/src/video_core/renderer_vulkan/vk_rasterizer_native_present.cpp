@@ -1,4 +1,6 @@
 // REFACTOR-SGT-308: NativeRenderer's splices and display lookup, moved from vk_rasterizer_native.cpp.
+#include <boost/container/small_vector.hpp>
+
 #include "video_core/renderer_vulkan/vk_rasterizer_native_internal.h"
 
 namespace Vulkan {
@@ -133,6 +135,210 @@ bool NativeRenderer::MarkFree(u64 mark, u64 done) {
     }
     k.freed.fetch_add(1, std::memory_order_relaxed);
     return true;
+}
+
+bool NativeRenderer::StreamSlot(const Stream& s, u32& owner, u32& slot) const {
+    for (u32 o = 0; o < MarkOwners; ++o) {
+        const RecordContext* c = o == 0 ? &main_record_context : o == 1 ? b_record_context.get() : nullptr;
+        if (!c) continue;
+        const Stream* streams[MarkStreams] = {&c->stream, &c->hud_stream, &c->hud_black_stream};
+        for (u32 i = 0; i < MarkStreams; ++i) {
+            if (streams[i] == &s) {
+                owner = o;
+                slot = i;
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+void NativeRenderer::NoteListBegun(const Stream& s) {
+    u32 owner, slot;
+    if (StreamSlot(s, owner, slot)) {
+        retire_marks.streams[owner][slot].begun.fetch_add(1, std::memory_order_acq_rel);
+    } else {
+        retire_marks.untracked.fetch_add(1, std::memory_order_relaxed); // must be 0
+    }
+}
+
+void NativeRenderer::NoteListPublished(const Stream& s, u64 pos, u64 tick) {
+    // FEAT-SGT-079 (S3): written by the thread that publishes (under `mutex`), after the queue's
+    // head: a mark that sees this list published sees it in the head too.
+    u32 owner, slot;
+    if (!StreamSlot(s, owner, slot)) {
+        retire_marks.untracked.fetch_add(1, std::memory_order_relaxed); // must be 0
+        return;
+    }
+    if (pos == 0) {
+        // Not merged: it is in the submit `tick`; its place stands for "after the lists before".
+        pos = merge_follow.queue[owner].head.load(std::memory_order_acquire);
+        retire_marks.unmerged.fetch_add(1, std::memory_order_relaxed);
+    }
+    StreamPublishes& p = retire_marks.streams[owner][slot];
+    const u64 n = p.published.load(std::memory_order_relaxed) + 1;
+    p.pos[n % PublishRing].store(pos, std::memory_order_relaxed);
+    p.tick[n % PublishRing].store(tick, std::memory_order_relaxed);
+    p.published.store(n, std::memory_order_release);
+}
+
+u64 NativeRenderer::TakeRetireMark() {
+    // FEAT-SGT-079 (S3): every list that may still use what is given up now. The streams first,
+    // then the heads: a list seen published is in the head; one seen open is waited for.
+    RetireMarks& k = retire_marks;
+    RetireMarks::Entry e{};
+    for (u32 o = 0; o < MarkOwners; ++o) {
+        for (u32 i = 0; i < MarkStreams; ++i) {
+            StreamPublishes& p = k.streams[o][i];
+            const u64 published = p.published.load(std::memory_order_acquire);
+            const u64 begun = p.begun.load(std::memory_order_acquire);
+            e.open[o][i] = begun > published ? published + 1 : 0;
+        }
+    }
+    for (u32 o = 0; o < MarkOwners; ++o) {
+        e.head[o] = merge_follow.queue[o].table ? merge_follow.queue[o].head.load(std::memory_order_acquire) : 0;
+    }
+    if (ThreadOwner() < 0) k.unowned.fetch_add(1, std::memory_order_relaxed);
+    k.objects.fetch_add(1, std::memory_order_relaxed);
+    std::scoped_lock lock{k.mutex};
+    if (!k.entries.empty() && k.entries.back().head == e.head && k.entries.back().open == e.open) {
+        return k.entries.back().id; // the same lists: the same batch
+    }
+    e.id = k.next++;
+    k.entries.push_back(e);
+    k.made.fetch_add(1, std::memory_order_relaxed);
+    return e.id;
+}
+
+void NativeRenderer::ResolveRetireMarks() {
+    // FEAT-SGT-079 (S3, the command thread, at a submit): oldest first, a batch is resolved once
+    // every list it names has run here and its submit is known; it is freed once the latest of
+    // those submits (and its own tick + 2) is done.
+    RetireMarks& k = retire_marks;
+    if (k.closed.load(std::memory_order_acquire)) return; // the device frees what is left
+    using Follow = Scheduler::MergeFollow;
+    const Follow& f = merge_follow;
+    boost::container::small_vector<std::pair<u64, u64>, 16> done;
+    {
+        std::scoped_lock lock{k.mutex};
+        while (!k.entries.empty()) {
+            const RetireMarks::Entry& e = k.entries.front();
+            u64 tick = 0;
+            bool ready = true;
+            bool early = false;
+            const auto need = [&](u32 o, u64 n) {
+                u64 signal = 0;
+                if (!f.StampedSignal(o, n, signal)) {
+                    k.waits_stamp.fetch_add(1, std::memory_order_relaxed);
+                    return false;
+                }
+                // Check (0): a list it names has not been run by this thread yet.
+                early = early || f.queue[o].tail.load(std::memory_order_acquire) < n;
+                tick = std::max(tick, signal);
+                return true;
+            };
+            for (u32 o = 0; ready && o < MarkOwners; ++o) {
+                if (e.head[o] != 0) ready = need(o, e.head[o]);
+                for (u32 i = 0; ready && i < MarkStreams; ++i) {
+                    const u64 number = e.open[o][i];
+                    if (number == 0) continue;
+                    const StreamPublishes& p = k.streams[o][i];
+                    const u64 published = p.published.load(std::memory_order_acquire);
+                    if (published < number) {
+                        k.waits_open.fetch_add(1, std::memory_order_relaxed);
+                        ready = false;
+                        break;
+                    }
+                    // Out of the ring: a list of that stream published later (its place and
+                    // tick are later, never earlier).
+                    const u64 at = published - number + 8 >= PublishRing ? published - PublishRing + 8 : number;
+                    const u64 pos = p.pos[at % PublishRing].load(std::memory_order_relaxed);
+                    tick = std::max(tick, p.tick[at % PublishRing].load(std::memory_order_relaxed));
+                    if (pos != 0) ready = need(o, pos);
+                }
+            }
+            if (!ready) break;
+            k.early.fetch_add(early, std::memory_order_relaxed);
+            k.resolved.fetch_add(1, std::memory_order_relaxed);
+            done.emplace_back(e.id, tick);
+            k.entries.pop_front();
+        }
+    }
+    for (const auto& [id, tick] : done) device->ResolveRetireMark(id, tick);
+}
+
+void NativeRenderer::InstallRetireMarks() {
+    // FEAT-SGT-079 (S3): the stamps first (the queues and their stamps are made here).
+    {
+        std::scoped_lock lock{order_mutex};
+        PrepareOrderLocked();
+    }
+    device->SetRetireMarks([this] { return TakeRetireMark(); });
+    LOG_WARNING(Render_Vulkan, "FEAT-SGT-079: S3: objects given up while two contexts record are freed "
+                               "once every list that may use them has run and its submit is done");
+}
+
+void NativeRenderer::ParkListEnd(u32 owner, u64 pos, u64 allotted, u32 site,
+                                 Common::UniqueFunction<void, u64>&& apply) {
+    std::scoped_lock lock{mutex};
+    parked_ends[owner].push_back({pos, allotted, site, std::move(apply)});
+    park_books.parked[site].fetch_add(1, std::memory_order_relaxed);
+    park_books.kept.fetch_add(1, std::memory_order_relaxed);
+}
+
+void NativeRenderer::ResolveParkedEnds(int owner, bool force) {
+    // FEAT-SGT-079 (S3): each owner's in list order; the tick is the submit's that carried the
+    // list (never below the one its publisher allotted).
+    std::scoped_lock lock{mutex};
+    for (u32 o = 0; o < MarkOwners; ++o) {
+        if (owner >= 0 && u32(owner) != o) continue;
+        auto& q = parked_ends[o];
+        while (!q.empty()) {
+            ParkedEnd& p = q.front();
+            u64 signal = 0;
+            if (!merge_follow.StampedSignal(o, p.pos, signal)) {
+                if (!force) break;
+                park_books.forced.fetch_add(1, std::memory_order_relaxed);
+                signal = p.allotted;
+            }
+            park_books.resolved[p.site].fetch_add(1, std::memory_order_relaxed);
+            // Another tick than the publisher's: only a later submit changes what is done.
+            park_books.differ[p.site].fetch_add(signal > p.allotted, std::memory_order_relaxed);
+            ParkedEnd taken = std::move(p);
+            q.pop_front();
+            park_books.kept.fetch_sub(1, std::memory_order_relaxed);
+            taken.apply(u64{std::max(signal, taken.allotted)});
+        }
+    }
+}
+
+void NativeRenderer::SealTemporalPicturesKeyed(u32 owner, u64 pos, u64 allotted, u32 site) {
+    // FEAT-SGT-079 (S3): the unsealed suffix is marked sealed-to-be (nothing later extends it)
+    // and gets the tick once the list's submit is known.
+    std::vector<const TemporalScratchImage*> sealed;
+    for (auto it = temporal.retired.rbegin(); it != temporal.retired.rend() && !it->native_tick; ++it) {
+        it->native_tick = PendingSeal;
+        sealed.push_back(it->picture.get());
+    }
+    if (sealed.empty()) return;
+    ParkListEnd(owner, pos, allotted, site, [this, sealed = std::move(sealed)](u64 at) {
+        for (auto& item : temporal.retired) {
+            if (item.native_tick == PendingSeal &&
+                std::ranges::find(sealed, item.picture.get()) != sealed.end()) {
+                item.native_tick = at;
+            }
+        }
+    });
+}
+
+void NativeRenderer::SealTemporalPicturesAfterOwnList(u64 allotted) {
+    const u32 owner = ContextIndex();
+    const u64 head = owner < MarkOwners ? merge_follow.queue[owner].head.load(std::memory_order_acquire) : 0;
+    if (head == 0 || !merge_follow.stamps[owner].signal) {
+        SealTemporalPictures(allotted);
+        return;
+    }
+    SealTemporalPicturesKeyed(owner, head, allotted, ParkSealNoList);
 }
 
 void NativeRenderer::NoteMarksAtPublish(const Stream& s) {
@@ -456,6 +662,19 @@ void NativeRenderer::PrepareOrderLocked() {
                 LOG_WARNING(Render_Vulkan, "FEAT-SGT-079: requests (S2): each owner writes requests beside "
                                            "its lists; the command thread does them in job order");
             }
+            if (S3()) {
+                // FEAT-SGT-079 (S3): the command thread notes the submit that carries each list,
+                // resolves retire marks there, and decides the feed again as a shadow.
+                if (!f.stamps[0].signal) {
+                    for (auto& s : f.stamps) s.signal = std::make_unique<std::atomic<u64>[]>(Follow::StampSize);
+                }
+                r.scheduler.follow_stamps = &f;
+                f.on_stamp = [this] { ResolveRetireMarks(); };
+                f.feed_min = FeedGpuMin();
+                LOG_WARNING(Render_Vulkan, "FEAT-SGT-079: S3: objects given up wait for the lists that may "
+                                           "use them, list ends for the submit that carried the list; the "
+                                           "command thread resolves both from its submits");
+            }
             // FEAT-SGT-079 (SHADGT_RECORDER_B_FOLLOW=1): set before the first run is recorded.
             if (const char* env = std::getenv("SHADGT_RECORDER_B_FOLLOW"); env && env[0] == '1') {
                 f.strict = true;
@@ -480,6 +699,12 @@ void NativeRenderer::OpenMergedRunLocked() {
         std::this_thread::yield();
     }
     const u64 run = merge_run;
+    f.stops[run & (Follow::Size - 1)].opened_ns.store( // FEAT-SGT-079 (S3): requests' waits from here
+        S3() ? u64(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                       std::chrono::steady_clock::now().time_since_epoch())
+                       .count())
+             : 0,
+        std::memory_order_relaxed);
     f.stops[run & (Follow::Size - 1)].set.store(0, std::memory_order_release);
     main_ring->RecordControl([this, run](Scheduler& scheduler) {
         scheduler.ReplayMerged(merge_follow, run);
@@ -566,6 +791,8 @@ void NativeRenderer::PushMerged(u32 context, CommandRing* own, u64 start, u64 en
     entry.seq = merge_seq++;
     entry.guess = guess;
     q.head.store(at + 1, std::memory_order_release);
+    t_published_pos = at + 1; // FEAT-SGT-079 (S3): its place, for the list's end work
+    t_published_owner = context;
 }
 
 u32 NativeRenderer::LatePublishEvery() {
@@ -723,6 +950,19 @@ void NativeRenderer::ExecuteList(const CmdBuf& list, const Stream* s) {
     if (s && MarksOn()) {
         NoteMarksAtPublish(*s);
     }
+    // FEAT-SGT-079 (S3): where the list went (its merge-queue place, or the submit it is
+    // recorded into), noted once it is there.
+    struct PublishNote {
+        NativeRenderer* n;
+        const Stream* s;
+        ~PublishNote() {
+            if (n) {
+                n->NoteListPublished(*s, t_published_pos,
+                                     ActiveSubmitSignal() ? ActiveSubmitSignal() : n->r.scheduler.CurrentTick());
+            }
+        }
+    } publish_note{s && S3() ? this : nullptr, s};
+    if (publish_note.n) t_published_pos = 0;
     if (CommandRing* own = list.Ring(); own && (own == b_ring.get() || own == a_ring.get())) {
         // FEAT-SGT-079: a context's own ring up to here (the list's commands, its binds'
         // placeholders and its end) goes into the command order first.
@@ -984,10 +1224,16 @@ void NativeRenderer::Splice(std::source_location where) {
         NoteMarksSubmit();
     }
     AmdGpu::RecorderParts::Scope recorder_part{AmdGpu::RecorderParts::Part::Splices};
+    const bool s3 = S3();
+    if (s3) ResolveParkedEnds(int(ContextIndex()), false); // FEAT-SGT-079 (S3): earlier lists' ends
     Stream& s = Ctx().stream;
     if (!s.list) {
         if (!temporal.retired.empty() && !Ctx().hud_stream.list && !Ctx().hud_black_stream.list) {
-            SealTemporalPictures(std::max(r.scheduler.CurrentTick(), ActiveSubmitSignal()));
+            if (s3) {
+                SealTemporalPicturesAfterOwnList(std::max(r.scheduler.CurrentTick(), ActiveSubmitSignal()));
+            } else {
+                SealTemporalPictures(std::max(r.scheduler.CurrentTick(), ActiveSubmitSignal()));
+            }
             CollectTemporalPictures(r.scheduler.GetWorkSemaphore()->KnownGpuTick());
         }
         return;
@@ -1043,16 +1289,36 @@ void NativeRenderer::Splice(std::source_location where) {
     if (!wrapped) {
         ExecuteList(s.cmd, &s); // FEAT-SGT-079
     }
+    // FEAT-SGT-079 (S3): the list's place in its owner's merge queue (0: not merged, its tick is
+    // known here). Its end work below waits for the submit that really carries it.
+    const u64 list_pos = s3 && !wrapped ? t_published_pos : 0;
+    const u32 list_owner = t_published_owner;
     // PERF-GTS-398: every pass of the list has been recorded: its packets' prepared draws go
     // (at the next draw: a draw that is being recorded may have asked for this splice).
     late_bound_done.insert(late_bound_done.end(), late_bound_prepared.begin(),
                            late_bound_prepared.end());
     late_bound_prepared.clear();
     const u64 tick = r.scheduler.CurrentTick();
-    QueueCpuWritebacks(tick); // FIX-SGT-266: those not already queued ahead of a fence
+    {
+        std::optional<Scheduler::ListKeyScope> keyed; // FEAT-SGT-079 (S3)
+        if (list_pos != 0) {
+            keyed.emplace(list_owner, list_pos);
+            park_books.keyed[0].fetch_add(1, std::memory_order_relaxed);
+        }
+        QueueCpuWritebacks(tick); // FIX-SGT-266: those not already queued ahead of a fence
+    }
     GpuTimeCollect(); // DIAG-GT7-001: lists the GPU finished
     SpliceHudStream(tick); // GT7-UW
+    // FEAT-SGT-079 (S3): seals and pipeline owners also cover the HUD lists just published.
+    const u64 end_pos =
+        list_pos != 0 ? std::max(list_pos, merge_follow.queue[list_owner].head.load(std::memory_order_acquire))
+                      : 0;
     if (!s.remembered_fill_receipts.empty()) {
+        std::optional<Scheduler::ListKeyScope> keyed; // FEAT-SGT-079 (S3)
+        if (list_pos != 0) {
+            keyed.emplace(list_owner, list_pos);
+            park_books.keyed[1].fetch_add(1, std::memory_order_relaxed);
+        }
         // Keep the stream owners until queueing succeeds: allocation failure in
         // the scheduler must not retire a receipt for work already enqueued.
         Native::EnqueueRetainedReceipts(s.remembered_fill_receipts, [&](auto receipts) {
@@ -1063,25 +1329,69 @@ void NativeRenderer::Splice(std::source_location where) {
         });
     }
     if (!wrapped) {
-        device->MarkExecuted(s.list, {timeline.get(), tick});
+        if (list_pos != 0) {
+            ParkListEnd(list_owner, list_pos, tick, ParkListDone, [this, list = s.list](u64 at) {
+                device->MarkExecuted(list, {timeline.get(), at});
+            });
+        } else {
+            device->MarkExecuted(s.list, {timeline.get(), tick});
+        }
     }
     const u64 retire_tick = std::max(tick, boundary_signal);
-    SealTemporalPictures(retire_tick);
+    if (list_pos != 0) {
+        SealTemporalPicturesKeyed(list_owner, end_pos, retire_tick, ParkSeal);
+        RecordContext* const c = &Ctx();
+        ParkListEnd(list_owner, end_pos, retire_tick, ParkPipelines,
+                    [c, owners = c->retired_pipeline_owners.TakeActive()](u64 at) mutable {
+                        c->retired_pipeline_owners.RetireTaken(std::move(owners), at);
+                    });
+    } else {
+        SealTemporalPictures(retire_tick);
+    }
     CollectTemporalPictures(r.scheduler.GetWorkSemaphore()->KnownGpuTick());
-    Ctx().retired_pipeline_owners.Retire(retire_tick);
+    if (list_pos == 0) Ctx().retired_pipeline_owners.Retire(retire_tick);
     for (RecordContext* c : {&main_record_context, b_record_context.get()}) {
         if (c) {
             c->retired_pipeline_owners.Collect(r.scheduler.GetWorkSemaphore()->KnownGpuTick(),
                 [&](auto owners) { r.pipeline_cache.ReleaseCompletedPipelineOwners(std::move(owners)); });
         }
     }
-    retired_writeback_plans.Retire(s.writeback_plan_leases, retire_tick);
+    if (list_pos != 0) {
+        ParkListEnd(list_owner, list_pos, retire_tick, ParkPlans,
+                    [this, sp = &s, leases = std::exchange(s.writeback_plan_leases, {})](u64 at) mutable {
+                        if (!retired_writeback_plans.Retire(leases, at)) {
+                            // Not kept (no memory): they go with the stream's next list, later.
+                            for (auto& lease : leases) sp->writeback_plan_leases.push_back(std::move(lease));
+                        }
+                    });
+    } else {
+        retired_writeback_plans.Retire(s.writeback_plan_leases, retire_tick);
+    }
     retired_writeback_plans.Collect(r.scheduler.GetWorkSemaphore()->KnownGpuTick());
     if (auto* direct = r.buffer_cache.GetDirectMemory()) {
+        std::optional<Scheduler::ListKeyScope> keyed; // FEAT-SGT-079 (S3)
+        if (list_pos != 0) {
+            keyed.emplace(list_owner, list_pos);
+            park_books.keyed[2].fetch_add(1, std::memory_order_relaxed);
+        }
         direct->RetireLeasesAfterSplice(s.imported_view_leases, retire_tick);
         direct->ReleaseHeldAfterSplice(retire_tick);
     }
-    {
+    if (list_pos != 0) {
+        std::vector<Chunk> chunks;
+        RetireUploadChunks(s.chunks, chunks, s.chunk_used, tick, ChunkSize());
+        ParkListEnd(list_owner, list_pos, tick, ParkChunks,
+                    [this, chunks = std::move(chunks), pools = std::exchange(s.pools, {})](u64 at) mutable {
+                        std::scoped_lock chunk_lock{chunk_mutex};
+                        for (auto& chunk : chunks) {
+                            chunk.retire_tick = at;
+                            retiring_chunks.push_back(std::move(chunk));
+                        }
+                        for (const auto pool : pools) {
+                            retiring_pools.emplace_back(at, pool);
+                        }
+                    });
+    } else {
         std::scoped_lock chunk_lock{chunk_mutex};
         RetireUploadChunks(s.chunks, retiring_chunks, s.chunk_used, tick, ChunkSize());
         for (const auto pool : s.pools) {
@@ -1106,6 +1416,14 @@ void NativeRenderer::Splice(std::source_location where) {
         }
     }
     s.pools.clear();
+    if (list_pos != 0 && !s.pooled_snapshots.empty()) {
+        // FEAT-SGT-079 (S3): one the pool does not take is freed by the device (the list is
+        // published, so its retire mark names it).
+        ParkListEnd(list_owner, list_pos, std::max(tick, boundary_signal), ParkSnapshots,
+                    [this, snapshots = std::exchange(s.pooled_snapshots, {})](u64 at) mutable {
+                        for (auto& snapshot : snapshots) snapshot_pool.Retire(snapshot, at);
+                    });
+    }
     for (auto& snapshot : s.pooled_snapshots) {
         if (!snapshot_pool.Retire(snapshot, std::max(tick, boundary_signal)))
             s.keep.push_back(std::move(snapshot));
@@ -1265,6 +1583,7 @@ std::optional<NativeRenderer::Display> NativeRenderer::FindDisplay(const VideoCo
     Native::OrderedTiming::Scope ordered_timing{Native::OrderedTiming::FindDisplay}; // DIAG-SGT-023
     std::scoped_lock lock{mutex};
     VersionSourceScope version_source{*this, VersionSource::Present}; // FEAT-SGT-079
+    if (S3()) ResolveParkedEnds(-1, false); // FEAT-SGT-079 (S3): an owner that went quiet too
     CollectTemporalPictures(r.scheduler.GetWorkSemaphore()->KnownGpuTick());
     (void)A82CaptureAfterRace(); // Observe race even when target shader does not run.
     if (InPlaceSampled()) {

@@ -2575,6 +2575,79 @@ private:
         std::array<std::atomic<u64>, 2> unowned_where{}; ///< lists published off the recorders: the game-command thread, others
         std::chrono::steady_clock::time_point reported{}; ///< first owner's thread
     } downstream_books;
+    /// FEAT-SGT-079 (SHADGT_RECORDER_B_DOWNSTREAM=3, S3): list-keyed frees and list-end work.
+    bool S3() const {
+        return DownstreamLevel() >= 3 && Downstream();
+    }
+    static constexpr u32 MarkOwners = Scheduler::MergeFollow::Owners;
+    static constexpr u32 MarkStreams = 3; ///< stream, hud_stream, hud_black_stream
+    static constexpr u64 PublishRing = 256;
+    /// Per owner and stream: lists begun and published (atomics: a retire may come from any
+    /// thread), and for the last PublishRing published, where each went: `pos` its place in its
+    /// owner's merge queue (from 1; for a list not merged, the owner's queue head then) and
+    /// `tick` the submit its publisher allotted (for a list not merged, the one that carries it).
+    struct StreamPublishes {
+        std::atomic<u64> begun{0}, published{0};
+        std::array<std::atomic<u64>, PublishRing> pos{}, tick{};
+    };
+    /// A retire mark names every list that may still use an object given up: per owner, the
+    /// lists it had published, and each list it had open (stream and its number there). The
+    /// command thread resolves marks at its submits, oldest first: once each named list ran and
+    /// its submit is known (MergeFollow::Stamps), the object is freed once that submit is done
+    /// (rhi: and never before its own tick + 2).
+    struct RetireMarks {
+        struct Entry {
+            u64 id = 0;
+            std::array<u64, MarkOwners> head{};
+            std::array<std::array<u64, MarkStreams>, MarkOwners> open{};
+        };
+        std::mutex mutex; ///< entries, next (a leaf lock: taken inside the device's retire lock)
+        std::deque<Entry> entries;
+        u64 next = 1;
+        std::array<std::array<StreamPublishes, MarkStreams>, MarkOwners> streams;
+        std::atomic<u64> made{0}, objects{0}, unowned{0}, resolved{0}, early{0};
+        std::atomic<u64> waits_open{0}, waits_stamp{0}, rotations_skipped{0}, unmerged{0};
+        std::atomic<u64> untracked{0};    ///< lists of a stream no mark can name (must be 0)
+        std::atomic<bool> closed{false}; ///< teardown: the command thread resolves no more
+    } retire_marks;
+    bool StreamSlot(const Stream& s, u32& owner, u32& slot) const;
+    void NoteListBegun(const Stream& s);
+    void NoteListPublished(const Stream& s, u64 pos, u64 tick);
+    u64 TakeRetireMark(); ///< any thread, inside the device's retire lock
+    void ResolveRetireMarks(); ///< the command thread, at its submits
+    void InstallRetireMarks();
+    /// The merge-queue place (from 1, 0: not merged) and owner of the list the calling thread
+    /// published last (ExecuteList).
+    static inline thread_local u64 t_published_pos = 0;
+    static inline thread_local u32 t_published_owner = 0;
+    /// List-end work kept until the submit that carried the list is known, per owner, oldest
+    /// first; done (under `mutex`) by that owner's next list end, the present path or teardown.
+    enum ParkSite : u32 {
+        ParkListDone, ParkSeal, ParkPipelines, ParkPlans, ParkChunks, ParkSnapshots, ParkHudList,
+        ParkSealNoList, ParkSites
+    };
+    struct ParkedEnd {
+        u64 pos = 0, allotted = 0;
+        u32 site = 0;
+        Common::UniqueFunction<void, u64> apply;
+    };
+    std::array<std::deque<ParkedEnd>, MarkOwners> parked_ends;
+    struct ParkBooks {
+        std::array<std::atomic<u64>, ParkSites> parked{}, resolved{}, differ{};
+        std::atomic<u64> forced{0}, kept{0};
+        /// GPU work keyed to a list where it was deferred: CPU write-backs, fill receipts,
+        /// imported-view leases, held releases.
+        std::array<std::atomic<u64>, 4> keyed{};
+    } park_books;
+    void ParkListEnd(u32 owner, u64 pos, u64 allotted, u32 site, Common::UniqueFunction<void, u64>&& apply);
+    /// owner -1: every owner. force: what is still not stamped goes with its allotted tick (the
+    /// GPU is idle).
+    void ResolveParkedEnds(int owner, bool force);
+    static constexpr u64 PendingSeal = ~u64{0};
+    /// Seals the unsealed temporal pictures with the submit that carries list `pos` of `owner`.
+    void SealTemporalPicturesKeyed(u32 owner, u64 pos, u64 allotted, u32 site);
+    /// At a seal with no list of its own ending: keyed to the calling owner's last published list.
+    void SealTemporalPicturesAfterOwnList(u64 allotted);
     /// FEAT-SGT-079 (SHADGT_RECORDER_B_MARKS=1, counted only): a free mark is the submission
     /// after which an object may be freed or written again. Each mark made on the record path
     /// is compared with the submission that really carries the list that was open when it was
@@ -2725,7 +2798,7 @@ private:
     /// FEAT-SGT-079: SHADGT_RECORDER_B_DOWNSTREAM=1 set at all (keeps the off path inline).
     static inline const bool downstream_env = [] {
         const char* env = std::getenv("SHADGT_RECORDER_B_DOWNSTREAM");
-        return env && (env[0] == '1' || env[0] == '2');
+        return env && (env[0] == '1' || env[0] == '2' || env[0] == '3');
     }();
     RecordContext& Ctx() {
         RecordContext* mine = t_ctx;

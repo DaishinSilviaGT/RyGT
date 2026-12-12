@@ -614,11 +614,31 @@ public:
         const u64 now = external_current ? external_current()
                                          : submitted.load(std::memory_order_relaxed);
         std::scoped_lock lock{retire_mutex};
+        if (hold_retires && retire_mark) { // FEAT-SGT-079 (S3): named by its lists; in mark order
+            marked.push_back({retire_mark(), now + 2, std::move(destroy)});
+            return;
+        }
         if (hold_retires) { // FEAT-SGT-079
             held_new.push_back(std::move(destroy));
             return;
         }
         retired.push_back({now + 2, std::move(destroy)});
+    }
+    void SetRetireMarks(std::function<u64()> mark) override { // FEAT-SGT-079 (S3)
+        std::scoped_lock lock{retire_mutex};
+        retire_mark = std::move(mark);
+    }
+    void ResolveRetireMark(u64 mark, u64 tick) override { // FEAT-SGT-079 (S3)
+        std::scoped_lock lock{retire_mutex};
+        while (!marked.empty() && marked.front().mark <= mark) {
+            retired.push_back({std::max(marked.front().floor, tick), std::move(marked.front().destroy)});
+            marked.pop_front();
+            ++marked_resolved;
+        }
+    }
+    std::pair<u64, u64> RetireMarkCounts() override { // FEAT-SGT-079 (S3)
+        std::scoped_lock lock{retire_mutex};
+        return {u64(marked.size()), std::exchange(marked_resolved, 0)};
     }
     void HoldRetires(bool on) override { // FEAT-SGT-079
         {
@@ -678,6 +698,16 @@ public:
     std::deque<Retired> retired;
     bool hold_retires = false; // FEAT-SGT-079; guarded by retire_mutex, as the two below
     std::vector<std::function<void()>> held_old, held_new;
+    /// FEAT-SGT-079 (S3): objects waiting for their list mark (guarded by retire_mutex). Marks
+    /// only go up, so the oldest is first; `floor` is the tick the plain rule would give.
+    struct Marked {
+        u64 mark;
+        u64 floor;
+        std::function<void()> destroy;
+    };
+    std::function<u64()> retire_mark;
+    std::deque<Marked> marked;
+    u64 marked_resolved = 0;
     CompletedResourceWorker completed_resources;
     std::mutex pools_mutex;
     std::unordered_map<std::thread::id, std::unique_ptr<ThreadPool>> pools;
@@ -890,6 +920,7 @@ VulkanDevice::~VulkanDevice() {
     for (auto* held : {&held_old, &held_new}) { // FEAT-SGT-079
         for (auto& destroy : *held) destroy();
     }
+    for (auto& object : marked) object.destroy(); // FEAT-SGT-079 (S3): the GPU is idle
     DropRecycled(); // PERF-GTS-362: after the retired buffers above returned to the pool
     if (upload_reserve) { // PERF-GTS-364: only once nothing is left in it
         VmaStatistics stats{};

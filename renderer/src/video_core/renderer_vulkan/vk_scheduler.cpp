@@ -29,6 +29,17 @@ u64 ActiveSubmitSignal() noexcept {return active_submit_signal;}
 ScopedSubmitSignal::ScopedSubmitSignal(u64 signal) noexcept : previous_(active_submit_signal) {active_submit_signal=signal;}
 ScopedSubmitSignal::~ScopedSubmitSignal() {active_submit_signal=previous_;}
 
+namespace { thread_local Scheduler::ListKey t_list_key{}; } // FEAT-SGT-079 (S3)
+Scheduler::ListKey Scheduler::ThreadListKey() noexcept {
+    return t_list_key;
+}
+Scheduler::ListKeyScope::ListKeyScope(u32 owner, u64 list) noexcept : saved{t_list_key} {
+    t_list_key = {owner, list};
+}
+Scheduler::ListKeyScope::~ListKeyScope() {
+    t_list_key = saved;
+}
+
 std::mutex Scheduler::submit_mutex;
 
 #ifndef NDEBUG
@@ -198,14 +209,26 @@ void Scheduler::ReplayOrdered(OrderedChunk* table, u64 mask, u64 from, std::atom
     }
 }
 
-void Scheduler::RunRequest(MergeFollow& m, u32 owner, const MergeFollow::Request& request, u64 list_tail) {
+void Scheduler::RunRequest(MergeFollow& m, u32 owner, const MergeFollow::Request& request, u64 list_tail,
+                           u64 run_start_ns) {
     using Follow = MergeFollow;
     const u64 now_ns = u64(std::chrono::duration_cast<std::chrono::nanoseconds>(
                                std::chrono::steady_clock::now().time_since_epoch())
                                .count());
-    const u64 waited = now_ns > request.written_ns ? now_ns - request.written_ns : 0;
+    // FEAT-SGT-079 (S3): one written while no run was open waited for the run: timed from the
+    // run's start, and counted apart.
+    const bool parked = request.written_ns < run_start_ns;
+    const u64 from = std::max(request.written_ns, run_start_ns);
+    const u64 waited = now_ns > from ? now_ns - from : 0;
     if (waited > m.req_wait_max_ns.load(std::memory_order_relaxed)) {
         m.req_wait_max_ns.store(waited, std::memory_order_relaxed); // this thread only
+    }
+    if (parked) {
+        m.req_parked.fetch_add(1, std::memory_order_relaxed);
+        const u64 total = now_ns > request.written_ns ? now_ns - request.written_ns : 0;
+        if (total > m.req_parked_max_ns.load(std::memory_order_relaxed)) {
+            m.req_parked_max_ns.store(total, std::memory_order_relaxed);
+        }
     }
     const bool back = request.key < m.last_job;
     const bool past = request.anchor < list_tail;
@@ -222,10 +245,37 @@ void Scheduler::RunRequest(MergeFollow& m, u32 owner, const MergeFollow::Request
         if (request.words[0] & 1) m.handover_feeds.fetch_add(1, std::memory_order_relaxed);
         if (request.words[0] & 2) m.handover_rotations.fetch_add(1, std::memory_order_relaxed);
         if (back || past) m.handover_moved.fetch_add(1, std::memory_order_relaxed);
+        if ((request.words[0] & 32) != 0 && m.feed_min != 0) {
+            // FEAT-SGT-079 (S3): the feed decided here, in job order, from the commands each
+            // owner's hand-overs carried since the last feed (bit 3: the recorder found as many;
+            // bit 4: it found the GPU idle; bit 0: it fed, which this follows).
+            m.ct_handover_spliced += request.words[1];
+            const bool enough = m.ct_handover_spliced - m.ct_fed_through >= m.feed_min;
+            const u64 tick = CurrentTick();
+            const bool idle = tick > 1 && IsFree(tick - 1);
+            if (enough && idle) m.ct_would_feed.fetch_add(1, std::memory_order_relaxed);
+            if (enough != ((request.words[0] & 8) != 0)) {
+                m.feed_threshold_differs.fetch_add(1, std::memory_order_relaxed);
+            }
+            if (owner == 0 && enough && idle != ((request.words[0] & 16) != 0)) {
+                m.feed_idle_differs.fetch_add(1, std::memory_order_relaxed);
+            }
+            if (request.words[0] & 1) {
+                m.recorder_feeds.fetch_add(1, std::memory_order_relaxed);
+                m.ct_fed_through = m.ct_handover_spliced;
+            }
+        }
         break;
     default:
         if (m.on_request) m.on_request(owner, request);
         break;
+    }
+    if (m.on_stamp) { // FEAT-SGT-079 (S3): timed
+        m.ct_request_ns.fetch_add(u64(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                          std::chrono::steady_clock::now().time_since_epoch())
+                                          .count()) -
+                                      now_ns,
+                                  std::memory_order_relaxed);
     }
 }
 
@@ -337,7 +387,7 @@ void Scheduler::ReplayMerged(MergeFollow& m, u64 run) {
                     }
                 }
                 if (run_it) {
-                    RunRequest(m, o, r, tail[o]);
+                    RunRequest(m, o, r, tail[o], stop.opened_ns.load(std::memory_order_relaxed));
                     m.requests[o].tail.store(rq_tail[o] + 1, std::memory_order_release);
                     spins = 0;
                     req_waiting = false;
@@ -953,6 +1003,15 @@ void Scheduler::SubmitSessions(SubmitInfo& info, u64 signal_value) {
     if (follow_requests) { // FEAT-SGT-079 (S2): the ticks their publishers allotted, against this one
         follow_requests->ResolveTicks(signal_value);
     }
+    if (follow_stamps && follow_stamps->on_stamp) {
+        // FEAT-SGT-079 (S3): what waited for these lists' submit (list-marked retires), timed.
+        const auto from = std::chrono::steady_clock::now();
+        follow_stamps->on_stamp();
+        follow_stamps->ct_stamp_ns.fetch_add(
+            u64(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - from)
+                    .count()),
+            std::memory_order_relaxed);
+    }
     boost::container::small_vector<vk::CommandBuffer, 4> cmd_buffers;
     for (const auto& session : sessions) {
         if (session.upload) {
@@ -1091,6 +1150,32 @@ void Scheduler::PriorityPendingOpsThread(std::stop_token stoken) {
         work_semaphore.Wait(op.gpu_tick);
         if (stoken.stop_requested()) {
             break;
+        }
+        if (op.list != 0 && follow_stamps) {
+            // FEAT-SGT-079 (S3): keyed to a list: also once the submit that carried it is done
+            // (in turn the one it was allotted, so this waits for nothing more).
+            MergeFollow& m = *follow_stamps;
+            u64 signal = 0;
+            u32 spins = 0;
+            while (!m.StampedSignal(op.owner, op.list, signal) && !stoken.stop_requested()) {
+                if (++spins < 64) {
+                    std::this_thread::yield();
+                } else if (spins > 64 + 40000) { // ~2 s: the allotted tick, counted (must be 0)
+                    signal = op.gpu_tick;
+                    m.keyed_timeouts.fetch_add(1, std::memory_order_relaxed);
+                    break;
+                } else {
+                    std::this_thread::sleep_for(std::chrono::microseconds{50});
+                }
+            }
+            if (stoken.stop_requested()) {
+                break;
+            }
+            (signal == op.gpu_tick ? m.keyed_same : signal > op.gpu_tick ? m.keyed_later : m.keyed_earlier)
+                .fetch_add(1, std::memory_order_relaxed);
+            if (signal > op.gpu_tick) {
+                work_semaphore.Wait(signal);
+            }
         }
 
         op.callback();

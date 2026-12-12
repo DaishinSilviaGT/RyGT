@@ -1005,6 +1005,10 @@ NativeRenderer::~NativeRenderer() {
     if (Ctx().stream.list) Splice();
     // Snapshot owners also need GPU retirement when direct imports are unavailable.
     r.scheduler.Finish();
+    if (S3()) { // FEAT-SGT-079 (S3): the GPU is idle: list ends still kept go now
+        ResolveParkedEnds(-1, true);
+        retire_marks.closed.store(true, std::memory_order_release);
+    }
     if (ParallelRingOn()) { // PERF-GTS-399: as without parallel recording, above
         ApplyRingPriority(false);
         r.scheduler.SyncCommandThread();
@@ -1149,7 +1153,11 @@ void NativeRenderer::CloseHudBatch() {
     r.scheduler.EndRendering();
     const u64 tick = r.scheduler.CurrentTick();
     SpliceHudStream(tick);
-    SealTemporalPictures(std::max(tick, ActiveSubmitSignal()));
+    if (S3()) { // FEAT-SGT-079 (S3): with the submit that carries the HUD lists just published
+        SealTemporalPicturesAfterOwnList(std::max(tick, ActiveSubmitSignal()));
+    } else {
+        SealTemporalPictures(std::max(tick, ActiveSubmitSignal()));
+    }
 }
 
 void NativeRenderer::SpliceStream(Stream& s, u64 tick) {
@@ -1164,7 +1172,28 @@ void NativeRenderer::SpliceStream(Stream& s, u64 tick) {
     }
     s.list->End();
     ExecuteList(s.cmd, &s); // FEAT-SGT-079
-    device->MarkExecuted(s.list, {timeline.get(), tick});
+    if (const u64 list_pos = S3() ? t_published_pos : 0; list_pos != 0) {
+        // FEAT-SGT-079 (S3): the HUD list has its own place in the queue; its end work waits for
+        // the submit that really carries it.
+        ParkListEnd(t_published_owner, list_pos, tick, ParkHudList,
+                    [this, list = s.list, chunks = std::exchange(s.chunks, {}), pools = std::exchange(s.pools, {}),
+                     snapshots = std::exchange(s.pooled_snapshots, {})](u64 at) mutable {
+                        device->MarkExecuted(list, {timeline.get(), at});
+                        {
+                            std::scoped_lock chunk_lock{chunk_mutex};
+                            for (auto& chunk : chunks) {
+                                chunk.retire_tick = at;
+                                retiring_chunks.push_back(std::move(chunk));
+                            }
+                            for (const auto pool : pools) {
+                                retiring_pools.emplace_back(at, pool);
+                            }
+                        }
+                        for (auto& snapshot : snapshots) snapshot_pool.Retire(snapshot, at);
+                    });
+    } else {
+        device->MarkExecuted(s.list, {timeline.get(), tick});
+    }
     {
         std::scoped_lock chunk_lock{chunk_mutex};
         for (auto& chunk : s.chunks) {
