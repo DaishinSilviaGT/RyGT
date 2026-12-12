@@ -219,7 +219,7 @@ public:
 
     /// PERF-063 (recorder): the capture of the job being recorded, or null.
     void SetReadCapture(const Common::ReadCapture* capture) {
-        read_capture = capture;
+        Rec().read_capture = capture; // FEAT-SGT-079: per recorder thread
         buffer_cache.SetReadCapture(capture);
         Common::t_read_capture = capture;
     }
@@ -537,6 +537,7 @@ private:
         std::array<std::pair<const Shader::Info*, ShadowInfo*>, 512> shadow_lookup{};
         SelectedPipeline* selected_pipeline{}; ///< PERF-047
         BufferPlan* buffer_plan{};             ///< PERF-067
+        const Common::ReadCapture* read_capture{}; ///< PERF-063 (FEAT-SGT-079: per recorder thread)
     };
     RecorderStages main_recorder_stages;
     RecorderStages second_recorder_stages; ///< FEAT-SGT-079: the second recorder thread's
@@ -563,7 +564,6 @@ private:
     std::atomic<u32> shared_lookup_turn{};  ///< PERF-415
     std::atomic<u32> shared_lookup_draws{}; ///< PERF-415: not yet counted by the cache
     Common::Recycler<SelectedPipelinePtr, 4096> selected_recycler;
-    const Common::ReadCapture* read_capture{}; // PERF-063
     const char* capture_failure{};
     std::vector<std::pair<VAddr, u64>> capture_writes; // PERF-070
     std::atomic<u64> guards_dropped{};

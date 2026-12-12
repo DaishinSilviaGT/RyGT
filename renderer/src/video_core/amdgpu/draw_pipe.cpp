@@ -844,11 +844,59 @@ void DrawPipe::PushUrgent(Work&& work) {
     work_cv.notify_all();
 }
 
+DrawPipe::DownstreamCounts DrawPipe::TakeDownstreamCounts() noexcept {
+    const auto take = [](std::atomic<u64>& v) { return v.exchange(0, std::memory_order_relaxed); };
+    auto& c = ds_counts;
+    return {take(c.urgent_runs), take(c.idle_runs), take(c.ahead_of_turn), take(c.gave_up),
+            take(c.windows), take(c.windows_differ)};
+}
+
+u64 DrawPipe::FirstPlaceLocked() const {
+    if (t_job_number != 0) {
+        return t_job_number;
+    }
+    const auto next = [](const std::deque<u64>& numbers) -> u64 {
+        for (const u64 n : numbers) {
+            if (!(n & RegsItem)) return n & NumberMask;
+        }
+        return 0;
+    };
+    if (a_batch_numbers) {
+        if (const u64 n = next(*a_batch_numbers)) return n;
+    }
+    if (const u64 n = next(queue_numbers)) return n;
+    return 0; // nothing queued for it: its place is after every job queued so far
+}
+
+bool DrawPipe::FirstMayRunLocked(bool count) {
+    if (!downstream) {
+        return FirstHoldsTurn();
+    }
+    // FEAT-SGT-079: in front when every other owner's mark covers its jobs before this place.
+    const u64 place = FirstPlaceLocked();
+    bool front = true;
+    for (u32 o = 1; o < OwnerCount(); ++o) {
+        const u64 need = place != 0 ? OwnerJobsBefore(o, place) : OwnerJobsPushed(o);
+        front = front && OwnerMark(o) >= need;
+    }
+    const bool turn = FirstHoldsTurn();
+    if (count && front != turn) {
+        (front ? ds_counts.ahead_of_turn : ds_counts.gave_up).fetch_add(1, std::memory_order_relaxed);
+    }
+    return front || turn;
+}
+
 void DrawPipe::RunUrgent() {
     if (!has_urgent.load(std::memory_order_acquire)) {
         return;
     }
-    if (!FirstHoldsTurn()) {
+    if (downstream) { // FEAT-SGT-079: by its place in job order
+        std::scoped_lock lk{mutex};
+        if (!FirstMayRunLocked(true)) {
+            split_counts.urgent_deferred.fetch_add(1, std::memory_order_relaxed);
+            return;
+        }
+    } else if (!FirstHoldsTurn()) {
         // FEAT-SGT-079 (SHADGT_RECORDER_B_QUEUE): not while the second owner's run is open; the
         // second thread wakes the recorder when it ends it.
         split_counts.urgent_deferred.fetch_add(1, std::memory_order_relaxed);
@@ -863,6 +911,7 @@ void DrawPipe::RunUrgent() {
         jobs.swap(urgent);
         has_urgent.store(false, std::memory_order_relaxed);
         recorder_callback_running = true;
+        if (downstream) ds_counts.urgent_runs.fetch_add(1, std::memory_order_relaxed);
     }
     // FEAT-SGT-079: urgent work has no place in the game-command thread's order.
     const u64 job_number = std::exchange(t_job_number, u64{0});
@@ -937,6 +986,7 @@ void DrawPipe::Run(std::stop_token stop) {
 
     std::deque<Work> batch;
     std::deque<u64> batch_numbers; // FEAT-SGT-079
+    a_batch_numbers = &batch_numbers; // FEAT-SGT-079: read by the place test, on this thread
     while (true) {
 #ifdef RYTY_GPU
         native_priority.Update(Vulkan::NativeModeRequested() && Common::NativeCpuPriorityRequested());
@@ -947,7 +997,7 @@ void DrawPipe::Run(std::stop_token stop) {
         }
         {
             std::unique_lock lk{mutex};
-            if (idle_hook && queue.empty() && !FirstHoldsTurn()) {
+            if (idle_hook && queue.empty() && !FirstMayRunLocked(true)) {
                 // FEAT-SGT-079 (SHADGT_RECORDER_B_QUEUE): the second owner's run is open; the
                 // hook runs once it has ended it (it wakes this thread).
                 if (!idle_owed) {
@@ -965,6 +1015,7 @@ void DrawPipe::Run(std::stop_token stop) {
                 }
                 if (queue.empty() && !stop.stop_requested()) {
                     recorder_callback_running = true;
+                    if (downstream) ds_counts.idle_runs.fetch_add(1, std::memory_order_relaxed);
                     lk.unlock();
                     {
                         RecorderParts::Running running; // DIAG-GT7-005
@@ -1007,8 +1058,8 @@ void DrawPipe::Run(std::stop_token stop) {
                 work_cv.wait(lk, [&] {
                     // FEAT-SGT-079: urgent work and an owed idle hook wait for the turn.
                     return !queue.empty() ||
-                           (!urgent.empty() && !exclusive && FirstHoldsTurn()) ||
-                           (idle_owed && FirstHoldsTurn()) || stop.stop_requested();
+                           (!urgent.empty() && !exclusive && FirstMayRunLocked(false)) ||
+                           (idle_owed && FirstMayRunLocked(false)) || stop.stop_requested();
                 });
                 recorder_waiting = false;
 #ifndef NDEBUG

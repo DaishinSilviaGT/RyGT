@@ -250,6 +250,10 @@ public:
     static u64 OwnerMark(u32 owner) noexcept {
         return owner_mark[owner].load(std::memory_order_acquire);
     }
+    /// FEAT-SGT-079: whether an owner has a list open (its mark stands still meanwhile).
+    static bool OwnerListOpen(u32 owner) noexcept {
+        return owner_open[owner].load(std::memory_order_relaxed);
+    }
     static void SetOwnerListOpen(u32 owner, bool open) noexcept {
         owner_open[owner].store(open, std::memory_order_relaxed);
         if (!open) {
@@ -377,6 +381,32 @@ public:
         u64 urgent_deferred{}; ///< urgent work waited for the turn
     };
     SplitStats TakeSplitStats();
+    /// FEAT-SGT-079 (SHADGT_RECORDER_B_DOWNSTREAM=1, test): urgent work and the idle hook run on
+    /// the first owner at its place in job order (every other owner's mark covers its jobs before
+    /// that place), not by the turn counters; the turn stays only as a counted fallback for a
+    /// short mark. Set before any job is queued.
+    void SetDownstream(bool on) noexcept {
+        downstream = on;
+    }
+    bool Downstream() const noexcept {
+        return downstream;
+    }
+    struct DownstreamCounts {
+        u64 urgent_runs{}, idle_runs{};  ///< urgent batches and idle hooks run by the place test
+        u64 ahead_of_turn{};             ///< the place test let one run where the turn would not
+        u64 gave_up{};                   ///< a short mark: run by the turn, as before
+        u64 windows{}, windows_differ{}; ///< early-fence windows released; the old count rule disagreed
+    };
+    static DownstreamCounts TakeDownstreamCounts() noexcept;
+    static void NoteWindowRelease(bool differs) noexcept {
+        ds_counts.windows.fetch_add(1, std::memory_order_relaxed);
+        if (differs) ds_counts.windows_differ.fetch_add(1, std::memory_order_relaxed);
+    }
+    /// FEAT-SGT-079: an owner's jobs queued so far (exact on the thread that queues them).
+    u64 OwnerJobsPushed(u32 owner) const noexcept {
+        const u64 second = pushed_second.load(std::memory_order_acquire);
+        return owner ? second : pushed_jobs.load(std::memory_order_acquire) - second;
+    }
 
     struct Stats {
         u64 pushed;
@@ -471,6 +501,7 @@ private:
     static inline std::array<std::atomic<u64>, 2> owner_mark{};
     static inline std::atomic<u64> late_list_due{0}; // FEAT-SGT-079
     u64 push_second_jobs = 0; ///< command thread: second owner's jobs queued so far
+    std::atomic<u64> pushed_second{0}; ///< FEAT-SGT-079: the same, for other threads
     u64 push_chunk = 0;       ///< command thread
     bool push_second = false; ///< command thread: the last job queued was the second owner's
     void NoteJobInfo(u64 number, u32 work) noexcept {
@@ -485,6 +516,7 @@ private:
         }
         job_before[number & (JobInfoSize - 1)].store(push_second_jobs, std::memory_order_relaxed);
         push_second_jobs += work == 2;
+        pushed_second.store(push_second_jobs, std::memory_order_release); // FEAT-SGT-079
         job_info[number & (JobInfoSize - 1)].store(work | (push_chunk << 8), std::memory_order_relaxed);
         if (AheadBooksOn()) NoteAhead(number, work, run_start); // FEAT-SGT-079
     }
@@ -541,6 +573,18 @@ private:
     u64 a_left_local{};   // recorder thread
     u64 b_ended_local{};  // second thread
     bool idle_owed{};     // recorder thread: the idle hook waits for the turn
+    // FEAT-SGT-079 (SHADGT_RECORDER_B_DOWNSTREAM=1): the first owner's place test.
+    bool downstream{};
+    const std::deque<u64>* a_batch_numbers{}; // recorder thread: the numbers of its batch
+    struct DownstreamAtomics {
+        std::atomic<u64> urgent_runs, idle_runs, ahead_of_turn, gave_up, windows, windows_differ; // static: zero
+    };
+    static inline DownstreamAtomics ds_counts;
+    /// Under mutex, recorder thread: its place in job order (the job it is in, else the next
+    /// item it takes; 0 when nothing is queued for it: after every job queued so far).
+    u64 FirstPlaceLocked() const;
+    /// Under mutex: whether urgent work or the idle hook may run on the first owner now.
+    bool FirstMayRunLocked(bool count);
     /// Recorder thread: no run of the second owner is open after its own leave items.
     bool FirstHoldsTurn() const noexcept {
         return !split || b_ended.load(std::memory_order_acquire) >= a_left_local;

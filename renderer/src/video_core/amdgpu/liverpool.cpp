@@ -516,6 +516,7 @@ void Liverpool::StartDrawPipe() {
         // FIX-044: shader and pipeline compiles on this thread hold the guest clocks too.
         Common::GuestClock::MarkGpuCommandThread();
         recorder_state = recorder.get();
+        t_first_recorder_thread = true; // FEAT-SGT-079
 #ifdef __linux__
         recorder_tid = gettid();
 #endif
@@ -583,6 +584,21 @@ void Liverpool::StartDrawPipe() {
                     return true;
                 };
                 draw_pipe->EnableSecondQueue(std::move(hooks));
+                // FEAT-SGT-079 (SHADGT_RECORDER_B_DOWNSTREAM=1, test): urgent work, the idle hook
+                // and the early-fence windows go by job numbers and each owner's own counts.
+                // One decider for both halves: the renderer's (it logs why it is off).
+#ifdef RYTY_GPU
+                const bool downstream_wanted = Vulkan::NativeRenderer::DownstreamSwitch();
+#else
+                const bool downstream_wanted = false;
+#endif
+                if (downstream_wanted) {
+                    downstream = true;
+                    draw_pipe->SetDownstream(true);
+                    LOG_WARNING(Render, "FEAT-SGT-079: downstream ordering: urgent work and the idle hook "
+                                        "run at the first owner's place in job order; early-fence windows "
+                                        "end by each owner's own count");
+                }
                 LOG_WARNING(Render, "FEAT-SGT-079: the command thread queues the second owner's draws to "
                                     "the second thread's own queue; each thread waits for the other "
                                     "owner's earlier jobs and ends its own runs (in turn)");
@@ -596,6 +612,10 @@ void Liverpool::StartDrawPipe() {
             } else {
                 LOG_WARNING(Render, "FEAT-SGT-079: SHADGT_RECORDER_B_QUEUE=1 is off: it needs "
                                     "SHADGT_RECORDER_B=1, _NUMBERS=2, _OWN_LISTS=1, _CTX=1 and no buffer stage");
+                if (is("SHADGT_RECORDER_B_DOWNSTREAM", '1')) {
+                    LOG_WARNING(Render, "FEAT-SGT-079: SHADGT_RECORDER_B_DOWNSTREAM=1 is off: it needs "
+                                        "SHADGT_RECORDER_B_QUEUE=1 in force");
+                }
             }
         }
         second_recorder = std::make_unique<SecondRecorder>();
@@ -951,6 +971,18 @@ bool Liverpool::TryEarlyLabel(VAddr address, std::span<const u8> value, u32 drai
     return true;
 }
 
+bool Liverpool::WindowDone(const EarlyWindow& window, u64 finished) const {
+    const bool by_total = window.end_job <= finished;
+    if (!downstream) {
+        return by_total;
+    }
+    bool done = true;
+    for (u32 o = 0; o < std::min<u32>(DrawPipe::OwnerCount(), 4); ++o) {
+        done = done && DrawPipe::OwnerJobsDone(o) >= window.owner_end[o];
+    }
+    return done;
+}
+
 void Liverpool::NoteEarlyFence() {
 #ifndef NDEBUG
     ++early_stats.early;
@@ -962,10 +994,15 @@ void Liverpool::NoteEarlyFence() {
         // Windows the recorder has finished are not guarded any more (their captures go back
         // to the pool).
         const u64 done = draw_pipe->FinishedJobs();
-        while (!early_windows.empty() && early_windows.front().end_job <= done) {
+        while (!early_windows.empty() && WindowDone(early_windows.front(), done)) {
+            if (downstream) DrawPipe::NoteWindowRelease(early_windows.front().end_job > done);
             early_windows.pop_front();
         }
-        early_windows.push_back({window_capture, draw_pipe->PushedJobs()});
+        EarlyWindow window{window_capture, draw_pipe->PushedJobs()};
+        for (u32 o = 0; downstream && o < std::min<u32>(DrawPipe::OwnerCount(), 4); ++o) {
+            window.owner_end[o] = draw_pipe->OwnerJobsPushed(o);
+        }
+        early_windows.push_back(std::move(window));
     }
     NewWindow();
 }
@@ -975,26 +1012,32 @@ void Liverpool::WaitForEarlyFences(VAddr page) {
         return;
     }
     u64 wait_until = 0;
+    EarlyWindow need{}; // FEAT-SGT-079 (downstream): each owner's count to wait for
     {
         std::scoped_lock lk{early_windows_mutex};
         const u64 done = draw_pipe->FinishedJobs();
-        while (!early_windows.empty() && early_windows.front().end_job <= done) {
+        while (!early_windows.empty() && WindowDone(early_windows.front(), done)) {
+            if (downstream) DrawPipe::NoteWindowRelease(early_windows.front().end_job > done);
             early_windows.pop_front();
         }
         for (const auto& window : early_windows) {
             if (window.capture->Lists(page)) {
                 wait_until = std::max(wait_until, window.end_job);
+                for (u32 o = 0; o < need.owner_end.size(); ++o) {
+                    need.owner_end[o] = std::max(need.owner_end[o], window.owner_end[o]);
+                }
             }
         }
     }
-    if (wait_until == 0 || draw_pipe->FinishedJobs() >= wait_until) {
+    need.end_job = wait_until;
+    if (wait_until == 0 || WindowDone(need, draw_pipe->FinishedJobs())) {
         return;
     }
     Common::Nvtx::Scope nvtx{"CPU fault: wait for early-fenced work"}; // DIAG-056
 #ifndef NDEBUG
     const auto start = std::chrono::steady_clock::now();
 #endif
-    while (draw_pipe->FinishedJobs() < wait_until) {
+    while (!WindowDone(need, draw_pipe->FinishedJobs())) {
         if (recorder_in_wait.load(std::memory_order_acquire)) {
             // The recorder waits for memory a CPU thread writes; it may be this one.
 #ifndef NDEBUG

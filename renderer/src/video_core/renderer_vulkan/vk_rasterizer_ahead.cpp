@@ -323,7 +323,7 @@ const ComputePipeline* Rasterizer::AcquireComputePipeline() {
             ++select_stats.compute_ahead;
 #endif
             static const bool verify = !Common::LeanRun();
-            if (!verify || read_capture || ++select_verify_count % 64 != 0) {
+            if (!verify || Rec().read_capture || ++select_verify_count % 64 != 0) {
                 return pipeline;
             }
 #ifndef NDEBUG

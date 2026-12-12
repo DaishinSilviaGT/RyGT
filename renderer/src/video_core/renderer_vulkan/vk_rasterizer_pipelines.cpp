@@ -153,7 +153,7 @@ const GraphicsPipeline* Rasterizer::AcquireGraphicsPipeline(const DrawIndirectPa
             // registers and memory; a difference is reported and this one used.
             static const bool verify = !Common::LeanRun();
             // PERF-063: not for captured work; the game may have rewritten the memory.
-            if (!verify || read_capture || ++select_verify_count % 64 != 0) {
+            if (!verify || Rec().read_capture || ++select_verify_count % 64 != 0) {
                 if (owner) *owner = selected_owner;
                 return pipeline;
             }

@@ -450,6 +450,10 @@ private:
     u64 own_list_trips = 0; ///< recorder thread: times the second thread was asked to leave
     static inline thread_local u32 t_chunk_tag = 0;
     static inline thread_local bool t_second_recorder_thread = false;
+    static inline thread_local bool t_first_recorder_thread = false; ///< FEAT-SGT-079
+    /// FEAT-SGT-079 (SHADGT_RECORDER_B_DOWNSTREAM=1): early-fence windows end by each owner's own
+    /// count of jobs done, not by the total.
+    bool downstream = false;
     /// FEAT-SGT-079 (SHADGT_RECORDER_B_TAG=3): a second thread that records the second owner's
     /// draws. The recorder hands it one job at a time and waits, so nothing runs at the same
     /// time yet: this shows what depends on which thread records.
@@ -499,6 +503,10 @@ public:
     static bool OnSecondRecorder() {
         return t_second_recorder_thread;
     }
+    /// FEAT-SGT-079: whether the calling thread is the first recorder (the draw pipe's own).
+    static bool OnFirstRecorder() {
+        return t_first_recorder_thread;
+    }
     /// FEAT-SGT-079 (SHADGT_RECORDER_B_QUEUE=1): the second thread takes the second owner's
     /// draws from its own queue (set before either recorder thread takes a job).
     bool SecondQueueOn() const {
@@ -531,7 +539,10 @@ private:
     struct EarlyWindow {
         std::shared_ptr<Common::ReadCapture> capture;
         u64 end_job; // the recorder has recorded the window when it finished this many jobs
+        std::array<u64, 4> owner_end{}; // FEAT-SGT-079 (downstream): each owner's jobs queued by then
     };
+    /// FEAT-SGT-079: whether a window is recorded (by the total, or by every owner's own count).
+    bool WindowDone(const EarlyWindow& window, u64 finished) const;
     std::mutex early_windows_mutex;
     std::deque<EarlyWindow> early_windows;
     struct EarlyStats {

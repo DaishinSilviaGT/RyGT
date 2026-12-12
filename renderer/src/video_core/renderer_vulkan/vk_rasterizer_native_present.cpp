@@ -327,6 +327,14 @@ void NativeRenderer::PublishOrdered(CommandRing* own, u64 start, u64 end,
             OpenMergedRunLocked();
         }
         const u32 context = own == b_ring.get() ? 1 : 0;
+        if (Downstream()) { // FEAT-SGT-079: each list is published by its owner's thread
+            const int owner = ThreadOwner();
+            if (owner < 0) {
+                downstream_books.unowned_publish.fetch_add(1, std::memory_order_relaxed);
+            } else if (u32(owner) != context) {
+                downstream_books.foreign_publish.fetch_add(1, std::memory_order_relaxed);
+            }
+        }
         const u64 first = s ? (s->job_first != 0 ? s->job_first : s->job_last) : 0;
         const u64 last = s ? std::max(s->job_last, first) : 0;
         const u64 guess = ActiveSubmitSignal() ? ActiveSubmitSignal() : r.scheduler.CurrentTick();
@@ -611,8 +619,11 @@ void NativeRenderer::CloseOrderedRun(u32 trigger) {
                               f.queue[1].head.load(std::memory_order_relaxed));
         }
         {
-            // FEAT-SGT-079 (check): closable when every owner's mark covers its jobs up to the
-            // highest job published so far.
+            // FEAT-SGT-079 (check): closable when every owner's mark covers its jobs before the
+            // highest job published so far. The highest job itself may still be recording: a list
+            // ended inside a job (a submit, a splice) is published before the job is done, and the
+            // mark counts done jobs only. Its rest goes to a later list of the same owner, after it
+            // in job order: in order, counted apart.
             using Pipe = AmdGpu::DrawPipe;
             u64 highest = 0;
             for (const auto& q : f.queue) {
@@ -622,11 +633,14 @@ void NativeRenderer::CloseOrderedRun(u32 trigger) {
             }
             if (highest != 0) {
                 const u32 highest_owner = (Pipe::JobInfoOf(highest) & 0xff) == 2;
+                bool short_before = false;
                 for (u32 o = 0; o < f.queue.size(); ++o) {
-                    if (Pipe::OwnerMark(o) < Pipe::OwnerJobsBefore(o, highest) + (highest_owner == o)) {
-                        f.close_short.fetch_add(1, std::memory_order_relaxed);
-                        break;
-                    }
+                    short_before |= Pipe::OwnerMark(o) < Pipe::OwnerJobsBefore(o, highest);
+                }
+                if (short_before) {
+                    f.close_short.fetch_add(1, std::memory_order_relaxed);
+                } else if (Pipe::OwnerMark(highest_owner) == Pipe::OwnerJobsBefore(highest_owner, highest)) {
+                    f.close_in_job.fetch_add(1, std::memory_order_relaxed);
                 }
             }
         }
@@ -757,12 +771,14 @@ void NativeRenderer::ExecuteList(const CmdBuf& list, const Stream* s) {
                                             "FEAT-SGT-079 order checks in 10 s (0 in order): {} lists wholly "
                                             "before the last job run, {} holding it; {} lone lists a closed run "
                                             "took while the other owner's mark was short; {} runs closed with an "
-                                            "owner's mark short of the highest job published (fall-backs to "
-                                            "publish order: the merge line above)",
+                                            "owner's mark short of its jobs before the highest job published "
+                                            "(in order, not counted there: {} closed inside that job) (fall-backs "
+                                            "to publish order: the merge line above)",
                                             f.back_whole.exchange(0, std::memory_order_relaxed),
                                             f.overlap.exchange(0, std::memory_order_relaxed),
                                             f.closed_short.exchange(0, std::memory_order_relaxed),
-                                            f.close_short.exchange(0, std::memory_order_relaxed));
+                                            f.close_short.exchange(0, std::memory_order_relaxed),
+                                            f.close_in_job.exchange(0, std::memory_order_relaxed));
                             }
                             MergeShadow& m = order_merge;
                             LOG_WARNING(Render_Vulkan,
@@ -917,7 +933,11 @@ void NativeRenderer::Splice(std::source_location where) {
         }
         return;
     }
-    DrainBinder(); // FEAT-SGT-022: its jobs use the list's pools and binds
+    if (Downstream()) {
+        DrainOwnBinder(); // FEAT-SGT-079: only this context's binder records into its list
+    } else {
+        DrainBinder(); // FEAT-SGT-022: its jobs use the list's pools and binds
+    }
     ReleaseFeedbackHold(s); // PERF-SGT-448: pictures leave the list in GENERAL
     // DIAG-SGT-023: only a splice that ends a list drains (the submit callback after
     // ChunkFlushCheck's own splice finds none open).

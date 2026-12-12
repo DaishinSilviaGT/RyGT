@@ -1433,16 +1433,36 @@ void NativeRenderer::RecordCpuWriteback(WritebackPlan& plan) {
     s.buffers_written = true;
     ++s.commands;
     std::scoped_lock lock{cpu_writeback_mutex};
-    cpu_writebacks.push_back(std::move(batch));
+    // FEAT-SGT-079 (downstream): with the context whose list carries its copies.
+    (Downstream() ? Ctx().cpu_writebacks : cpu_writebacks).push_back(std::move(batch));
 }
 
-void NativeRenderer::QueueCpuWritebacks(u64 tick) {
+void NativeRenderer::QueueCpuWritebacks(u64 tick, bool fence) {
     std::vector<CpuWritebackBatch> batches;
     {
         std::scoped_lock lock{cpu_writeback_mutex};
-        if (cpu_writebacks.empty()) return;
-        batches.swap(cpu_writebacks);
+        if (Downstream()) {
+            // FEAT-SGT-079 (downstream): a list's end takes its own context's; a fence also takes
+            // what another context still holds (its results reach guest memory before the game
+            // sees the fence), counted: none in turn.
+            RecordContext& own = Ctx();
+            batches.swap(own.cpu_writebacks);
+            for (u32 o = 0; o < DownstreamOwners; ++o) {
+                RecordContext* c = OwnContext(o);
+                if (!c || c == &own || c->cpu_writebacks.empty()) continue;
+                downstream_books.writebacks_other.fetch_add(1, std::memory_order_relaxed);
+                if (!fence) continue;
+                for (auto& batch : c->cpu_writebacks) batches.push_back(std::move(batch));
+                c->cpu_writebacks.clear();
+            }
+            for (auto& batch : cpu_writebacks) batches.push_back(std::move(batch)); // from before
+            cpu_writebacks.clear();
+        } else {
+            if (cpu_writebacks.empty()) return;
+            batches.swap(cpu_writebacks);
+        }
     }
+    if (batches.empty()) return;
     r.scheduler.DeferPriorityOperationAt(tick, [this, batches = std::move(batches)]() mutable {
         for (auto& batch : batches) CompleteCpuWriteback(batch);
     });

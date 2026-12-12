@@ -851,7 +851,11 @@ void NativeRenderer::ChunkFlushCheck() {
         if (r.liverpool->SecondQueueOn() && SecondOwnerHere()) {
             // FEAT-SGT-079: the second owner does not submit: its list goes with the next
             // submit, and the first owner's next hand-over feeds the GPU (`unfed`).
-            b_deal.unfed += u32(Ctx().stream.commands);
+            if (Downstream()) { // FEAT-SGT-079: its own count of the commands it spliced
+                downstream_books.spliced[ContextIndex()].fetch_add(Ctx().stream.commands, std::memory_order_release);
+            } else {
+                b_deal.unfed += u32(Ctx().stream.commands);
+            }
             Splice();
             second_flushes_left.fetch_add(1, std::memory_order_relaxed);
             return;

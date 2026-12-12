@@ -156,7 +156,13 @@ public:
     void Splice(std::source_location where = std::source_location::current());
 
     /// FIX-SGT-266: queues the CPU write-backs recorded so far to run once `tick` is done.
-    void QueueCpuWritebacks(u64 tick);
+    /// FEAT-SGT-079 (SHADGT_RECORDER_B_DOWNSTREAM=1): the calling thread's context's; a fence
+    /// (`fence`) also takes any another context holds, counted.
+    void QueueCpuWritebacks(u64 tick, bool fence = false);
+    /// FEAT-SGT-079 (SHADGT_RECORDER_B_DOWNSTREAM=1): the one decider, also for the draw pipe's half.
+    static bool DownstreamSwitch() {
+        return DownstreamWanted();
+    }
 
     // FIX-SGT-063: owned scratch images can outlive the slot that was resized.
     struct TemporalScratchImage : Native::ImageEntry {
@@ -2219,6 +2225,9 @@ private:
         /// FEAT-SGT-079 (SHADGT_RECORDER_B_GATE2=2): the pictures this context's own jobs queued
         /// to go back to guest memory, flushed into its own lists only.
         std::vector<Native::ImageEntry*> writebacks;
+        /// FEAT-SGT-079 (SHADGT_RECORDER_B_DOWNSTREAM=1): this context's CPU write-backs, taken
+        /// at its own lists' ends (under cpu_writeback_mutex).
+        std::vector<CpuWritebackBatch> cpu_writebacks;
         Bound last_bound = Bound::InPlace;
         MemoKind memo_kind = MemoKind::None;
         Region* memo_region = nullptr;
@@ -2264,11 +2273,19 @@ private:
     std::atomic<u64> ctx_sets{0};
     std::chrono::steady_clock::time_point ctx_reported{};
     void CtxCheck(u32 site) {
-        if (RecordContext* mine = t_ctx;
-            mine && mine != current_context.load(std::memory_order_relaxed)) {
+        RecordContext* mine = t_ctx;
+        if (!mine) {
+            return;
+        }
+        if (downstream_env && Downstream()) { // FEAT-SGT-079: against the job's owner, not the turn
+            CtxCheckOwner(site, mine);
+            return;
+        }
+        if (mine != current_context.load(std::memory_order_relaxed)) {
             ctx_differs[site].fetch_add(1, std::memory_order_relaxed);
         }
     }
+    void CtxCheckOwner(u32 site, RecordContext* mine);
     /// FEAT-SGT-079 (SHADGT_RECORDER_B): a second context (streams, lists, bindings scratch,
     /// memos), made at its first use. On the recorder thread for now: runs of passes are dealt
     /// to it and each hand-over splices the open list, so lists run in recording order.
@@ -2508,6 +2525,7 @@ private:
     /// current (its own) for the other owner's: ends and publishes its list, then switches.
     void LeaveToOwner(bool second);
     bool SecondContextCurrent() const {
+        if (downstream_env && Downstream()) return &Ctx() != &main_record_context; // FEAT-SGT-079
         return current_context != &main_record_context;
     }
     /// The hand-over: the list of the context being left ends and is published, then `want`
@@ -2517,6 +2535,34 @@ private:
     u32 order_place = 0;            ///< where a list is being published from (count only)
     u64 own_leaves[2] = {};         ///< early leaves: [0] to the first owner, [1] to the second
     u64 own_refused = 0;
+    /// FEAT-SGT-079 (SHADGT_RECORDER_B_DOWNSTREAM=1, test, with queue mode): the turn word goes.
+    /// Each recorder thread records into its own owner's context (never the turn's), ends and
+    /// publishes only its own lists, and keeps only its own books; the command thread runs the
+    /// lists in job-number order. Still in turn (WaitTurn stays).
+    static bool DownstreamWanted();
+    bool Downstream() const;
+    /// 0 the first recorder thread, 1 the second, -1 any other thread.
+    static int ThreadOwner();
+    RecordContext* OwnContext(u32 owner) {
+        return owner == 0 ? &main_record_context : owner == 1 ? b_record_context.get() : nullptr;
+    }
+    /// The calling thread's own list ends and is published (false: HUD lists hold it back).
+    bool EndOwnList(u32 place);
+    void ReportHandOver();  ///< the 10 s lines of the hand-over
+    void ReportDownstream(); ///< first owner's thread
+    void NoteTurnWord(bool write);
+    void DrainOwnBinder() const;
+    static constexpr u32 DownstreamOwners = 4; ///< owners the books have room for
+    struct DownstreamBooks {
+        std::atomic<u64> turn_reads{0}, turn_writes{0}, foreign_publish{0}, unowned_publish{0};
+        std::atomic<u64> ends{0}, refused{0}, ends_short{0}, feeds{0}, feeds_short{0};
+        std::atomic<u64> rotations{0}, rotations_short{0}, closes{0}, late_not_made{0};
+        std::atomic<u64> bound{0}, bound_none{0}, writebacks_other{0}, unowned_open{0}, hud_closed{0};
+        /// Commands each owner spliced (written by that owner only), and the counts at the
+        /// first owner's last feed (written by it only).
+        std::array<std::atomic<u64>, DownstreamOwners> spliced{}, fed_through{};
+        std::chrono::steady_clock::time_point reported{}; ///< first owner's thread
+    } downstream_books;
     /// FEAT-SGT-079 (SHADGT_RECORDER_B_MARKS=1, counted only): a free mark is the submission
     /// after which an object may be freed or written again. Each mark made on the record path
     /// is compared with the submission that really carries the list that was open when it was
@@ -2664,17 +2710,27 @@ private:
     /// FEAT-SGT-022: 1 binder thread, 2 the same with a drain after every job (serial, to tell
     /// a wrong hand-off from a race), 0 off.
     int binder_mode = 0;
+    /// FEAT-SGT-079: SHADGT_RECORDER_B_DOWNSTREAM=1 set at all (keeps the off path inline).
+    static inline const bool downstream_env = [] {
+        const char* env = std::getenv("SHADGT_RECORDER_B_DOWNSTREAM");
+        return env && env[0] == '1';
+    }();
     RecordContext& Ctx() {
         RecordContext* mine = t_ctx;
-        return mine ? *mine : *current_context.load(std::memory_order_relaxed);
+        return mine ? *mine
+                    : downstream_env ? CtxUnbound() : *current_context.load(std::memory_order_relaxed);
     }
+    /// A thread with no context of its own: the turn's; with SHADGT_RECORDER_B_DOWNSTREAM=1 a
+    /// recorder thread binds its owner's, any other thread gets the first context (FEAT-SGT-079).
+    RecordContext& CtxUnbound() const;
     static bool BufferOrderOn(); ///< PERF-SGT-120
     static u64 BufferOrderHash(const std::array<u64, 3>& key);
     void BufferOrderFrame(); ///< PERF-SGT-120: at the frame's end
     void BufferOrderFrame(RecordContext& c); ///< FEAT-SGT-079: one context's
     const RecordContext& Ctx() const {
         const RecordContext* mine = t_ctx;
-        return mine ? *mine : *current_context.load(std::memory_order_relaxed);
+        return mine ? *mine
+                    : downstream_env ? CtxUnbound() : *current_context.load(std::memory_order_relaxed);
     }
     bool center_wide_menu = false;
     u64 frame = 0;

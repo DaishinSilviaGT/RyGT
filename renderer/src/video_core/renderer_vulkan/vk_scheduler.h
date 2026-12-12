@@ -532,8 +532,9 @@ public:
         /// short of their need (its earlier jobs go to a later run).
         std::atomic<u64> back_whole{0}, overlap{0}, closed_short{0};
         /// FEAT-SGT-079 (check, 0 when in order): runs closed while an owner's mark was short of
-        /// its jobs up to the highest job published (a list of it may land in a later run).
-        std::atomic<u64> close_short{0};
+        /// its jobs before the highest job published (a list of them may land in a later run);
+        /// and, in order, runs closed while that job's owner was still inside it.
+        std::atomic<u64> close_short{0}, close_in_job{0};
         /// FEAT-SGT-079 (SHADGT_RECORDER_B_FOLLOW=1): the merge's pick runs even when it is not
         /// the next published, and a lone list whose other owner still has earlier jobs to
         /// publish waits for that owner's list (or its mark, or the run's close) up to

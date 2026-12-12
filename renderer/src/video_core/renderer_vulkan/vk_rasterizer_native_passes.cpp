@@ -151,9 +151,210 @@ bool NativeRenderer::PerThreadCtxOn() {
     return on;
 }
 
+// FEAT-SGT-079 (SHADGT_RECORDER_B_DOWNSTREAM=1, test): the turn word goes. Each recorder thread
+// records into its own owner's context and ends and publishes only its own lists; the command
+// thread already runs them in job-number order (SHADGT_RECORDER_B_FOLLOW=1). Still in turn.
+bool NativeRenderer::DownstreamWanted() {
+    static const bool on = [] {
+        const auto is = [](const char* name, char value) {
+            const char* env = std::getenv(name);
+            return env && env[0] == value;
+        };
+        if (!is("SHADGT_RECORDER_B_DOWNSTREAM", '1')) {
+            return false;
+        }
+        const char* late = std::getenv("SHADGT_RECORDER_B_LATE_PUBLISH");
+        const char* why = !is("SHADGT_RECORDER_B_QUEUE", '1')      ? "SHADGT_RECORDER_B_QUEUE=1"
+                          : RecorderBOwnRingMode() != 3            ? "SHADGT_RECORDER_B_RING=3"
+                          : !is("SHADGT_RECORDER_B_FOLLOW", '1')   ? "SHADGT_RECORDER_B_FOLLOW=1"
+                          : !MergeFollowOn()                       ? "SHADGT_RECORDER_B_NUMBERS=2"
+                          : !PerThreadCtxOn()                      ? "SHADGT_RECORDER_B_CTX=1 (with _TAG=3, _OWN_LISTS=1, _CHUNK)"
+                          : ChunkGateWanted()                      ? "SHADGT_RECORDER_B_GATE off"
+                          : late && std::strtoul(late, nullptr, 10) != 0 ? "SHADGT_RECORDER_B_LATE_PUBLISH off"
+                          : ParallelRecordingRequested()           ? "parallel recording off"
+                          : SnapshotLease::Requested()             ? "snapshot leases off"
+                                                                   : nullptr;
+        if (why) {
+            LOG_WARNING(Render_Vulkan, "FEAT-SGT-079: SHADGT_RECORDER_B_DOWNSTREAM=1 is off: it needs {}", why);
+            return false;
+        }
+        LOG_WARNING(Render_Vulkan, "FEAT-SGT-079: downstream ordering (test): each recorder records into and "
+                                   "ends only its own context's lists; no recorder reads or writes the turn "
+                                   "word (still in turn)");
+        return true;
+    }();
+    return on;
+}
+
+bool NativeRenderer::Downstream() const {
+    if (!DownstreamWanted()) {
+        return false;
+    }
+    if (r.liverpool->SecondQueueOn()) {
+        return true;
+    }
+    static const bool logged = [] {
+        LOG_WARNING(Render_Vulkan, "FEAT-SGT-079: SHADGT_RECORDER_B_DOWNSTREAM=1 is off: SHADGT_RECORDER_B_QUEUE=1 "
+                                   "is not in force");
+        return true;
+    }();
+    (void)logged;
+    return false;
+}
+
+int NativeRenderer::ThreadOwner() {
+    return AmdGpu::Liverpool::OnSecondRecorder() ? 1 : AmdGpu::Liverpool::OnFirstRecorder() ? 0 : -1;
+}
+
+void NativeRenderer::NoteTurnWord(bool write) {
+    if (Downstream() && ThreadOwner() >= 0) {
+        (write ? downstream_books.turn_writes : downstream_books.turn_reads).fetch_add(1, std::memory_order_relaxed);
+    }
+}
+
+NativeRenderer::RecordContext& NativeRenderer::CtxUnbound() const {
+    auto& self = const_cast<NativeRenderer&>(*this);
+    if (!Downstream()) {
+        return *self.current_context.load(std::memory_order_relaxed);
+    }
+    auto& d = self.downstream_books;
+    const int owner = ThreadOwner();
+    if (owner < 0) {
+        // FEAT-SGT-079 (downstream): serial work on a thread with no owner (the present path)
+        // records into the first context, never the turn's.
+        if (AmdGpu::DrawPipe::OwnerListOpen(1)) d.unowned_open.fetch_add(1, std::memory_order_relaxed);
+        return self.main_record_context;
+    }
+    if (RecordContext* own = self.OwnContext(u32(owner))) {
+        t_ctx = own; // a recorder thread binds its own owner's context, once
+        d.bound.fetch_add(1, std::memory_order_relaxed);
+        return *own;
+    }
+    d.bound_none.fetch_add(1, std::memory_order_relaxed);
+    return self.main_record_context;
+}
+
+void NativeRenderer::CtxCheckOwner(u32 site, RecordContext* mine) {
+    // FEAT-SGT-079 (downstream): the thread's context against its job's owner's, not the turn.
+    if (AmdGpu::DrawPipe::JobNumber() == 0 || AmdGpu::DrawPipe::JobItem()) {
+        return;
+    }
+    RecordContext* owner = OwnContext(AmdGpu::DrawPipe::JobWork() == 2 ? 1 : 0);
+    if (owner && mine != owner) {
+        ctx_differs[site].fetch_add(1, std::memory_order_relaxed);
+    }
+}
+
+void NativeRenderer::DrainOwnBinder() const {
+    if (auto* binder = CtxBinder()) {
+        binder->Drain();
+    }
+}
+
+bool NativeRenderer::EndOwnList(u32 place) {
+    // FEAT-SGT-079 (downstream): the calling thread ends and publishes its own context's list.
+    RecordContext& own = Ctx();
+    const u32 me = ContextIndex();
+    auto& d = downstream_books;
+    if (!own.stream.list && (own.hud_stream.list || own.hud_black_stream.list)) {
+        if (temporal.hud_batch_open) {
+            // Before, the next owner's first draw that is not a HUD draw closed this owner's batch
+            // (its HUD lists ran before that draw); the owner closes it itself now, counted.
+            d.hud_closed.fetch_add(1, std::memory_order_relaxed);
+            CloseHudBatch();
+        } else {
+            d.refused.fetch_add(1, std::memory_order_relaxed); // they run at its next main list's end
+            if (me == 0) ReportHandOver();
+            return false;
+        }
+    }
+    // Shadow: in job order this end comes after every other owner's earlier jobs were published
+    // (always, in turn); counted where not.
+    const u64 position = AmdGpu::DrawPipe::JobNumber();
+    const u32 owners = std::min<u32>(AmdGpu::DrawPipe::OwnerCount(), DownstreamOwners);
+    bool out_of_place = false;
+    for (u32 o = 0; position != 0 && o < owners; ++o) {
+        out_of_place = out_of_place || (o != me && AmdGpu::DrawPipe::OwnerMark(o) <
+                                                       AmdGpu::DrawPipe::OwnerJobsBefore(o, position));
+    }
+    if (!own.stream.list) {
+        own.targets_memo.valid = false;
+        if (me == 0) ReportHandOver();
+        return true;
+    }
+    d.ends.fetch_add(1, std::memory_order_relaxed);
+    d.ends_short.fetch_add(out_of_place, std::memory_order_relaxed);
+    d.spliced[me].fetch_add(own.stream.commands, std::memory_order_release);
+    order_place = place;
+    Splice();
+    order_place = 0;
+    // The GPU feed by the hand-over's rule (PERF-SGT-450), from each owner's own count of the
+    // commands it spliced; only the first owner, the main ring's one producer, submits.
+    if (const u32 feed_min = FeedGpuMin(); feed_min != 0) {
+        std::array<u64, DownstreamOwners> now{};
+        u64 unfed = 0;
+        for (u32 o = 0; o < owners; ++o) {
+            now[o] = d.spliced[o].load(std::memory_order_acquire);
+            unfed += now[o] - d.fed_through[o].load(std::memory_order_relaxed);
+        }
+        if (unfed >= feed_min) {
+            if (me != 0) {
+                second_feeds_left.fetch_add(1, std::memory_order_relaxed);
+            } else if (const u64 tick = r.scheduler.CurrentTick(); tick > 1 && r.scheduler.IsFree(tick - 1)) {
+                GateNote(GateSite::Submit);
+                r.scheduler.Flush();
+                for (u32 o = 0; o < owners; ++o) d.fed_through[o].store(now[o], std::memory_order_relaxed);
+                d.feeds.fetch_add(1, std::memory_order_relaxed);
+                d.feeds_short.fetch_add(out_of_place, std::memory_order_relaxed);
+            }
+        }
+    }
+    DrainOwnBinder(); // no bind job still reads the list just ended
+    if (retires_held) { // the list beside what was given up is published
+        device->RotateRetires();
+        d.rotations.fetch_add(1, std::memory_order_relaxed);
+        d.rotations_short.fetch_add(out_of_place, std::memory_order_relaxed);
+    }
+    // Its targets are looked up again after the other owner's work.
+    own.targets_memo.valid = false;
+    if (me == 0) ReportHandOver();
+    return true;
+}
+
+void NativeRenderer::ReportDownstream() {
+    auto& d = downstream_books;
+    const auto now = std::chrono::steady_clock::now();
+    if (now - d.reported < std::chrono::seconds{10}) {
+        return;
+    }
+    if (d.reported != std::chrono::steady_clock::time_point{}) {
+        const auto take = [](std::atomic<u64>& v) { return v.exchange(0, std::memory_order_relaxed); };
+        const auto p = AmdGpu::DrawPipe::TakeDownstreamCounts();
+        LOG_WARNING(Render_Vulkan,
+                    "FEAT-SGT-079 downstream in 10 s: turn-word reads on recorder threads {}, writes {}; "
+                    "lists published by a thread not their owner's {} (by threads with no owner {}); own list "
+                    "ends {} (held back for HUD lists {}, HUD batch closed by its owner {}, with another owner's "
+                    "earlier jobs unpublished {}); GPU "
+                    "feeds {} (with another owner's earlier jobs unpublished {}); retire rotations {} (with "
+                    "another owner's earlier jobs unpublished {}); idle closes {}; hand-overs the deal would "
+                    "have made {}; contexts bound by thread {} (none yet {}); CPU write-backs another context "
+                    "held {}; context reads off the recorders while the second owner's list was open {}; "
+                    "urgent runs {} and idle hooks {} by place (ahead of the turn {}, short mark so by the turn "
+                    "{}); early-fence windows released {} (before the total rule {})",
+                    take(d.turn_reads), take(d.turn_writes), take(d.foreign_publish), take(d.unowned_publish),
+                    take(d.ends), take(d.refused), take(d.hud_closed), take(d.ends_short), take(d.feeds),
+                    take(d.feeds_short),
+                    take(d.rotations), take(d.rotations_short), take(d.closes), take(d.late_not_made),
+                    take(d.bound), take(d.bound_none), take(d.writebacks_other), take(d.unowned_open),
+                    p.urgent_runs, p.idle_runs, p.ahead_of_turn, p.gave_up, p.windows, p.windows_differ);
+    }
+    d.reported = now;
+}
+
 void NativeRenderer::ChunkGateClose(bool next_on) {
     auto& g = chunk_gate;
     const auto generation = ChunkGateGenerations();
+    NoteTurnWord(false); // FEAT-SGT-079
     const u32 kind = current_context != &main_record_context;
     if (g.on) {
         if (!g.changed) g.pictures_clean = u32(g.pictures.size());
@@ -306,6 +507,18 @@ void NativeRenderer::LeaveToOwner(bool second) {
             }
         }
     }
+    if (Downstream()) {
+        // FEAT-SGT-079 (SHADGT_RECORDER_B_DOWNSTREAM=1): this thread ends its own list; no turn is
+        // handed over. The second owner's lists go into a run this thread opens.
+        if (RecorderBMode() == 0) return;
+        if (EndOwnList(1)) {
+            ++own_leaves[second];
+        } else {
+            ++own_refused;
+        }
+        if (second && queue_leave && b_record_context) OpenRunForSecond(); // even when held back
+        return;
+    }
     RecordContext* want = second ? b_record_context.get() : &main_record_context;
     if (!want || want == current_context || RecorderBMode() == 0) {
         return; // the second context is made by the deal, at its first draw
@@ -349,6 +562,7 @@ void NativeRenderer::MakeSecondContext() {
 }
 
 bool NativeRenderer::LeaveContext(RecordContext& want, u32 place) {
+    NoteTurnWord(false); // FEAT-SGT-079
     RecordContext& from = *current_context.load(std::memory_order_relaxed);
     // FEAT-SGT-079: the list published here is the turn holder's, whichever thread asks.
     struct CtxSwap {
@@ -387,7 +601,15 @@ bool NativeRenderer::LeaveContext(RecordContext& want, u32 place) {
     DrainBinder(); // no bind job still reads the context being left
     if (retires_held) device->RotateRetires(); // FEAT-SGT-079: the chunk left is published
     if (ChunkGateWanted()) ChunkGateClose(RecorderBOn());
+    NoteTurnWord(true); // FEAT-SGT-079
     current_context.store(&want, std::memory_order_release);
+    ReportHandOver();
+    // The context taken up last recorded several passes ago: its targets are looked up again.
+    want.targets_memo.valid = false;
+    return true;
+}
+
+void NativeRenderer::ReportHandOver() {
     static const bool locks_line = [] {
         const char* env = std::getenv("SHADGT_RECORDER_B_LOCKS");
         return env && env[0] == '1';
@@ -453,9 +675,7 @@ bool NativeRenderer::LeaveContext(RecordContext& want, u32 place) {
             ctx_reported = now;
         }
     }
-    // The context taken up last recorded several passes ago: its targets are looked up again.
-    want.targets_memo.valid = false;
-    return true;
+    if (locks_line && Downstream()) ReportDownstream(); // FEAT-SGT-079
 }
 
 bool NativeRenderer::SecondRecorderMayTake() {
@@ -464,6 +684,7 @@ bool NativeRenderer::SecondRecorderMayTake() {
         SnapshotLease::Requested()) {
         return false;
     }
+    NoteTurnWord(false); // FEAT-SGT-079
     if (current_context != &main_record_context) {
         return true; // no hand-over to refuse
     }
@@ -957,6 +1178,12 @@ void NativeRenderer::RecorderBDeal(bool dispatch, const AmdGpu::Regs& regs) {
         NativeRenderer& n;
         ~CtxSet() {
             if (!PerThreadCtxOn()) return;
+            if (n.Downstream()) { // FEAT-SGT-079: the thread's own owner's context, never the turn
+                const int owner = ThreadOwner();
+                if (RecordContext* own = owner >= 0 ? n.OwnContext(u32(owner)) : nullptr) t_ctx = own;
+                n.ctx_sets.fetch_add(1, std::memory_order_relaxed);
+                return;
+            }
             RecordContext* turn = n.current_context.load(std::memory_order_relaxed);
             t_ctx = turn;
             n.ctx_sets.fetch_add(1, std::memory_order_relaxed);
@@ -1059,6 +1286,14 @@ void NativeRenderer::RecorderBDeal(bool dispatch, const AmdGpu::Regs& regs) {
             want = b_record_context.get();
         }
     }
+    if (Downstream()) {
+        // FEAT-SGT-079 (downstream): no hand-over inside a work; counted where the old one was made.
+        const int owner = ThreadOwner();
+        if (owner >= 0 && want != OwnContext(u32(owner))) {
+            downstream_books.late_not_made.fetch_add(1, std::memory_order_relaxed);
+        }
+        return;
+    }
     const bool on_second = AmdGpu::Liverpool::OnSecondRecorder();
     if (want == current_context) {
         chunk_tag_check.second_thread_in_main += on_second && want == &main_record_context;
@@ -1141,6 +1376,7 @@ void NativeRenderer::BeginAhead() {
     if (!reuse || intel || parallel || worker) return;
     std::scoped_lock lock{mutex};
     const bool ring_available = RingEnabled() && r.scheduler.CommandThreadRing() && !Native::GpuCheckpoints::Requested();
+    if (Downstream()) downstream_books.closes.fetch_add(1, std::memory_order_relaxed); // FEAT-SGT-079
     CloseOrderedRun(3); // FEAT-SGT-079: the recorder is idle: the command thread stops waiting for chunks
     if (!NativeBeginAheadAllowed(reuse, intel, parallel, worker, Ctx().stream.list != nullptr, ring_available)) return;
     Begin();
