@@ -164,12 +164,15 @@ void DrawPipe::Push(Work&& work) {
 }
 
 void DrawPipe::Push(Work&& work, JobKind kind, Prepare&& prepare, Work&& order) {
+    const u32 push_kind = std::exchange(push_work, u32{0}); // FEAT-SGT-079
+    t_job_where = 5; // the thread that queues the jobs
     if (stage_enabled) {
         {
             std::scoped_lock lk{mutex};
             exclusive = false;
             ++pushed;
             pushed_jobs.store(pushed, std::memory_order_release);
+            NoteJobInfo(pushed, push_kind);
             ++stats.pushed;
         }
         std::scoped_lock lk{stage_mutex};
@@ -199,6 +202,7 @@ void DrawPipe::Push(Work&& work, JobKind kind, Prepare&& prepare, Work&& order) 
     exclusive = false;
     ++pushed;
     pushed_jobs.store(pushed, std::memory_order_release);
+            NoteJobInfo(pushed, push_kind);
     ++stats.pushed;
     if (queue.size() >= max_pending) {
         ++stats.push_waits;
@@ -489,9 +493,17 @@ void DrawPipe::RunUrgent() {
         has_urgent.store(false, std::memory_order_relaxed);
         recorder_callback_running = true;
     }
+    // FEAT-SGT-079: urgent work has no place in the game-command thread's order.
+    const u64 job_number = std::exchange(t_job_number, u64{0});
+    const u64 job_info_kept = std::exchange(t_job_info, u64{0});
+    const u32 job_where = std::exchange(t_job_where, u32{2});
+    if (before_work_on.load(std::memory_order_acquire)) before_work();
     for (auto& job : jobs) {
         job();
     }
+    t_job_number = job_number;
+    t_job_info = job_info_kept;
+    t_job_where = job_where;
     std::scoped_lock lk{mutex};
     recorder_callback_running = false;
     done_cv.notify_all();
@@ -547,6 +559,7 @@ void DrawPipe::Run(std::stop_token stop) {
     Common::PreferPerformanceCores(); // PERF-088
     Common::ClaimRendererCore(Common::RendererCore::Recorder); // PERF-SGT-301
     recorder_id.store(std::this_thread::get_id(), std::memory_order_release);
+    t_job_where = 4; // FEAT-SGT-079
     // PERF-088: on which kind of core the recorder ran its jobs, every 10 s.
     std::array<u64, 2> core_jobs{};
     auto core_since = std::chrono::steady_clock::now();
@@ -575,7 +588,10 @@ void DrawPipe::Run(std::stop_token stop) {
                     lk.unlock();
                     {
                         RecorderParts::Running running; // DIAG-GT7-005
+                        t_job_where = 1; // FEAT-SGT-079
+                        if (before_work_on.load(std::memory_order_acquire)) before_work();
                         idle_hook(); // D5, PERF-GT7-008
+                        t_job_where = 4;
                     }
                     lk.lock();
                     recorder_callback_running = false;
@@ -665,7 +681,13 @@ void DrawPipe::Run(std::stop_token stop) {
                 }
                 batch.front().PrefetchHints();
             }
+            t_job_number = ++jobs_run; // FEAT-SGT-079: its number in the queueing order
+            t_job_info = JobInfoOf(jobs_run);
+            if (before_work_on.load(std::memory_order_acquire)) before_work();
             work();
+            if (job_info && (t_job_info & 0xff) != 2) NoteOwnerJobDone(0); // the first owner's
+            t_job_number = 0;
+            t_job_info = 0;
             ++ran;
 #ifndef NDEBUG
             // PERF-088 (PERF-SGT-025: a processor-number call per job, for a report only)

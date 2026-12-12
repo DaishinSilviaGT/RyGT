@@ -16,15 +16,213 @@ static bool Gt7TitlePageAfter(u64 finished) {
     return g_gt7_title_frame + 2 >= finished;
 }
 
-void NativeRenderer::PublishOrdered(CommandRing* own, u64 start, u64 end,
-                                    const vk::CommandBuffer* list) {
+void NativeRenderer::StampJob(Stream& s) {
+    const u64 number = AmdGpu::DrawPipe::JobNumber();
+    const u64 chunk = AmdGpu::DrawPipe::JobChunk();
+    if (number != 0 && number != s.job_last) {
+        if (const u32 work = AmdGpu::DrawPipe::JobWork(); work == 1 || work == 2) {
+            const bool in_second = current_context != &main_record_context;
+            if ((work == 2) != in_second) {
+                order_draws_elsewhere[in_second].fetch_add(1, std::memory_order_relaxed);
+            }
+        }
+    }
+    if (!s.list) {
+        if (MergeFollowOn()) { // this thread's list is open: its mark stays where it is
+            AmdGpu::DrawPipe::SetOwnerListOpen(current_context != &main_record_context, true);
+        }
+        s.job_first = s.job_last = number;
+        s.chunk_first = s.chunk_last = chunk;
+    } else if (number != 0) {
+        if (s.job_first == 0) {
+            s.job_first = number;
+            s.chunk_first = chunk;
+        }
+        s.job_last = number;
+        s.chunk_last = chunk;
+    }
+    if (number > order_highest_job.load(std::memory_order_relaxed)) {
+        order_highest_job.store(number, std::memory_order_relaxed);
+    }
+}
+
+void NativeRenderer::NoteFenceNumber(bool submits) {
+    if (!OrderNumbersOn()) {
+        return;
+    }
     std::scoped_lock lock{order_mutex};
+    OrderNumbers& o = order_numbers;
+    const u64 number = AmdGpu::DrawPipe::JobNumber();
+    const u64 highest = order_highest_job.load(std::memory_order_relaxed);
+    ++o.fences[number ? 0 : std::min<u32>(AmdGpu::DrawPipe::JobWhere(), 5)];
+    o.fence_submits += submits;
+    o.fences_behind += number != 0 && number < highest;
+    o.fences_recorded += number != 0 && number == highest;
+}
+
+u64 NativeRenderer::MergeMark(u32 context, const Stream* publishing) const {
+    // How many of this owner's jobs are recorded and published: all it finished, or those
+    // before the first job of the list it has open.
+    const Stream* open = context == 0 ? &main_record_context.stream
+                                      : b_record_context ? &b_record_context->stream : nullptr;
+    if (open && open != publishing && open->list && open->job_first != 0) {
+        return AmdGpu::DrawPipe::OwnerJobsBefore(context, open->job_first);
+    }
+    return AmdGpu::DrawPipe::OwnerJobsDone(context);
+}
+
+void NativeRenderer::MergeRun(u32 published_context, u64 published_seq) {
+    MergeShadow& m = order_merge;
+    const Stream* publishing = published_context == 0 ? &main_record_context.stream
+                               : b_record_context ? &b_record_context->stream : nullptr;
+    if (published_seq == ~u64{0}) publishing = nullptr;
+    bool ran_published = published_seq == ~u64{0};
+    for (;;) {
+        auto& a = m.queue[0];
+        auto& b = m.queue[1];
+        u32 pick;
+        if (!a.empty() && !b.empty()) {
+            m.ties += a.front().key == b.front().key;
+            pick = a.front().key < b.front().key ||
+                   (a.front().key == b.front().key && a.front().seq < b.front().seq) ? 0 : 1;
+        } else if (!a.empty() || !b.empty()) {
+            pick = a.empty() ? 1 : 0;
+            if (MergeMark(1 - pick, publishing) < m.queue[pick].front().need) {
+                break; // the other owner may still publish a list from before this one
+            }
+        } else {
+            break;
+        }
+        const MergeShadow::Entry entry = m.queue[pick].front();
+        m.queue[pick].pop_front();
+        const bool other_older = !m.queue[1 - pick].empty() && m.queue[1 - pick].front().seq < entry.seq;
+        ++m.picks;
+        m.differs += other_older; // not the next one in the order they were published
+        ran_published |= entry.seq == published_seq;
+    }
+    m.not_ready += !ran_published;
+}
+
+void NativeRenderer::PublishOrdered(CommandRing* own, u64 start, u64 end,
+                                    const vk::CommandBuffer* list, const Stream* s) {
+    std::scoped_lock lock{order_mutex};
+    if (s && OrderNumbersOn()) { // counted only: the publish order stays the order
+        OrderNumbers& o = order_numbers;
+        if (s->job_first == 0) {
+            ++o.unnumbered[std::min<u32>(AmdGpu::DrawPipe::JobWhere(), 5)];
+        } else if (s->hud) {
+            ++o.hud; // held back on purpose: it runs after the scene's list
+        } else {
+            if (o.last != 0 && s->job_first > o.last) { // what the jobs between two lists are
+                for (u64 n = o.last + 1; n < s->job_first && n <= o.last + 64; ++n) {
+                    ++o.gap_work[std::min<u64>(AmdGpu::DrawPipe::JobInfoOf(n) & 0xff, 9)];
+                }
+                if (s->job_first - o.last - 1 > 64) o.gap_more += s->job_first - o.last - 1 - 64;
+            }
+            if (s->job_first > o.last) {
+                ++o.in_order;
+                o.skipped += o.last ? s->job_first - o.last - 1 : 0;
+            } else if (s->job_first == o.last) {
+                ++o.same_job;
+            } else {
+                ++o.out_of_order;
+            }
+            o.last = std::max(o.last, s->job_last);
+            o.lists_crossing += s->chunk_first != s->chunk_last;
+            if (s->chunk_first > o.chunk) {
+                o.chunks_one += o.chunk_lists == 1;
+                o.chunks_many += o.chunk_lists > 1;
+                o.chunks_empty += o.chunk ? s->chunk_first - o.chunk - 1 : 0;
+                o.chunk = s->chunk_last;
+                o.chunk_lists = 1;
+            } else if (s->chunk_first == o.chunk) {
+                ++o.chunk_lists;
+            } else {
+                ++o.chunk_behind;
+            }
+        }
+        // The merge by job number, compared only.
+        MergeShadow& m = order_merge;
+        const u32 context = own == b_ring.get() ? 1 : 0;
+        const u64 first = s->job_first != 0 ? s->job_first : s->job_last;
+        const u64 key = std::max(first, m.prev_key[context]);
+        m.prev_key[context] = key;
+        if (AmdGpu::Liverpool::OnSecondRecorder() != (context == 1)) {
+            ++m.cross_thread;
+            ++m.cross_place[std::min<u32>(order_place, 2)];
+        }
+        if (AmdGpu::DrawPipe::JobNumber() == 0) {
+            ++m.no_job[std::min<u32>(AmdGpu::DrawPipe::JobWhere(), 5)];
+        }
+        const u32 other = 1 - context;
+        m.overlaps += first != 0 && m.last_last[other] > first && m.last_first[other] <= s->job_last &&
+                      m.last_first[other] != 0;
+        m.last_first[context] = first;
+        m.last_last[context] = std::max(s->job_last, first);
+        const u64 seq = m.seq++;
+        m.queue[context].push_back({key, AmdGpu::DrawPipe::OwnerJobsBefore(other, first), seq});
+        MergeRun(context, seq);
+    }
     CommandRing* main_ring = r.scheduler.CommandThreadRing();
     if (!order_table) {
         order_table = std::make_unique<Scheduler::OrderedChunk[]>(OrderSize);
         LOG_WARNING(Render_Vulkan, "FEAT-SGT-079: the command thread puts the chunks in order by "
                                    "their number; the contexts publish them and write no order");
         r.scheduler.before_command_thread_wait = [this] { CloseOrderedRun(); };
+    }
+    if (MergeFollowOn()) {
+        using Follow = Scheduler::MergeFollow;
+        Follow& f = merge_follow;
+        if (!f.stops) {
+            f.queue[0].table = std::make_unique<Follow::Entry[]>(Follow::Size);
+            f.queue[1].table = std::make_unique<Follow::Entry[]>(Follow::Size);
+            f.stops = std::make_unique<Follow::Stop[]>(Follow::Size);
+            LOG_WARNING(Render_Vulkan, "FEAT-SGT-079: the command thread makes the order from the "
+                                       "job numbers (two queues, one per context)");
+        }
+        if (!order_run_open) {
+            main_ring->SetBeforeEmit(nullptr, nullptr);
+            while (merge_run - f.runs_done.load(std::memory_order_acquire) >= Follow::Size) {
+                std::this_thread::yield();
+            }
+            const u64 run = merge_run;
+            f.stops[run & (Follow::Size - 1)].set.store(0, std::memory_order_release);
+            main_ring->RecordControl([this, run](Scheduler& scheduler) {
+                scheduler.ReplayMerged(merge_follow, run);
+            });
+            order_run_open = true;
+            ++order_runs;
+            main_ring->SetBeforeEmit([](void* self) { static_cast<NativeRenderer*>(self)->CloseOrderedRun(); },
+                                     this);
+        }
+        const u32 context = own == b_ring.get() ? 1 : 0;
+        Follow::Queue& q = f.queue[context];
+        const u64 at = q.head.load(std::memory_order_relaxed);
+        if (at - q.tail.load(std::memory_order_acquire) >= Follow::Size) {
+            ++order_full;
+            while (at - q.tail.load(std::memory_order_acquire) >= Follow::Size) {
+                std::this_thread::yield();
+            }
+        }
+        const u64 first = s ? (s->job_first != 0 ? s->job_first : s->job_last) : 0;
+        Follow::Entry& entry = q.table[at & (Follow::Size - 1)];
+        entry.ring = own;
+        entry.start = start;
+        entry.end = end;
+        entry.list = list;
+        entry.first = first;
+        entry.last = s ? std::max(s->job_last, first) : 0;
+        entry.key = std::max(first, merge_prev_key[context]);
+        merge_prev_key[context] = entry.key;
+        entry.need = AmdGpu::DrawPipe::OwnerJobsBefore(1 - context, first);
+        entry.seq = merge_seq++;
+        q.head.store(at + 1, std::memory_order_release);
+        // The list is in the queue: this owner's mark may move again (unless it has another
+        // list open).
+        const Stream& open = context ? b_record_context->stream : main_record_context.stream;
+        AmdGpu::DrawPipe::SetOwnerListOpen(context, &open != s && open.list != nullptr);
+        ++order_published;
+        return;
     }
     if (!order_run_open) {
         // One entry on the main ring: from here the command thread follows the numbers.
@@ -61,6 +259,29 @@ void NativeRenderer::CloseOrderedRun() {
     if (!order_run_open) {
         return;
     }
+    if (OrderNumbersOn()) {
+        const u64 number = AmdGpu::DrawPipe::JobNumber();
+        ++order_numbers.closes[number ? 0 : std::min<u32>(AmdGpu::DrawPipe::JobWhere(), 5)];
+        order_numbers.closes_behind +=
+            number != 0 && number < order_highest_job.load(std::memory_order_relaxed);
+        // The run ends: the merge would have to have run every list by now.
+        MergeShadow& m = order_merge;
+        MergeRun(0, ~u64{0});
+        m.stuck += m.queue[0].size() + m.queue[1].size();
+        m.queue[0].clear();
+        m.queue[1].clear();
+    }
+    if (MergeFollowOn()) {
+        // The run ends at the lists published so far: later ones belong to the next run.
+        Scheduler::MergeFollow& f = merge_follow;
+        Scheduler::MergeFollow::Stop& stop = f.stops[merge_run & (Scheduler::MergeFollow::Size - 1)];
+        stop.at0.store(f.queue[0].head.load(std::memory_order_relaxed), std::memory_order_relaxed);
+        stop.at1.store(f.queue[1].head.load(std::memory_order_relaxed), std::memory_order_relaxed);
+        stop.set.store(1, std::memory_order_release);
+        ++merge_run;
+        order_run_open = false;
+        return;
+    }
     // The main ring's hook is left alone (another thread may be here): it finds the run closed.
     while (order_next - order_consumed.load(std::memory_order_acquire) >= OrderSize) {
         std::this_thread::yield();
@@ -70,7 +291,7 @@ void NativeRenderer::CloseOrderedRun() {
     order_run_open = false;
 }
 
-void NativeRenderer::ExecuteList(const CmdBuf& list) {
+void NativeRenderer::ExecuteList(const CmdBuf& list, const Stream* s) {
     if (CommandRing* own = list.Ring(); own && (own == b_ring.get() || own == a_ring.get())) {
         // FEAT-SGT-079: a context's own ring up to here (the list's commands, its binds'
         // placeholders and its end) goes into the command order first.
@@ -83,7 +304,7 @@ void NativeRenderer::ExecuteList(const CmdBuf& list) {
             return env && env[0] == '3';
         }();
         if (downstream && !order_shutdown) {
-            PublishOrdered(own, handed, end, list.Slot());
+            PublishOrdered(own, handed, end, list.Slot(), s);
         } else {
             r.scheduler.RecordChunk(own, handed, end);
         }
@@ -109,6 +330,96 @@ void NativeRenderer::ExecuteList(const CmdBuf& list) {
                                     order_published, order_runs,
                                     order_waits.exchange(0, std::memory_order_relaxed), order_full);
                         order_published = order_runs = order_full = 0;
+                        if (OrderNumbersOn()) {
+                            std::scoped_lock numbers_lock{order_mutex};
+                            OrderNumbers& o = order_numbers;
+                            const u64 highest = order_highest_job.load(std::memory_order_relaxed);
+                            LOG_WARNING(Render_Vulkan,
+                                        "FEAT-SGT-079 numbers in 10 s: the job numbers went up by {}; lists "
+                                        "published after the one before {}, in the same job as the one before "
+                                        "{}, out of order {}, HUD lists (held back on purpose) {}; {} jobs "
+                                        "left no list of their own; lists begun outside a job: idle hook {}, "
+                                        "urgent {}, another thread {}, between jobs {}",
+                                        highest - o.jobs_from, o.in_order, o.same_job, o.out_of_order, o.hud,
+                                        o.skipped, o.unnumbered[1], o.unnumbered[2], o.unnumbered[3],
+                                        o.unnumbered[4]);
+                            LOG_WARNING(Render_Vulkan,
+                                        "FEAT-SGT-079 numbers in 10 s: runs closed inside a job {} (of them {} "
+                                        "in a job older than one that began a list), idle hook {}, urgent {}, "
+                                        "another thread {}, between jobs {}; fences handled inside a job {} "
+                                        "(of them {} older than a job that began a list, {} whose own job "
+                                        "began a list), idle hook {}, urgent {}, another thread {}, between "
+                                        "jobs {}; {} fences submitted at once",
+                                        o.closes[0], o.closes_behind, o.closes[1], o.closes[2], o.closes[3],
+                                        o.closes[4], o.fences[0], o.fences_behind, o.fences_recorded,
+                                        o.fences[1], o.fences[2], o.fences[3], o.fences[4], o.fence_submits);
+                            LOG_WARNING(Render_Vulkan,
+                                        "FEAT-SGT-079 chunks in 10 s: the command thread's chunk number went up "
+                                        "by {}; chunks with one list {}, with more {}, with none {}; lists that "
+                                        "cross a chunk boundary {}, lists behind the chunk before {}; draws "
+                                        "recorded in the other owner's context: {} of the first owner's, {} of "
+                                        "the second owner's; jobs between two lists: draws {} and {}, "
+                                        "dispatches {}, label writes {}, copies {}, other records {}, safe "
+                                        "records {}, commands from other threads {}, unknown {}, not looked at "
+                                        "{}; on the command thread without a job: runs closed {}, fences {}, "
+                                        "lists begun {}",
+                                        o.chunk - o.chunk_from, o.chunks_one, o.chunks_many, o.chunks_empty,
+                                        o.lists_crossing, o.chunk_behind,
+                                        order_draws_elsewhere[1].exchange(0, std::memory_order_relaxed),
+                                        order_draws_elsewhere[0].exchange(0, std::memory_order_relaxed),
+                                        o.gap_work[1], o.gap_work[2], o.gap_work[3], o.gap_work[4],
+                                        o.gap_work[5], o.gap_work[6], o.gap_work[7], o.gap_work[8],
+                                        o.gap_work[0] + o.gap_work[9], o.gap_more, o.closes[5], o.fences[5],
+                                        o.unnumbered[5]);
+                            if (MergeFollowOn()) {
+                                Scheduler::MergeFollow& f = merge_follow;
+                                LOG_WARNING(Render_Vulkan,
+                                            "FEAT-SGT-079 merge followed in 10 s: {} lists the command thread "
+                                            "ran by job number; run in publish order instead: {} not ready, {} "
+                                            "not the next published, {} same key, {} no job number; the other "
+                                            "queue changed while it was read {} times; {} lists whose first job "
+                                            "is before the last job already run; it waited {} times with both "
+                                            "queues empty",
+                                            f.picks.exchange(0, std::memory_order_relaxed),
+                                            f.fallback[0].exchange(0, std::memory_order_relaxed),
+                                            f.fallback[1].exchange(0, std::memory_order_relaxed),
+                                            f.fallback[2].exchange(0, std::memory_order_relaxed),
+                                            f.fallback[3].exchange(0, std::memory_order_relaxed),
+                                            f.rereads.exchange(0, std::memory_order_relaxed),
+                                            f.back.exchange(0, std::memory_order_relaxed),
+                                            f.waits.exchange(0, std::memory_order_relaxed));
+                            }
+                            MergeShadow& m = order_merge;
+                            LOG_WARNING(Render_Vulkan,
+                                        "FEAT-SGT-079 merge in 10 s (compared only): {} lists the merge by job "
+                                        "number ran, {} of them not the next one published, {} with the same "
+                                        "key in both contexts; {} could not run when they were published, {} "
+                                        "still could not when the run closed; {} lists whose jobs overlap the "
+                                        "other context's last list; {} published by the other owner's thread; "
+                                        "{} second-owner jobs the recorder kept and counted itself",
+                                        m.picks, m.differs, m.ties, m.not_ready, m.stuck, m.overlaps,
+                                        m.cross_thread, AmdGpu::DrawPipe::TakeOwnerJobsKept());
+                            LOG_WARNING(Render_Vulkan,
+                                        "FEAT-SGT-079 own lists in 10 s: contexts left early by their own "
+                                        "thread: {} for the second owner, {} for the first, {} held back by "
+                                        "HUD lists; lists published by the other owner's thread: at an early "
+                                        "leave {}, at a late hand-over {}, elsewhere {}; lists published with "
+                                        "no job: idle hook {}, urgent {}, another thread {}, between jobs {}, "
+                                        "command thread {}",
+                                        own_leaves[1], own_leaves[0], own_refused, m.cross_place[1],
+                                        m.cross_place[2], m.cross_place[0], m.no_job[1], m.no_job[2],
+                                        m.no_job[3], m.no_job[4], m.no_job[5]);
+                            own_leaves[0] = own_leaves[1] = own_refused = 0;
+                            m.cross_place = {};
+                            m.no_job = {};
+                            m.picks = m.differs = m.ties = m.not_ready = m.stuck = m.overlaps = m.cross_thread = 0;
+                            const u64 last = o.last, chunk = o.chunk, chunk_lists = o.chunk_lists;
+                            o = {};
+                            o.last = last;
+                            o.chunk = o.chunk_from = chunk;
+                            o.chunk_lists = chunk_lists;
+                            o.jobs_from = highest;
+                        }
                     }
                 }
                 own_ring_reported = now;
@@ -119,6 +430,9 @@ void NativeRenderer::ExecuteList(const CmdBuf& list) {
         return;
     }
     own_ring_bypassed += a_ring != nullptr;
+    if (MergeFollowOn()) { // a list that goes straight to the main ring is not open any more
+        AmdGpu::DrawPipe::SetOwnerListOpen(current_context != &main_record_context, false);
+    }
     r.scheduler.CommandBuffer().executeCommands(list);
 }
 
@@ -178,7 +492,7 @@ void NativeRenderer::Splice(std::source_location where) {
         }
     }
     if (!wrapped) {
-        ExecuteList(s.cmd); // FEAT-SGT-079
+        ExecuteList(s.cmd, &s); // FEAT-SGT-079
     }
     // PERF-GTS-398: every pass of the list has been recorded: its packets' prepared draws go
     // (at the next draw: a draw that is being recorded may have asked for this splice).

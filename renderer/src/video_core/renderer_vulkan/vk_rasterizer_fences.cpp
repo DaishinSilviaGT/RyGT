@@ -322,6 +322,9 @@ bool Rasterizer::DeferFenceSignal(VAddr address, Common::UniqueFunction<void>&& 
         // spun-label addresses apply to GT7 only (Gt7SpunLabel), never to GT Sport.
     }
 #endif
+#ifdef RYTY_GPU
+    if (native) native->NoteFenceNumber(submit_now); // FEAT-SGT-079 (count only, opt-in)
+#endif
     if (submit_now) {
 #ifdef RYTY_GPU
         if (HeldLabelMode() == 2) {

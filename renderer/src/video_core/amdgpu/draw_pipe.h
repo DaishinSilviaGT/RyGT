@@ -148,6 +148,97 @@ public:
         push_tag = tag;
     }
 
+    /// FEAT-SGT-079: the number of the job the calling thread is recording: the game-command
+    /// thread's count of the jobs it queued (they reach the recorder in that order). 0: none.
+    static u64 JobNumber() noexcept {
+        return t_job_number;
+    }
+    /// FEAT-SGT-079: what a thread without a job is running: 1 the recorder's idle hook, 2 urgent
+    /// work, 3 another thread, 4 the recorder between two jobs.
+    static u32 JobWhere() noexcept {
+        return t_job_where;
+    }
+    /// FEAT-SGT-079: a thread that records a job for the recorder takes the job's number.
+    static void SetJobNumber(u64 number, u64 info = 0) noexcept {
+        t_job_number = number;
+        t_job_info = info;
+    }
+    /// FEAT-SGT-079 (SHADGT_RECORDER_B_NUMBERS=1): what the command thread noted for each job as
+    /// it queued it: the kind of work (1 a draw of the first owner, 2 of the second, 3 a
+    /// dispatch, 4 a label write, 5 a copy, 6 another record, 7 a safe record, 8 a command from
+    /// another thread; 0 unknown) and its chunk number, which goes up at every change of owner
+    /// (everything but a second owner's draw is the first owner's).
+    static void EnableJobInfo() {
+        if (!job_info) {
+            job_before = std::make_unique<std::atomic<u64>[]>(JobInfoSize);
+            job_info = std::make_unique<std::atomic<u64>[]>(JobInfoSize);
+        }
+    }
+    /// FEAT-SGT-079: how many jobs of an owner (0 the first, 1 the second) the command thread
+    /// queued before job `number`. Noted by the command thread with the job.
+    static u64 OwnerJobsBefore(u32 owner, u64 number) noexcept {
+        if (!job_before || number == 0) {
+            return 0;
+        }
+        const u64 second = job_before[number & (JobInfoSize - 1)].load(std::memory_order_relaxed);
+        return owner ? second : number - 1 - second;
+    }
+    /// FEAT-SGT-079: how many of an owner's jobs have been recorded. Each thread counts the jobs
+    /// it finishes; a second owner's job the recorder kept is counted by the recorder (and in
+    /// OwnerJobsKept: one thread writing the other's count, which must go before overlap).
+    static u64 OwnerJobsDone(u32 owner) noexcept {
+        return jobs_done[owner].load(std::memory_order_acquire);
+    }
+    static void NoteOwnerJobDone(u32 owner) noexcept {
+        const u64 done = jobs_done[owner].fetch_add(1, std::memory_order_release) + 1;
+        if (!owner_open[owner].load(std::memory_order_relaxed)) {
+            owner_mark[owner].store(done, std::memory_order_release);
+        }
+    }
+    static void NoteOwnerJobKept() noexcept {
+        NoteOwnerJobDone(1);
+        jobs_kept.fetch_add(1, std::memory_order_relaxed);
+    }
+    /// FEAT-SGT-079 (SHADGT_RECORDER_B_NUMBERS=2): an owner's mark: how many of its jobs are
+    /// recorded with every list they left published. Written only by the owner's thread: after
+    /// it publishes a list, and after a job of its own ends with no list open. It does not
+    /// move while the owner has a list open.
+    static u64 OwnerMark(u32 owner) noexcept {
+        return owner_mark[owner].load(std::memory_order_acquire);
+    }
+    static void SetOwnerListOpen(u32 owner, bool open) noexcept {
+        owner_open[owner].store(open, std::memory_order_relaxed);
+        if (!open) {
+            owner_mark[owner].store(jobs_done[owner].load(std::memory_order_relaxed),
+                                    std::memory_order_release);
+        }
+    }
+    static u64 TakeOwnerJobsKept() noexcept {
+        return jobs_kept.exchange(0, std::memory_order_relaxed);
+    }
+    static void SetPushWork(u32 work) noexcept {
+        push_work = work;
+    }
+    static u64 JobInfoOf(u64 number) noexcept {
+        return job_info ? job_info[number & (JobInfoSize - 1)].load(std::memory_order_relaxed) : 0;
+    }
+    static u64 JobInfo() noexcept {
+        return t_job_info;
+    }
+    static u64 JobChunk() noexcept {
+        return t_job_info >> 8;
+    }
+    static u32 JobWork() noexcept {
+        return static_cast<u32>(t_job_info & 0xff);
+    }
+
+    /// FEAT-SGT-079 (SHADGT_RECORDER_B_OWN_LISTS=1): called on the recorder thread before every
+    /// job, before the idle hook and before urgent work.
+    void SetBeforeWork(std::function<void()> hook) {
+        before_work = std::move(hook);
+        before_work_on.store(true, std::memory_order_release);
+    }
+
     /// PERF-GT7-046: whether every job pushed so far has finished.
     bool QueueIdle();
     /// Returns once every job pushed so far has finished. A no-op on the recorder thread.
@@ -259,6 +350,35 @@ private:
     std::atomic<u64> stage_lead_us{};
     std::atomic<u64> stage_sync_us{};
     static inline thread_local const char* push_tag = nullptr; // DIAG-069
+    static inline thread_local u64 t_job_number = 0;           // FEAT-SGT-079
+    std::function<void()> before_work;
+    std::atomic<bool> before_work_on{false};
+    static inline thread_local u32 t_job_where = 3;
+    static inline thread_local u64 t_job_info = 0;
+    static inline thread_local u32 push_work = 0;
+    static constexpr u64 JobInfoSize = 1 << 16;
+    static inline std::unique_ptr<std::atomic<u64>[]> job_info;
+    static inline std::unique_ptr<std::atomic<u64>[]> job_before;
+    static inline std::array<std::atomic<u64>, 2> jobs_done{};
+    static inline std::atomic<u64> jobs_kept{0};
+    static inline std::array<std::atomic<bool>, 2> owner_open{};
+    static inline std::array<std::atomic<u64>, 2> owner_mark{};
+    u64 push_second_jobs = 0; ///< command thread: second owner's jobs queued so far
+    u64 push_chunk = 0;       ///< command thread
+    bool push_second = false; ///< command thread: the last job queued was the second owner's
+    void NoteJobInfo(u64 number, u32 work) noexcept {
+        if (!job_info) {
+            return;
+        }
+        if (const bool second = work == 2; second != push_second) {
+            push_second = second;
+            ++push_chunk;
+        }
+        job_before[number & (JobInfoSize - 1)].store(push_second_jobs, std::memory_order_relaxed);
+        push_second_jobs += work == 2;
+        job_info[number & (JobInfoSize - 1)].store(work | (push_chunk << 8), std::memory_order_relaxed);
+    }
+    u64 jobs_run = 0; ///< recorder thread: jobs taken from the queue
     std::unordered_map<const char*, u64> barrier_tags;         // under stage_mutex
     std::chrono::steady_clock::time_point barrier_tags_since{};
     std::mutex stage_wait_mutex;

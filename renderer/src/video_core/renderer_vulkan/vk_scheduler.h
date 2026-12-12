@@ -496,6 +496,38 @@ public:
     /// each as soon as it is published, until the entry that ends the run.
     void ReplayOrdered(OrderedChunk* table, u64 mask, u64 from, std::atomic<u64>& consumed,
                        std::atomic<u64>& waits);
+    /// FEAT-SGT-079 (SHADGT_RECORDER_B_NUMBERS=2): the order is made by the command thread from
+    /// the job numbers. Each context has a queue only its owner's thread writes. With a list
+    /// at the head of both, the one with the lower key (its first job) runs; with one, it runs
+    /// when the other owner's mark says all its jobs queued before that first job are
+    /// published. `seq` is the order the lists were published in: where the merge cannot
+    /// decide or decides otherwise, the list next in `seq` runs and that is counted.
+    struct MergeFollow {
+        static constexpr u64 Size = 1024;
+        struct Entry {
+            CommandRing* ring = nullptr;
+            u64 start = 0, end = 0;
+            const vk::CommandBuffer* list = nullptr;
+            u64 key = 0, need = 0, seq = 0, first = 0, last = 0;
+        };
+        struct Queue {
+            std::unique_ptr<Entry[]> table;
+            std::atomic<u64> head{0}; ///< lists published (the owner's thread)
+            std::atomic<u64> tail{0}; ///< lists run (the command thread)
+        };
+        std::array<Queue, 2> queue;
+        /// Where a run ends: both queues' heads when it was closed.
+        struct Stop {
+            std::atomic<u64> at0{0}, at1{0};
+            std::atomic<u32> set{0};
+        };
+        std::unique_ptr<Stop[]> stops;
+        std::atomic<u64> runs_done{0};
+        u64 consumed = 0, last_job = 0; ///< command thread
+        std::atomic<u64> picks{0}, waits{0}, rereads{0}, back{0};
+        std::array<std::atomic<u64>, 4> fallback{}; ///< not ready, not next, same key, no number
+    };
+    void ReplayMerged(MergeFollow& m, u64 run);
     /// FEAT-SGT-079: called before a thread waits for the command thread to catch up: a run of
     /// ordered chunks ends first, or the command thread would go on waiting for the next chunk.
     std::function<void()> before_command_thread_wait;

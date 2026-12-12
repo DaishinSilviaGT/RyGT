@@ -436,6 +436,18 @@ private:
     u32 chunk_tag_size = 0;
     u64 chunk_tag_key = 0;   ///< command thread: the pass of the last job queued
     u32 chunk_tag_index = 0; ///< command thread: that job's place in its pass
+    /// FEAT-SGT-079 (SHADGT_RECORDER_B_NUMBERS=1, count only): the command thread notes each draw
+    /// job's tag under the number it queues the job with; the recorder looks its own count of
+    /// the jobs up there. They agree when the recorder's count is the command thread's number.
+    static constexpr u64 JobTagsSize = 1 << 16;
+    std::unique_ptr<std::atomic<u32>[]> job_tags;
+    u64 job_number_agrees = 0, job_number_differs = 0, job_number_far = 0; ///< recorder thread
+    std::chrono::steady_clock::time_point job_number_reported{};
+    /// FEAT-SGT-079 (SHADGT_RECORDER_B_OWN_LISTS=1): each thread leaves its own context (ends and
+    /// publishes its list) when the owner changes, instead of the next job doing it on the
+    /// other owner's thread.
+    bool own_lists = false;
+    u64 own_list_trips = 0; ///< recorder thread: times the second thread was asked to leave
     static inline thread_local u32 t_chunk_tag = 0;
     static inline thread_local bool t_second_recorder_thread = false;
     /// FEAT-SGT-079 (SHADGT_RECORDER_B_TAG=3): a second thread that records the second owner's

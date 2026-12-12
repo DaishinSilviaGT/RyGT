@@ -261,6 +261,57 @@ bool Rasterizer::SecondRecorderMayTake() {
     return native && native->SecondRecorderMayTake();
 }
 
+void Rasterizer::LeaveToOwner(bool second) {
+    if (native) native->LeaveToOwner(second);
+}
+
+bool Rasterizer::SecondContextCurrent() const {
+    return native && native->SecondContextCurrent();
+}
+
+void NativeRenderer::LeaveToOwner(bool second) {
+    RecordContext* want = second ? b_record_context.get() : &main_record_context;
+    if (!want || want == current_context || RecorderBMode() == 0) {
+        return; // the second context is made by the deal, at its first draw
+    }
+    if (LeaveContext(*want, 1)) {
+        ++own_leaves[second];
+    } else {
+        ++own_refused;
+    }
+}
+
+bool NativeRenderer::LeaveContext(RecordContext& want, u32 place) {
+    RecordContext& from = *current_context;
+    // HUD lists open without a main list run at the main list's next splice: the hand-over
+    // waits for it.
+    if (!from.stream.list && (from.hud_stream.list || from.hud_black_stream.list)) {
+        return false;
+    }
+    if (from.stream.list) {
+        // A hand-over's list never grows to the length at which ChunkFlushCheck feeds an idle
+        // GPU, so the hand-over feeds it by the same rule (PERF-SGT-450).
+        b_deal.unfed += u32(from.stream.commands);
+        order_place = place;
+        Splice();
+        order_place = 0;
+        if (const u32 feed_min = FeedGpuMin(); feed_min != 0 && b_deal.unfed >= feed_min) {
+            const u64 tick = r.scheduler.CurrentTick();
+            if (tick > 1 && r.scheduler.IsFree(tick - 1)) {
+                r.scheduler.Flush();
+                b_deal.unfed = 0;
+            }
+        }
+    }
+    DrainBinder(); // no bind job still reads the context being left
+    if (retires_held) device->RotateRetires(); // FEAT-SGT-079: the chunk left is published
+    if (ChunkGateWanted()) ChunkGateClose(RecorderBOn());
+    current_context = &want;
+    // The context taken up last recorded several passes ago: its targets are looked up again.
+    want.targets_memo.valid = false;
+    return true;
+}
+
 bool NativeRenderer::SecondRecorderMayTake() {
     // The deal's own conditions, read by the recorder while the second thread is parked.
     if (RecorderBMode() == 0 || !RecorderBOn() || ParallelRecordingRequested() ||
@@ -380,32 +431,10 @@ void NativeRenderer::RecorderBDeal(bool dispatch, const AmdGpu::Regs& regs) {
         chunk_tag_check.second_thread_in_main += on_second && want == &main_record_context;
         return;
     }
-    RecordContext& from = *current_context;
-    // HUD lists open without a main list run at the main list's next splice: the hand-over
-    // waits for it.
-    if (!from.stream.list && (from.hud_stream.list || from.hud_black_stream.list)) {
-        chunk_tag_check.second_thread_in_main += on_second && &from == &main_record_context;
-        return;
+    const bool from_main = current_context == &main_record_context;
+    if (!LeaveContext(*want, 2)) {
+        chunk_tag_check.second_thread_in_main += on_second && from_main;
     }
-    if (from.stream.list) {
-        // A hand-over's list never grows to the length at which ChunkFlushCheck feeds an idle
-        // GPU, so the hand-over feeds it by the same rule (PERF-SGT-450).
-        b_deal.unfed += u32(from.stream.commands);
-        Splice();
-        if (const u32 feed_min = FeedGpuMin(); feed_min != 0 && b_deal.unfed >= feed_min) {
-            const u64 tick = r.scheduler.CurrentTick();
-            if (tick > 1 && r.scheduler.IsFree(tick - 1)) {
-                r.scheduler.Flush();
-                b_deal.unfed = 0;
-            }
-        }
-    }
-    DrainBinder(); // no bind job still reads the context being left
-    if (retires_held) device->RotateRetires(); // FEAT-SGT-079: the chunk left is published
-    if (ChunkGateWanted()) ChunkGateClose(RecorderBOn());
-    current_context = want;
-    // The context taken up last recorded several passes ago: its targets are looked up again.
-    want->targets_memo.valid = false;
 }
 
 void NativeRenderer::AcquireList(Stream& s) {
@@ -499,6 +528,7 @@ NativeRenderer::Stream& NativeRenderer::Begin() {
         CloseHudBatch();
     }
     Stream& s = Ctx().stream;
+    if (OrderNumbersOn()) StampJob(s); // FEAT-SGT-079
     if (s.list) {
         return s;
     }

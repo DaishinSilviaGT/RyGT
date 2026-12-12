@@ -210,6 +210,7 @@ public:
     static bool RingOn();
     /// PERF-GT7-008 (B): on the recorder when it runs out of work, the next list is begun.
     void BeginAhead();
+    void NoteFenceNumber(bool submits); ///< FEAT-SGT-079 (count only)
     /// OPT-012: on the command thread, whether a job thread prepared the draw at the packet
     /// (with its stages): then the command thread doesn't select its pipeline.
     bool HasPrepared(const void* packet);
@@ -348,6 +349,10 @@ private:
         Native::Rhi::CommandList* list = nullptr;
         /// PERF-GT7-018: into the command thread's ring for a list it records (RingOn).
         CmdBuf cmd{};
+        /// FEAT-SGT-079 (SHADGT_RECORDER_B_NUMBERS): the numbers of the first and the last job
+        /// that recorded into this list (0: begun outside a job).
+        u64 job_first = 0, job_last = 0;
+        u64 chunk_first = 0, chunk_last = 0; ///< those jobs' chunk numbers
         bool rendering = false;
         RenderState render{};
         DynamicState dynamic{};
@@ -2163,8 +2168,72 @@ private:
     std::atomic<u64> order_consumed{0};
     std::atomic<u64> order_waits{0};  ///< chunks the command thread had to wait for
     u64 order_runs = 0, order_published = 0, order_full = 0;
-    void PublishOrdered(CommandRing* own, u64 start, u64 end, const vk::CommandBuffer* list);
+    void PublishOrdered(CommandRing* own, u64 start, u64 end, const vk::CommandBuffer* list,
+                        const Stream* s);
     void CloseOrderedRun();
+    /// FEAT-SGT-079 (SHADGT_RECORDER_B_NUMBERS=1, count only): the job numbers of the command
+    /// thread (every job it queues has one) against the order the lists are published in. A
+    /// list carries the numbers of the first and last job that recorded into it. Nothing
+    /// follows the numbers yet.
+    struct OrderNumbers {
+        u64 last = 0;      ///< the highest job number of a list published
+        u64 jobs_from = 0; ///< the highest number stamped when the last line was written
+        u64 in_order = 0, same_job = 0, out_of_order = 0, skipped = 0, hud = 0;
+        std::array<u64, 6> unnumbered{};   ///< lists begun outside a job, by DrawPipe::JobWhere
+        std::array<u64, 6> closes{};       ///< runs closed: [0] inside a job, else by JobWhere
+        u64 closes_behind = 0;             ///< ... inside a job older than one that began a list
+        std::array<u64, 6> fences{};       ///< fences handled: [0] inside a job, else by JobWhere
+        u64 fence_submits = 0, fences_behind = 0, fences_recorded = 0;
+        std::array<u64, 10> gap_work{};    ///< jobs between two lists, by kind of work
+        u64 gap_more = 0;                  ///< ... not looked at (past 64 in one gap)
+        /// The command thread's chunks against the lists: the chunk of the list published
+        /// last and how many lists it has had so far.
+        u64 chunk = 0, chunk_lists = 0, chunk_from = 0;
+        u64 chunks_one = 0, chunks_many = 0, chunks_empty = 0, lists_crossing = 0, chunk_behind = 0;
+    } order_numbers; ///< under order_mutex
+    std::atomic<u64> order_highest_job{0}; ///< the highest job number stamped on a list
+    /// FEAT-SGT-079 (SHADGT_RECORDER_B_NUMBERS=1, compared only): what a command thread that
+    /// merged the two contexts' lists by job number would do, against the order they are
+    /// published in. A list's key is its first job (never below the key before it in its
+    /// context). The head of one context may run when the other context has a head with a
+    /// higher key, or when the other owner has recorded all its jobs queued before that first
+    /// job and has no list open from before it. Nothing follows this yet.
+    struct MergeShadow {
+        struct Entry {
+            u64 key, need, seq;
+        };
+        std::array<std::deque<Entry>, 2> queue;
+        std::array<u64, 2> prev_key{}, last_first{}, last_last{};
+        u64 seq = 0;
+        u64 picks = 0, differs = 0, ties = 0, not_ready = 0, stuck = 0, overlaps = 0, cross_thread = 0;
+        std::array<u64, 3> cross_place{}; ///< ... by place: elsewhere, early leave, late hand-over
+        std::array<u64, 6> no_job{};      ///< lists published with no job, by DrawPipe::JobWhere
+    } order_merge; ///< under order_mutex
+    u64 MergeMark(u32 context, const Stream* publishing) const;
+    void MergeRun(u32 published_context, u64 published_seq);
+    /// Draw jobs recorded in the context of the other owner: [1] the first owner's in the
+    /// second context, [0] the second owner's in the first.
+    std::array<std::atomic<u64>, 2> order_draws_elsewhere{};
+    static bool OrderNumbersOn() {
+        static const bool on = [] {
+            const char* env = std::getenv("SHADGT_RECORDER_B_NUMBERS");
+            return env && (env[0] == '1' || env[0] == '2');
+        }();
+        return on;
+    }
+    /// FEAT-SGT-079 (SHADGT_RECORDER_B_NUMBERS=2): the command thread follows the merge by job
+    /// number (Scheduler::MergeFollow) instead of the order the lists were published in.
+    static bool MergeFollowOn() {
+        static const bool on = [] {
+            const char* env = std::getenv("SHADGT_RECORDER_B_NUMBERS");
+            return env && env[0] == '2';
+        }();
+        return on;
+    }
+    Scheduler::MergeFollow merge_follow;
+    u64 merge_run = 0, merge_seq = 0; ///< under order_mutex
+    std::array<u64, 2> merge_prev_key{};
+    void StampJob(Stream& s);
     u64 own_ring_chunks[2] = {}; ///< chunks handed to the main ring, by context
     u64 own_ring_largest[2] = {}; ///< the largest chunk in bytes, by context
     u64 own_ring_bypassed = 0;    ///< lists that were still recorded on the main ring
@@ -2260,9 +2329,22 @@ private:
     void RecorderBDeal(bool dispatch, const AmdGpu::Regs& regs);
     friend class Rasterizer;
     bool SecondRecorderMayTake(); ///< FEAT-SGT-079
+    /// FEAT-SGT-079 (SHADGT_RECORDER_B_OWN_LISTS=1): the calling thread leaves the context that is
+    /// current (its own) for the other owner's: ends and publishes its list, then switches.
+    void LeaveToOwner(bool second);
+    bool SecondContextCurrent() const {
+        return current_context != &main_record_context;
+    }
+    /// The hand-over: the list of the context being left ends and is published, then `want`
+    /// is current. False when HUD lists hold it back. place: 1 early (by the owner's own
+    /// thread), 2 late (inside the next owner's work).
+    bool LeaveContext(RecordContext& want, u32 place);
+    u32 order_place = 0;            ///< where a list is being published from (count only)
+    u64 own_leaves[2] = {};         ///< early leaves: [0] to the first owner, [1] to the second
+    u64 own_refused = 0;
     /// FEAT-SGT-079: runs an ended list in the command order; one recorded through the second
     /// context's ring has that ring replayed up to here first.
-    void ExecuteList(const CmdBuf& list);
+    void ExecuteList(const CmdBuf& list, const Stream* s = nullptr);
     /// FEAT-SGT-022: the bindings scratch for the next draw or dispatch (a slot no binder job
     /// still reads).
     DrawBindings& NextBindings();

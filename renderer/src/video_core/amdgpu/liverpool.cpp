@@ -488,6 +488,13 @@ void Liverpool::StartDrawPipe() {
                         : chunk_tag_mode == 2 ? "; the recorder follows the tag" : "; compared only");
         }
     }
+    if (const char* env = std::getenv("SHADGT_RECORDER_B_NUMBERS"); env && (env[0] == '1' || env[0] == '2') && chunk_tag_mode) {
+        job_tags = std::make_unique<std::atomic<u32>[]>(JobTagsSize);
+        DrawPipe::EnableJobInfo();
+        LOG_WARNING(Render, "FEAT-SGT-079: every job has the number the command thread queued it "
+                            "with; the lists' numbers are compared against the order they are "
+                            "published in (counted only)");
+    }
     regs_dirty = {};
     // PERF-034: the pipeline read-ahead goes on with the draw pipe; -DisablePerf 49 (or 19)
     // turns it off.
@@ -556,6 +563,26 @@ void Liverpool::StartDrawPipe() {
             std::this_thread::yield();
         }
         draw_pipe->SetSecondRecorder(second_recorder->id.load(std::memory_order_acquire));
+        if (const char* env = std::getenv("SHADGT_RECORDER_B_OWN_LISTS"); env && env[0] == '1' && job_tags) {
+            own_lists = true;
+            draw_pipe->SetBeforeWork([this] {
+                // Anything but a second owner's draw is the first owner's: the second thread
+                // leaves its context itself before the recorder goes on.
+                if (DrawPipe::JobWork() == 2 || !rasterizer || !rasterizer->SecondContextCurrent()) {
+                    return;
+                }
+                const u64 number = DrawPipe::JobNumber(), info = DrawPipe::JobInfo();
+                Common::UniqueFunction<void> leave{[this, number, info] {
+                    DrawPipe::SetJobNumber(number, info); // the job it leaves for
+                    rasterizer->LeaveToOwner(false);
+                    DrawPipe::SetJobNumber(0);
+                }};
+                second_recorder->Run(leave);
+                ++own_list_trips;
+            });
+            LOG_WARNING(Render, "FEAT-SGT-079: each thread leaves its own context when the owner "
+                                "changes (before every job, the idle hook and urgent work)");
+        }
     }
     pipe_report_start = std::chrono::steady_clock::now();
     pipelined.store(true, std::memory_order_release);
@@ -593,6 +620,7 @@ void Liverpool::Record(Common::UniqueFunction<void>&& work, const char* reason) 
     }
     if (draw_pipe) {
         DrawPipe::SetPushTag(reason ? reason : "record"); // DIAG-069
+        DrawPipe::SetPushWork(6); // FEAT-SGT-079
         draw_pipe->Push(std::move(work));
     } else {
         work();
@@ -616,6 +644,7 @@ void Liverpool::RecordDma(Common::UniqueFunction<void>&& work, VAddr src, u64 sr
             record.seq.store(seq, std::memory_order_release);
             labels_pushed.store(seq, std::memory_order_release);
         }
+        DrawPipe::SetPushWork(5); // FEAT-SGT-079
         draw_pipe->Push(
             [this, seq, work = std::move(work)]() mutable {
                 RecorderParts::Scope part{RecorderParts::Part::Dmas}; // DIAG-GT7-005
@@ -646,6 +675,7 @@ void Liverpool::RecordDma(Common::UniqueFunction<void>&& work, VAddr src, u64 sr
     }
     // Covered by the window's capture, but a barrier for the buffer stage (it changes buffers).
     DrawPipe::SetPushTag("captured dma"); // DIAG-069
+    DrawPipe::SetPushWork(5); // FEAT-SGT-079
     draw_pipe->Push([this, work = std::move(work), capture = window_capture]() mutable {
         RecorderParts::Scope part{RecorderParts::Part::Dmas}; // DIAG-GT7-005
         rasterizer->SetReadCapture(capture.get());
@@ -656,6 +686,7 @@ void Liverpool::RecordDma(Common::UniqueFunction<void>&& work, VAddr src, u64 sr
 
 void Liverpool::RecordSafe(Common::UniqueFunction<void>&& work) {
     if (draw_pipe) {
+        DrawPipe::SetPushWork(7); // FEAT-SGT-079
         draw_pipe->Push(std::move(work), DrawPipe::JobKind::Neutral);
     } else {
         work();
@@ -1141,6 +1172,30 @@ void Liverpool::RecordDraw(Common::UniqueFunction<void>&& draw, bool compute, bo
 #endif
                      ]() mutable {
         RecorderParts::Scope part{RecorderParts::Part::DrawJobs}; // DIAG-GT7-005
+        const u64 job_number = DrawPipe::JobNumber(); // FEAT-SGT-079
+        const u64 job_info = DrawPipe::JobInfo();
+        if (job_tags) {
+            if (job_number == 0 || draw_pipe->PushedJobs() - job_number >= JobTagsSize) {
+                ++job_number_far;
+            } else if (job_tags[job_number & (JobTagsSize - 1)].load(std::memory_order_relaxed) == chunk_tag) {
+                ++job_number_agrees;
+            } else {
+                ++job_number_differs;
+            }
+            const auto now = std::chrono::steady_clock::now();
+            if (now - job_number_reported >= std::chrono::seconds{10}) {
+                if (job_number_reported != std::chrono::steady_clock::time_point{}) {
+                    LOG_WARNING(Render, "FEAT-SGT-079 job numbers in 10 s: at {} draw jobs the recorder's count "
+                                        "was the number the command thread queued the job with, at {} it was "
+                                        "not; {} could not be looked up; the second thread was asked to "
+                                        "leave its context {} times",
+                                job_number_agrees, job_number_differs, job_number_far, own_list_trips);
+                    own_list_trips = 0;
+                }
+                job_number_reported = now;
+                job_number_agrees = job_number_differs = job_number_far = 0;
+            }
+        }
         if (ahead_sequence && read_ahead_states) read_ahead_states->NoteRecorderStarted(ahead_sequence);
 #ifndef NDEBUG
         GeometryTrace::Scope trace_scope{trace_id};
@@ -1195,7 +1250,11 @@ void Liverpool::RecordDraw(Common::UniqueFunction<void>&& draw, bool compute, bo
             rasterizer->SetReadCapture(capture.get());
             rasterizer->SetBufferPlan(staged ? &staged->plan : nullptr);
             t_chunk_tag = chunk_tag; // FEAT-SGT-079
+            // The second thread records this job for the recorder: it takes the job's number.
+            const bool lent = t_second_recorder_thread;
+            if (lent) DrawPipe::SetJobNumber(job_number, job_info);
             SCOPE_EXIT {
+                if (lent) DrawPipe::SetJobNumber(0);
                 t_chunk_tag = 0;
                 rasterizer->SetBufferPlan(nullptr);
                 rasterizer->SetReadCapture(nullptr);
@@ -1210,6 +1269,9 @@ void Liverpool::RecordDraw(Common::UniqueFunction<void>&& draw, bool compute, bo
                                   rasterizer->SecondRecorderMayTake();
         if (second_recorder && (chunk_tag & 2) != 0 && !second_takes) {
             ++second_recorder_kept;
+        }
+        if (own_lists && second_takes) {
+            rasterizer->LeaveToOwner(true); // the recorder leaves its own context before it lends
         }
         if (second_takes) {
             Common::UniqueFunction<void> on_second{[&] {
@@ -1230,6 +1292,7 @@ void Liverpool::RecordDraw(Common::UniqueFunction<void>&& draw, bool compute, bo
                     s.pending_jobs = 0;
                 }
                 record();
+                DrawPipe::NoteOwnerJobDone(1); // FEAT-SGT-079: this thread's own count
             }};
             second_recorder->Run(on_second);
             // The second thread is parked and up to date with this job: the copies must agree.
@@ -1242,6 +1305,7 @@ void Liverpool::RecordDraw(Common::UniqueFunction<void>&& draw, bool compute, bo
             }
         } else {
             record();
+            if ((chunk_tag & 2) != 0) DrawPipe::NoteOwnerJobKept(); // FEAT-SGT-079
         }
         if (second_recorder) {
             const auto now = std::chrono::steady_clock::now();
@@ -1271,6 +1335,10 @@ void Liverpool::RecordDraw(Common::UniqueFunction<void>&& draw, bool compute, bo
     }};
     job.SetPrefetchHint(0, selection_hint, selection_hint ? 960 : 0);
     job.SetPrefetchHint(1, delta_hint, delta_hint_bytes);
+    DrawPipe::SetPushWork(compute ? 3 : (chunk_tag & 2) != 0 ? 2 : 1); // FEAT-SGT-079
+    if (job_tags) { // FEAT-SGT-079: this thread is the only one that queues jobs
+        job_tags[(draw_pipe->PushedJobs() + 1) & (JobTagsSize - 1)].store(chunk_tag, std::memory_order_relaxed);
+    }
     draw_pipe->Push(std::move(job), kind, std::move(prepare), std::move(order));
     if (read_ahead_states && !compute) {
         OfferDrawState(ahead_sequence, built_ahead
@@ -1436,6 +1504,7 @@ void Liverpool::RecordLabelWrite(VAddr address, std::vector<u8> value,
         labels_pushed.store(label_seq, std::memory_order_release);
     }
     DrawPipe::SetPushTag("label write"); // DIAG-069
+    DrawPipe::SetPushWork(4); // FEAT-SGT-079
     draw_pipe->Push([this, address, job, label_seq, work = std::move(work)] {
         RecorderParts::Scope part{RecorderParts::Part::Labels}; // DIAG-GT7-005
         work();
@@ -1749,6 +1818,7 @@ void Liverpool::ProcessCommands() {
             // PERF-063: flips and fault flushes read no guest memory for the window's work (a
             // barrier for the buffer stage all the same).
             if (draw_pipe) {
+                DrawPipe::SetPushWork(8); // FEAT-SGT-079
                 draw_pipe->Push(std::move(callback));
             } else {
                 callback();

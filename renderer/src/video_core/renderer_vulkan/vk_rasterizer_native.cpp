@@ -1093,6 +1093,7 @@ bool NativeRenderer::HudStreamOn() {
 void NativeRenderer::BeginHudStream() {
     Stream& s = Ctx().stream;
     s.hud = true; // FIX-SGT-314
+    if (OrderNumbersOn()) StampJob(s); // FEAT-SGT-079
     if (s.list) {
         return;
     }
@@ -1162,7 +1163,7 @@ void NativeRenderer::SpliceStream(Stream& s, u64 tick) {
         s.rendering = false;
     }
     s.list->End();
-    ExecuteList(s.cmd); // FEAT-SGT-079
+    ExecuteList(s.cmd, &s); // FEAT-SGT-079
     device->MarkExecuted(s.list, {timeline.get(), tick});
     {
         std::scoped_lock chunk_lock{chunk_mutex};

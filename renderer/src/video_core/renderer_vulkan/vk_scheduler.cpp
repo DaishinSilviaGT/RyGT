@@ -198,6 +198,97 @@ void Scheduler::ReplayOrdered(OrderedChunk* table, u64 mask, u64 from, std::atom
     }
 }
 
+void Scheduler::ReplayMerged(MergeFollow& m, u64 run) {
+    using Entry = MergeFollow::Entry;
+    MergeFollow::Stop& stop = m.stops[run & (MergeFollow::Size - 1)];
+    u32 spins = 0;
+    for (;;) {
+        // The heads first, then whether the run is closed: lists seen before an open run's
+        // close are this run's. A closed run ends at the heads its closer noted.
+        std::array<u64, 2> head{m.queue[0].head.load(std::memory_order_acquire),
+                                m.queue[1].head.load(std::memory_order_acquire)};
+        const bool closed = stop.set.load(std::memory_order_acquire) != 0;
+        if (closed) {
+            head = {stop.at0.load(std::memory_order_relaxed), stop.at1.load(std::memory_order_relaxed)};
+        }
+        const std::array<u64, 2> tail{m.queue[0].tail.load(std::memory_order_relaxed),
+                                      m.queue[1].tail.load(std::memory_order_relaxed)};
+        Entry* a = tail[0] < head[0] ? &m.queue[0].table[tail[0] & (MergeFollow::Size - 1)] : nullptr;
+        Entry* b = tail[1] < head[1] ? &m.queue[1].table[tail[1] & (MergeFollow::Size - 1)] : nullptr;
+        if (!a && !b) {
+            if (closed) {
+                m.runs_done.store(run + 1, std::memory_order_release);
+                return;
+            }
+            if (spins == 0) m.waits.fetch_add(1, std::memory_order_relaxed);
+            if (++spins < 4096) {
+                _mm_pause();
+            } else {
+                std::this_thread::yield();
+            }
+            continue;
+        }
+        int pick = -1;
+        u32 reason = 0; // why the merge did not decide: 0 not ready, 2 same key, 3 no number
+        if (a && b) {
+            if (a->first == 0 || b->first == 0) {
+                reason = 3;
+            } else if (a->key == b->key) {
+                reason = 2;
+            } else {
+                pick = a->key < b->key ? 0 : 1;
+            }
+        } else {
+            const int lone = a ? 0 : 1;
+            const Entry* entry = a ? a : b;
+            if (entry->first == 0) {
+                reason = 3;
+            } else if (closed) {
+                pick = lone; // nothing more comes in this run
+            } else {
+                // The other owner's mark, then its queue again: a list it published meanwhile
+                // may be from before this one.
+                const u64 mark = AmdGpu::DrawPipe::OwnerMark(1 - lone);
+                if (m.queue[1 - lone].head.load(std::memory_order_acquire) != head[1 - lone]) {
+                    m.rereads.fetch_add(1, std::memory_order_relaxed);
+                    continue;
+                }
+                if (mark >= entry->need) {
+                    pick = lone;
+                }
+            }
+        }
+        Entry* chosen = pick == 0 ? a : pick == 1 ? b : nullptr;
+        if (!chosen || chosen->seq != m.consumed) {
+            // Publish order instead, counted by reason.
+            Entry* next = a && a->seq == m.consumed ? a : b && b->seq == m.consumed ? b : nullptr;
+            if (!next) {
+                // The list next in publish order is not there yet.
+                if (++spins < 4096) {
+                    _mm_pause();
+                } else {
+                    std::this_thread::yield();
+                }
+                continue;
+            }
+            m.fallback[chosen ? 1 : reason].fetch_add(1, std::memory_order_relaxed);
+            chosen = next;
+            pick = next == a ? 0 : 1;
+        } else {
+            m.picks.fetch_add(1, std::memory_order_relaxed);
+        }
+        spins = 0;
+        if (chosen->first != 0) {
+            if (chosen->first < m.last_job) m.back.fetch_add(1, std::memory_order_relaxed);
+            m.last_job = std::max(m.last_job, chosen->last);
+        }
+        ReplayChunk(*chosen->ring, chosen->start, chosen->end);
+        sessions.back().primary.executeCommands(*chosen->list);
+        ++m.consumed;
+        m.queue[pick].tail.store(tail[pick] + 1, std::memory_order_release);
+    }
+}
+
 void CommandRing::WaitForSpace(size_t needed) {
 #ifndef NDEBUG
     ++full_waits;
