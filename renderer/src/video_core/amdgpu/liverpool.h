@@ -437,6 +437,7 @@ private:
     u64 chunk_tag_key = 0;   ///< command thread: the pass of the last job queued
     u32 chunk_tag_index = 0; ///< command thread: that job's place in its pass
     static inline thread_local u32 t_chunk_tag = 0;
+    static inline thread_local bool t_second_recorder_thread = false;
     /// FEAT-SGT-079 (SHADGT_RECORDER_B_TAG=3): a second thread that records the second owner's
     /// draws. The recorder hands it one job at a time and waits, so nothing runs at the same
     /// time yet: this shows what depends on which thread records.
@@ -460,6 +461,7 @@ private:
     };
     std::unique_ptr<SecondRecorder> second_recorder;
     u64 second_recorder_jobs = 0;
+    u64 second_recorder_kept = 0; ///< second-owner draws the recorder kept (the hand-over would be refused)
     std::chrono::steady_clock::time_point second_recorder_reported{};
 
 public:
@@ -467,6 +469,10 @@ public:
     /// bit 1 the second recorder's, bit 2 a dispatch, bits 8 up the place in the pass.
     static u32 ChunkTag() {
         return t_chunk_tag;
+    }
+    /// FEAT-SGT-079: whether the calling thread is the second recorder.
+    static bool OnSecondRecorder() {
+        return t_second_recorder_thread;
     }
 
 private:

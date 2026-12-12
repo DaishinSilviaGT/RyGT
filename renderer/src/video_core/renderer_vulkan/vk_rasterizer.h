@@ -230,6 +230,8 @@ public:
     }
     /// PERF-047: on the recorder thread, around the draw it selected the pipeline for.
     /// FEAT-SGT-079: the calling thread is the second recorder: it binds through its own stages.
+    /// FEAT-SGT-079: whether the second record context can take the next draw now.
+    bool SecondRecorderMayTake();
     void UseSecondRecorderStages() {
         t_recorder_stages = &second_recorder_stages;
     }

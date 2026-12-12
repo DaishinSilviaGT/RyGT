@@ -252,6 +252,23 @@ bool NativeRenderer::RecorderBOn() {
     return on;
 }
 
+bool Rasterizer::SecondRecorderMayTake() {
+    return native && native->SecondRecorderMayTake();
+}
+
+bool NativeRenderer::SecondRecorderMayTake() {
+    // The deal's own conditions, read by the recorder while the second thread is parked.
+    if (RecorderBMode() == 0 || !RecorderBOn() || ParallelRecordingRequested() ||
+        SnapshotLease::Requested()) {
+        return false;
+    }
+    if (current_context != &main_record_context) {
+        return true; // no hand-over to refuse
+    }
+    const RecordContext& from = main_record_context;
+    return from.stream.list || !(from.hud_stream.list || from.hud_black_stream.list);
+}
+
 void NativeRenderer::RecorderBDeal(bool dispatch, const AmdGpu::Regs& regs) {
     if (RecorderBMode() == 0) {
         return;
@@ -331,12 +348,15 @@ void NativeRenderer::RecorderBDeal(bool dispatch, const AmdGpu::Regs& regs) {
                     LOG_WARNING(Render_Vulkan,
                                 "FEAT-SGT-079 tags in 10 s: {} works compared, owner differs {}, place in the "
                                 "pass differs {}, draw/dispatch differs {}; {} without a tag, {} second parts of "
-                                "one job{}",
+                                "one job{}; thread against context: {} draws of the second thread stayed in "
+                                "the first context, {} lists opened by the recorder in the second context",
                                 t.compared, t.owner, t.place, t.kind, t.untagged, t.repeats,
-                                tag_mode >= 2 ? "; the deal follows the tag" : "");
+                                tag_mode >= 2 ? "; the deal follows the tag" : "",
+                                t.second_thread_in_main, t.recorder_in_second);
                 }
                 t.reported = now;
                 t.compared = t.untagged = t.owner = t.place = t.kind = t.repeats = 0;
+                t.second_thread_in_main = t.recorder_in_second = 0;
             }
         }
         if (second) {
@@ -350,13 +370,16 @@ void NativeRenderer::RecorderBDeal(bool dispatch, const AmdGpu::Regs& regs) {
             want = b_record_context.get();
         }
     }
+    const bool on_second = AmdGpu::Liverpool::OnSecondRecorder();
     if (want == current_context) {
+        chunk_tag_check.second_thread_in_main += on_second && want == &main_record_context;
         return;
     }
     RecordContext& from = *current_context;
     // HUD lists open without a main list run at the main list's next splice: the hand-over
     // waits for it.
     if (!from.stream.list && (from.hud_stream.list || from.hud_black_stream.list)) {
+        chunk_tag_check.second_thread_in_main += on_second && &from == &main_record_context;
         return;
     }
     if (from.stream.list) {
@@ -381,6 +404,8 @@ void NativeRenderer::RecorderBDeal(bool dispatch, const AmdGpu::Regs& regs) {
 }
 
 void NativeRenderer::AcquireList(Stream& s) {
+    chunk_tag_check.recorder_in_second += current_context != &main_record_context &&
+                                          !AmdGpu::Liverpool::OnSecondRecorder(); // FEAT-SGT-079
     if (current_context != &main_record_context && RecorderBOwnRing() && RingEnabled() &&
         r.scheduler.CommandThreadRing() && !Native::GpuCheckpoints::Requested() &&
         !Scheduler::ThreadRing()) { // FEAT-SGT-079

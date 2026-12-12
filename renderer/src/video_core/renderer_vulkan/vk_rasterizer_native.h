@@ -2196,6 +2196,9 @@ private:
     /// the pass differs, where one says dispatch and the other draw.
     struct ChunkTagCheck {
         u64 compared = 0, untagged = 0, owner = 0, place = 0, kind = 0, repeats = 0;
+        /// Where the thread and the context disagree: the second thread's draws that stayed in
+        /// the first context, and lists the recorder opened in the second context.
+        u64 second_thread_in_main = 0, recorder_in_second = 0;
         u32 last_tag = 0;
         std::chrono::steady_clock::time_point reported{};
     } chunk_tag_check;
@@ -2231,6 +2234,8 @@ private:
     /// FEAT-SGT-079: at a draw's or dispatch's start, before anything is recorded for it: the
     /// context its run of passes is dealt to (a hand-over splices the open list first).
     void RecorderBDeal(bool dispatch, const AmdGpu::Regs& regs);
+    friend class Rasterizer;
+    bool SecondRecorderMayTake(); ///< FEAT-SGT-079
     /// FEAT-SGT-079: runs an ended list in the command order; one recorded through the second
     /// context's ring has that ring replayed up to here first.
     void ExecuteList(const CmdBuf& list);

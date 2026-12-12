@@ -528,6 +528,7 @@ void Liverpool::StartDrawPipe() {
             Common::GuestClock::MarkGpuCommandThread();
             // Its own copy of the draw registers and its own stages.
             recorder_state = recorder_b ? recorder_b.get() : recorder.get();
+            t_second_recorder_thread = true;
             if (rasterizer) rasterizer->UseSecondRecorderStages();
             auto& s = *second_recorder;
             s.id.store(std::this_thread::get_id(), std::memory_order_release);
@@ -1203,7 +1204,14 @@ void Liverpool::RecordDraw(Common::UniqueFunction<void>&& draw, bool compute, bo
             };
             draw();
         };
-        if (second_recorder && (chunk_tag & 2) != 0) { // FEAT-SGT-079: on the second thread, in turn
+        // FEAT-SGT-079: on the second thread, in turn. Whether the second context can take the
+        // draw is settled here, before the thread is chosen: the thread follows the context.
+        const bool second_takes = second_recorder && (chunk_tag & 2) != 0 &&
+                                  rasterizer->SecondRecorderMayTake();
+        if (second_recorder && (chunk_tag & 2) != 0 && !second_takes) {
+            ++second_recorder_kept;
+        }
+        if (second_takes) {
             Common::UniqueFunction<void> on_second{[&] {
                 if (recorder_b) {
                     auto& s = *second_recorder;
@@ -1242,8 +1250,11 @@ void Liverpool::RecordDraw(Common::UniqueFunction<void>&& draw, bool compute, bo
                     auto& s = *second_recorder;
                     LOG_WARNING(Render, "FEAT-SGT-079 second thread in 10 s: {} draws recorded on it; it applied "
                                         "the register changes of {} jobs to its own copy ({} words); the copies "
-                                        "differed at {} of the checks (one every 256 of its draws)",
-                                second_recorder_jobs, s.applied_jobs, s.applied_words, s.differs);
+                                        "differed at {} of the checks (one every 256 of its draws); the "
+                                        "recorder kept {} of its draws (the second context could not take them)",
+                                second_recorder_jobs, s.applied_jobs, s.applied_words, s.differs,
+                                second_recorder_kept);
+                    second_recorder_kept = 0;
                     s.applied_jobs = s.applied_words = s.differs = 0;
                 }
                 second_recorder_reported = now;
