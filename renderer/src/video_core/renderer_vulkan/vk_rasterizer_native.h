@@ -1141,14 +1141,21 @@ private:
     /// While the two record in turn the other is never in a work: nothing waits.
     std::array<std::atomic<u32>, 2> turn_in_work{};
     std::array<std::atomic<u32>, 2> turn_stop_from{};
+    /// FEAT-SGT-079: who holds the stop (0 none, 1 recorder 0, 2 recorder 1); one compare-and-
+    /// swap from 0 decides. One that finds the other holding it gives "go" (turn_yielded), waits
+    /// for the clear and asks again; the holder takes a recorder that gave "go" as at rest.
+    std::atomic<u32> stop_holder{0};
+    std::array<std::atomic<u32>, 2> turn_yielded{};
     std::atomic<u64> stop_requests{0}, stop_waits{0}, stop_collisions{0}, stop_gave_up{0},
-        stop_parks{0};
+        stop_parks{0}, stop_yields{0};
     std::atomic<u64> stop_sort_skipped{0}; ///< write sorts past the early return that did not ask
     /// Outermost requests by site: make region, write sort, drop mirrors, drop regions,
     /// per-frame drops, pending mirrors, eviction, page copies.
     std::array<std::atomic<u64>, 8> stop_site_requests{};
     static inline thread_local u32 t_stop_depth = 0;
     static inline thread_local u32 t_work_depth = 0;
+    /// FEAT-SGT-079: this thread's requests that gave "go" or waited (the other may have run).
+    static inline thread_local u32 t_stop_disturbed = 0;
     static bool StopRuleOn();
     struct TurnWork {
         NativeRenderer& n;
@@ -1161,8 +1168,17 @@ private:
         NativeRenderer& n;
         bool on;
         u32 me = 0;
+        bool held = false;      ///< this request holds stop_holder
+        bool disturbed = false; ///< it gave "go" or waited: the other recorder may have run
+        u64 seen_generation = 0, seen_hard_generation = 0, seen_unmap_generation = 0;
         TurnStop(NativeRenderer& renderer, u32 site);
         ~TurnStop();
+        bool Disturbed() const {
+            return disturbed;
+        }
+        /// Disturbed, and a generation moved since the request began: what was looked up
+        /// before it may be gone.
+        bool Changed() const;
     };
     CountedMutex mirror_queue_mutex;   ///< mirror_candidates and pending_mirrors
     CountedMutex stencil_owners_mutex; ///< stencil_owners

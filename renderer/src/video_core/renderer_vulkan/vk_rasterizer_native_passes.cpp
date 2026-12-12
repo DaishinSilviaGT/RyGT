@@ -356,13 +356,14 @@ bool NativeRenderer::LeaveContext(RecordContext& want, u32 place) {
                                 "at once {}, gave up after 2 s {}, parked at a work's start {}, write sorts "
                                 "that did not ask {}; by site: make region {}, write sort {}, drop mirrors "
                                 "{}, drop regions {}, per-frame drops {}, pending mirrors {}, eviction {}, "
-                                "page copies {}",
+                                "page copies {}, yielded to the other {}",
                                 take(stop_requests), take(stop_waits), take(stop_collisions),
                                 take(stop_gave_up), take(stop_parks), take(stop_sort_skipped),
                                 take(stop_site_requests[0]), take(stop_site_requests[1]),
                                 take(stop_site_requests[2]), take(stop_site_requests[3]),
                                 take(stop_site_requests[4]), take(stop_site_requests[5]),
-                                take(stop_site_requests[6]), take(stop_site_requests[7]));
+                                take(stop_site_requests[6]), take(stop_site_requests[7]),
+                                take(stop_yields));
                 }
             }
             locks_reported = now;
@@ -448,20 +449,69 @@ NativeRenderer::TurnStop::TurnStop(NativeRenderer& renderer, u32 site)
     me = AmdGpu::Liverpool::OnSecondRecorder() ? 1 : 0;
     n.stop_requests.fetch_add(1, std::memory_order_relaxed);
     n.stop_site_requests[site & 7].fetch_add(1, std::memory_order_relaxed);
+    seen_generation = n.buffer_generation;
+    seen_hard_generation = n.buffer_hard_generation;
+    seen_unmap_generation = n.unmap_generation.load();
+    const u32 mine = me + 1, theirs = 2 - me;
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds{2};
+    const auto give_up = [&] {
+        n.stop_gave_up.fetch_add(1, std::memory_order_relaxed);
+        disturbed = true;
+        ++t_stop_disturbed;
+    };
+    // FEAT-SGT-079: one compare-and-swap decides who holds the stop. One that finds the other
+    // holding it (both asked at once) gives "go" and waits for the clear, then asks again.
+    for (bool yielded = false;;) {
+        u32 holder = 0;
+        if (n.stop_holder.compare_exchange_strong(holder, mine)) {
+            held = true;
+            break;
+        }
+        if (holder != theirs) {
+            break; // (not reached: a thread's nested requests do not get here)
+        }
+        n.stop_collisions.fetch_add(1, std::memory_order_relaxed);
+        if (!yielded) {
+            yielded = true;
+            n.stop_yields.fetch_add(1, std::memory_order_relaxed);
+            disturbed = true;
+            ++t_stop_disturbed;
+        }
+        n.turn_yielded[me].store(1); // "go": this one is before any lock
+        bool late = false;
+        while (n.stop_holder.load() == theirs) {
+            if (std::chrono::steady_clock::now() > deadline) {
+                late = true;
+                break;
+            }
+            std::this_thread::yield();
+        }
+        n.turn_yielded[me].store(0);
+        if (late) {
+            give_up(); // proceeds without holding the stop
+            return;
+        }
+    }
+    if (!held) {
+        return;
+    }
     n.turn_stop_from[me].fetch_add(1);
-    if (n.turn_in_work[1 - me].load() == 0) {
+    // The other is at rest: not in a work (parked at a work's start or between works), or it
+    // gave "go" inside its own request.
+    const auto at_rest = [&] {
+        return n.turn_in_work[1 - me].load() == 0 || n.turn_yielded[1 - me].load() != 0;
+    };
+    if (at_rest()) {
         return;
     }
     n.stop_waits.fetch_add(1, std::memory_order_relaxed);
-    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds{2};
-    while (n.turn_in_work[1 - me].load() != 0) {
-        if (n.turn_stop_from[1 - me].load() != 0) {
-            // Both in a work and both asking: neither can park. Counted; not solved yet.
-            n.stop_collisions.fetch_add(1, std::memory_order_relaxed);
-            return;
-        }
+    if (!disturbed) {
+        disturbed = true;
+        ++t_stop_disturbed;
+    }
+    while (!at_rest()) {
         if (std::chrono::steady_clock::now() > deadline) {
-            n.stop_gave_up.fetch_add(1, std::memory_order_relaxed);
+            give_up(); // still the holder: cleared at the end as usual
             return;
         }
         std::this_thread::yield();
@@ -469,9 +519,17 @@ NativeRenderer::TurnStop::TurnStop(NativeRenderer& renderer, u32 site)
 }
 
 NativeRenderer::TurnStop::~TurnStop() {
-    if (on && --t_stop_depth == 0) {
+    if (on && --t_stop_depth == 0 && held) {
         n.turn_stop_from[me].fetch_sub(1);
+        u32 holder = me + 1;
+        n.stop_holder.compare_exchange_strong(holder, 0); // the "clear"
     }
+}
+
+bool NativeRenderer::TurnStop::Changed() const {
+    return disturbed && (u64(n.buffer_generation) != seen_generation ||
+                         u64(n.buffer_hard_generation) != seen_hard_generation ||
+                         n.unmap_generation.load() != seen_unmap_generation);
 }
 
 void NativeRenderer::RecorderBDeal(bool dispatch, const AmdGpu::Regs& regs) {

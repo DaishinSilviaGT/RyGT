@@ -599,6 +599,7 @@ bool NativeRenderer::RefreshMirror(Mirror& mirror) {
     // FEAT-SGT-079: copies are recorded with the other recorder at rest (asked with no lock
     // held); the generation test below and the pages taken under the lock look again after.
     TurnStop turn_stop{*this, 7};
+    if (turn_stop.Changed()) return false; // FEAT-SGT-079: the other recorder changed the maps
     const u64 generation = buffer_generation;
     Stream& s = Begin();
     if (buffer_generation != generation ||
@@ -886,7 +887,15 @@ void NativeRenderer::MakePendingMirrors() {
         if (mirror_bytes - taken + (end - begin) > budget && !evicted) {
             // Mirrors unused for two seconds go first.
             evicted = true;
-            if (!turn_stop) turn_stop.emplace(*this, 5); // FEAT-SGT-079: before the map lock
+            if (!turn_stop) {
+                turn_stop.emplace(*this, 5); // FEAT-SGT-079: before the map lock
+                if (turn_stop->Changed()) {
+                    // FEAT-SGT-079: the other recorder changed the maps meanwhile; the range is
+                    // looked at again by a later call.
+                    QueueMirror(ranges[range_index]);
+                    continue;
+                }
+            }
             std::unique_lock map_lock{buffer_map_mutex}; // OPT-010
             for (auto it = mirrors.begin(); it != mirrors.end();) {
                 if (it->second.used_frame + 120 < frame &&
@@ -967,7 +976,17 @@ void NativeRenderer::MakePendingMirrors() {
             continue;
         }
         // Copies are already recorded; retain their destination on a conflict.
-        if (!turn_stop) turn_stop.emplace(*this, 5); // FEAT-SGT-079: before the map lock
+        if (!turn_stop) {
+            turn_stop.emplace(*this, 5); // FEAT-SGT-079: before the map lock
+            if (turn_stop->Changed()) {
+                // FEAT-SGT-079: the other recorder changed the maps meanwhile (the region test
+                // and the mirrors taken in are stale): kept as on a conflict, queued again.
+                s.keep.push_back(std::move(buffer));
+                s.buffers_written = true;
+                QueueMirror(ranges[range_index]);
+                continue;
+            }
+        }
         std::unique_lock map_lock{buffer_map_mutex};
         Native::CpuStackRegistry::Lease stack_lease{Native::CpuStacks()};
         if (!stack_lease.Allowed(begin, end)) {
@@ -1489,7 +1508,19 @@ void NativeRenderer::CompleteCpuWriteback(CpuWritebackBatch& batch) {
 
 void NativeRenderer::RefreshRegion(Region& region, VAddr address, u64 size) {
     Native::OrderedTiming::Scope ordered_timing{Native::OrderedTiming::RefreshRegion}; // DIAG-SGT-023
+    // FEAT-SGT-079: a request here or in the write sort that gave "go" or waited let the other
+    // recorder run: the region is found again by its start (not read) before it is used.
+    const VAddr region_key = region.begin, region_end = region.end;
+    const u32 disturbed_before = t_stop_disturbed;
+    const auto region_gone = [&] {
+        const auto found = regions.find(region_key);
+        return found == regions.end() || &found->second != &region ||
+               found->second.end != region_end;
+    };
     SortRegionWrites();
+    if (t_stop_disturbed != disturbed_before && region_gone()) {
+        return;
+    }
     if (!region.dirty_any.Any() || size == 0) { // FEAT-SGT-079: the per-bind test, with no lock
         return;
     }
@@ -1526,6 +1557,9 @@ void NativeRenderer::RefreshRegion(Region& region, VAddr address, u64 size) {
         return;
     }
     TurnStop turn_stop{*this, 7};
+    if (turn_stop.Disturbed() && region_gone()) {
+        return; // FEAT-SGT-079: freed or replaced while this one gave "go" or waited
+    }
     if (!pages_in_range(true)) {
         return;
     }
