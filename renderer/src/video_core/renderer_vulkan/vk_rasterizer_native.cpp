@@ -385,7 +385,7 @@ bool NativeRenderer::BeginNativeFsr(const GraphicsPipeline& pipeline, Targets& t
     }
     Splice();
     Begin();
-    UiHires::Get().scale = 0.f;
+    UiHires::DrawMapping().scale = 0.f;
     fsr_wide_full = IsWideRaceComposition(fs->pgm_hash); // WIDE-001
     // GT7 can request a scene-sized viewport for this draw on a full-sized display image.
     // In that case its coordinates already address the DLSS input directly.

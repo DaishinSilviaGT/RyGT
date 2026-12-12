@@ -578,6 +578,9 @@ public:
     /// FEAT-SGT-079: called before a thread waits for the command thread to catch up: a run of
     /// ordered chunks ends first, or the command thread would go on waiting for the next chunk.
     std::function<void()> before_command_thread_wait;
+    /// FEAT-SGT-079 (SHADGT_RECORDER_B_LOCKS=1, count only): called at every submit, on the
+    /// submitting thread. Set once, before the second recorder thread records.
+    void (*submit_watch)() = nullptr;
     void ReplayFrom(CommandRing& other_ring, u64 start, u64 end) {
         ReplayChunk(other_ring, start, end);
     }

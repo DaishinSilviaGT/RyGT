@@ -499,6 +499,11 @@ public:
     static bool OnSecondRecorder() {
         return t_second_recorder_thread;
     }
+    /// FEAT-SGT-079 (SHADGT_RECORDER_B_QUEUE=1): the second thread takes the second owner's
+    /// draws from its own queue (set before either recorder thread takes a job).
+    bool SecondQueueOn() const {
+        return second_queue;
+    }
 
 private:
     std::unique_ptr<DrawPipe> draw_pipe;

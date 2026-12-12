@@ -1618,7 +1618,6 @@ private:
         u32 how;  ///< Bound (or 9: near a mirror, OPT-004)
         std::array<u32, 4> head; ///< its first bytes then
     };
-    std::vector<ProbeVertex> probe_vertices; ///< DIAG-170: the draw's vertex buffers
     std::string probe_bound;
     std::vector<DrawProbe> draw_probes;
     const Native::ImageEntry* probe_sampled = nullptr; ///< DIAG-169's match for this draw
@@ -2060,7 +2059,6 @@ private:
     /// FEAT-SGT-022 (recorder): prepared draws whose binds the binder still makes, and the
     /// prepared draw the current draw binds from.
     std::vector<PreparedDraw*> binder_held;
-    PreparedDraw* binding_prepared = nullptr;
     void ReleaseBinderHeld();
     /// FIX-GTS-393: the recorder, for parallel recording: whether `info` (buffer info
     /// `info_index` of the prepared draw) binds bytes of the arena that hold until the GPU ran
@@ -2210,6 +2208,14 @@ private:
         u64 history_program = 0;
         std::vector<std::pair<VAddr, u64>> probe_buffers;
         std::string probe_bound_hashes;
+        std::vector<ProbeVertex> probe_vertices; ///< DIAG-170: the draw's vertex buffers
+        /// The draw's feedback-loop aspects, read by its dynamic state (UpdateColorBlendingState).
+        vk::ImageAspectFlags feedback_loop{};
+        /// FEAT-SGT-022: the prepared draw the current draw binds from.
+        PreparedDraw* binding_prepared = nullptr;
+        /// FIX-210: source copies made, counted as stats.source_copies is; a draw compares it
+        /// before and after its targets' sources to know whether to put a barrier in.
+        u64 source_copies = 0;
         Bound last_bound = Bound::InPlace;
         MemoKind memo_kind = MemoKind::None;
         Region* memo_region = nullptr;
@@ -2288,6 +2294,28 @@ private:
     u64 order_runs = 0, order_published = 0, order_full = 0;
     void PublishOrdered(CommandRing* own, u64 start, u64 end, const vk::CommandBuffer* list,
                         const Stream* s);
+    /// Under order_mutex: the order table and the follow queues, made at the first use.
+    void PrepareOrderLocked();
+    /// Under order_mutex (SHADGT_RECORDER_B_NUMBERS=2): opens a run on the main ring.
+    void OpenMergedRunLocked();
+    /// FEAT-SGT-079 (SHADGT_RECORDER_B_QUEUE=1): the first owner opens the run at its hand-over.
+    void OpenRunForSecond();
+    /// FEAT-SGT-079 (SHADGT_RECORDER_B_QUEUE=1): the calling thread is the second owner's, which
+    /// neither writes the main ring nor submits.
+    bool SecondOwnerHere() const;
+    /// FEAT-SGT-079 (SHADGT_RECORDER_B_QUEUE=1): the first owner makes the second context at its
+    /// first hand-over (else the second thread's first deal made it and published the first
+    /// owner's list from the second thread).
+    void MakeSecondContext();
+    /// FEAT-SGT-079 (SHADGT_RECORDER_B_LOCKS=1, count only): main-ring commands recorded and
+    /// submits made on the second recorder thread; runs it still opened; submits and GPU feeds it
+    /// left to the first owner.
+    static inline std::atomic<u64> second_main_emits{0}, second_main_submits{0};
+    u64 second_run_opens = 0; ///< under order_mutex
+    std::atomic<u64> second_flushes_left{0}, second_feeds_left{0};
+    bool second_watches_set = false;
+    static void CountSecondEmit();
+    static void CountSecondSubmit();
     /// trigger: 1 an entry on the main ring, 2 a thread about to wait for the command thread,
     /// 3 the recorder idle, 0 anything else.
     void CloseOrderedRun(u32 trigger = 0);

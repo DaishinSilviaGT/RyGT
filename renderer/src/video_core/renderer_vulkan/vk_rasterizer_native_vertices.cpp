@@ -67,7 +67,7 @@ void NativeRenderer::ResolveVertexBuffers(const GraphicsPipeline& pipeline,
         const char* env = Common::DiagEnv("SHADGT_PROBE_AT");
         return env && *env; // DIAG-170
     }();
-    probe_vertices.clear();
+    Ctx().probe_vertices.clear();
     for (u32 index = 0; index < guest_buffers.size(); ++index) {
         const auto& guest = guest_buffers[index];
         std::optional<std::pair<vk::Buffer, u64>> found;
@@ -153,14 +153,14 @@ void NativeRenderer::ResolveVertexBuffers(const GraphicsPipeline& pipeline,
                 }
             }
         }
-        if (probing && found && probe_vertices.size() < 2) {
+        if (probing && found && Ctx().probe_vertices.size() < 2) {
             std::array<u8, 512> bytes{};
             const u64 length = std::min<u64>(size, 512);
             if (Core::RytyMemory::GuardedCopy(bytes.data(), reinterpret_cast<const void*>(base),
                                               length)) {
                 std::array<u32, 4> head{};
                 std::memcpy(head.data(), bytes.data(), std::min<u64>(length, 16));
-                probe_vertices.push_back({base, length, found->first, found->second,
+                Ctx().probe_vertices.push_back({base, length, found->first, found->second,
                                           XXH3_64bits(bytes.data(), length),
                                           via_near ? 9u : u32(Ctx().last_bound),
                                           head});

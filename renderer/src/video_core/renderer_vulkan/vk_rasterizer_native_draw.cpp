@@ -1075,7 +1075,7 @@ void NativeRenderer::RecordDraw(bool is_indexed, u32 index_offset, const Indirec
         NativeRenderer& n;
         PreparedDraw* p;
         ~GiveBack() {
-            n.binding_prepared = nullptr; // FEAT-SGT-022
+            n.Ctx().binding_prepared = nullptr; // FEAT-SGT-022
             if (p) {
                 n.FreePrepared(p);
             }
@@ -1848,7 +1848,7 @@ void NativeRenderer::RecordDraw(bool is_indexed, u32 index_offset, const Indirec
         Native::OrderedTiming::NotePrepared(Native::OrderedTiming::PreparedUsed);
     }
     DrawBindings& b = from_prepared ? prepared->bindings : NextBindings();
-    binding_prepared = from_prepared ? prepared : nullptr; // FEAT-SGT-022: its binds may go to the binder
+    Ctx().binding_prepared = from_prepared ? prepared : nullptr; // FEAT-SGT-022: its binds may go to the binder
     // GT7-UW: a HUD draw showing a small picture drawn with depth this frame (the race's maps).
     // DLSS-GT7-001: the same sign, without a HUD layer, tells the prototype a race is on.
     const auto note_race_hud = [&] {
@@ -2093,7 +2093,7 @@ void NativeRenderer::RecordDraw(bool is_indexed, u32 index_offset, const Indirec
         std::abs(guest_vp.yscale) <= hud_scene.height * .5f &&
         IsDisplayAddress(targets.colors[0]->info.guest_address) && !RytyGt7NativeDlssMenu();
     if (scale_guest_display) {
-        auto& ui = UiHires::Get();
+        auto& ui = UiHires::DrawMapping(); // FEAT-SGT-079: per recorder thread
         ui.scale = float(hud_output.width) / hud_scene.width;
         ui.scale_y = float(hud_output.height) / hud_scene.height;
         ui.offset_x = ui.offset_y = 0.f;
@@ -2105,7 +2105,7 @@ void NativeRenderer::RecordDraw(bool is_indexed, u32 index_offset, const Indirec
         ui.widen_y_from = (hud_scene.height * hud_scene.height + 1079) / 1080;
         ui.widen_y_to = hud_scene.height;
     } else {
-        UiHires::Get().widen_x_from = 0;
+        UiHires::DrawMapping().widen_x_from = 0;
     }
     for (unsigned attempt = 0; b.region_writeback && !RegionPlanValid(*b.region_writeback) && attempt < 4; ++attempt) {
         b.Clear();
@@ -2513,7 +2513,7 @@ void NativeRenderer::RecordDraw(bool is_indexed, u32 index_offset, const Indirec
     // FIX-210: a target's pending pictures (from the targets it is made of, and from the larger
     // target it is a part of) go in before the draw, which counts as drawing its whole view.
     if (PartSyncOn()) {
-        const u64 copies_before = stats.source_copies;
+        const u64 copies_before = Ctx().source_copies; // FEAT-SGT-079: not the statistic
         const u64 sources_serial = Ctx().stream.resource_recording_serial; // DIAG-SGT-023
         for (size_t cb = 0; cb < targets.colors.size(); ++cb) {
             if (auto* color = const_cast<Native::ImageEntry*>(targets.colors[cb])) {
@@ -2522,7 +2522,7 @@ void NativeRenderer::RecordDraw(bool is_indexed, u32 index_offset, const Indirec
             }
         }
         resolve_recorded |= Ctx().stream.resource_recording_serial != sources_serial;
-        if (stats.source_copies != copies_before) {
+        if (Ctx().source_copies != copies_before) {
 #if !defined(NDEBUG)
             g_barrier_draw_rule = 4; // DIAG-GTS-451
 #endif
@@ -2551,7 +2551,9 @@ void NativeRenderer::RecordDraw(bool is_indexed, u32 index_offset, const Indirec
         }
         RingHold(const RingHold&) = delete;
         RingHold& operator=(const RingHold&) = delete;
-    } ring_hold{publish_once ? r.scheduler.CommandThreadRing() : nullptr};
+    } ring_hold{publish_once && !(r.liverpool->SecondQueueOn() && SecondOwnerHere()) // FEAT-SGT-079
+                    ? r.scheduler.CommandThreadRing()
+                    : nullptr};
     auto* parallel=FindParallelRuntime(this);
     const auto partition_mode=parallel && parallel->applied_mode.Enabled()?1u:0u;
     RecordPartitionEndGuard end_partition_guard{parallel?&parallel->record_partition[partition_mode][4]:nullptr};
@@ -3869,13 +3871,17 @@ void NativeRenderer::RecordDraw(bool is_indexed, u32 index_offset, const Indirec
                 feedback_aspects |= vk::ImageAspectFlagBits::eColor;
             }
         }
-        r.ctx->attachment_feedback_loop = feedback_aspects;
+        // FEAT-SGT-079: the draw's own (read again by bind_state), not the shared draw context's.
+        Ctx().feedback_loop = feedback_aspects;
+        const vk::ImageAspectFlags* const saved_feedback = Rasterizer::t_feedback_loop;
+        Rasterizer::t_feedback_loop = &Ctx().feedback_loop;
         r.UpdateViewportScissorState();
         hud_view_state(); // DLSS-GT7-001
         r.UpdateDepthStencilState();
         r.UpdatePrimitiveState(is_indexed, quad_triangles);
         r.UpdateRasterizationState(pipeline);
         r.UpdateColorBlendingState(pipeline);
+        Rasterizer::t_feedback_loop = saved_feedback;
         if (scale_composition) {
             auto viewports = s.dynamic.viewports;
             auto scissors = s.dynamic.scissors;
@@ -4177,7 +4183,10 @@ void NativeRenderer::RecordDraw(bool is_indexed, u32 index_offset, const Indirec
             r.UpdateDepthStencilState();
             r.UpdatePrimitiveState(is_indexed, quad_triangles);
             r.UpdateRasterizationState(pipeline);
+            const vk::ImageAspectFlags* const saved_feedback = Rasterizer::t_feedback_loop;
+            Rasterizer::t_feedback_loop = &Ctx().feedback_loop; // FEAT-SGT-079
             r.UpdateColorBlendingState(pipeline);
+            Rasterizer::t_feedback_loop = saved_feedback;
             s.dynamic.Commit(r.instance, CmdBuf{s.cmd});
             Rasterizer::t_dynamic_state = saved;
             RecordVertexIndex(*vi);

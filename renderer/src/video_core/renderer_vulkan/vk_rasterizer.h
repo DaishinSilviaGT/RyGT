@@ -433,6 +433,9 @@ private:
     /// NAT-101: the dynamic state the Update*State functions fill: the scheduler's, or a native
     /// command list's while native mode records into it.
     static inline thread_local DynamicState* t_dynamic_state = nullptr;
+    /// FEAT-SGT-079: the feedback-loop aspects of the native draw whose state is filled, set
+    /// with t_dynamic_state (the draw's own, not the shared draw context's).
+    static inline thread_local const vk::ImageAspectFlags* t_feedback_loop = nullptr;
     DynamicState& DynState() const {
         return t_dynamic_state ? *t_dynamic_state : scheduler.GetDynamicState();
     }

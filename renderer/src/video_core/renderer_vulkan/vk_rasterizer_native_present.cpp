@@ -313,55 +313,15 @@ void NativeRenderer::PublishOrdered(CommandRing* own, u64 start, u64 end,
         MergeRun(context, seq);
     }
     CommandRing* main_ring = r.scheduler.CommandThreadRing();
-    if (!order_table) {
-        order_table = std::make_unique<Scheduler::OrderedChunk[]>(OrderSize);
-        LOG_WARNING(Render_Vulkan, "FEAT-SGT-079: the command thread puts the chunks in order by "
-                                   "their number; the contexts publish them and write no order");
-        r.scheduler.before_command_thread_wait = [this] { CloseOrderedRun(2); };
-    }
+    PrepareOrderLocked();
     if (MergeFollowOn()) {
         using Follow = Scheduler::MergeFollow;
         Follow& f = merge_follow;
-        if (!f.stops) {
-            f.queue[0].table = std::make_unique<Follow::Entry[]>(Follow::Size);
-            f.queue[1].table = std::make_unique<Follow::Entry[]>(Follow::Size);
-            f.stops = std::make_unique<Follow::Stop[]>(Follow::Size);
-            if (ListMarksOn()) {
-                list_marks.table = std::make_unique<ListMarks::Entry[]>(ListMarks::Size);
-                f.stamps[1].signal = std::make_unique<std::atomic<u64>[]>(Follow::StampSize);
-                f.stamps[0].signal = std::make_unique<std::atomic<u64>[]>(Follow::StampSize);
-                r.scheduler.follow_stamps = &f;
-                LOG_WARNING(Render_Vulkan, "FEAT-SGT-079: free marks name each context's open lists; "
-                                           "the command thread notes the submit that carries each list");
-            }
-            LOG_WARNING(Render_Vulkan, "FEAT-SGT-079: the command thread makes the order from the "
-                                       "job numbers (two queues, one per context)");
-            // FEAT-SGT-079 (SHADGT_RECORDER_B_FOLLOW=1): set before the first run is recorded.
-            if (const char* env = std::getenv("SHADGT_RECORDER_B_FOLLOW"); env && env[0] == '1') {
-                f.strict = true;
-                LOG_WARNING(Render_Vulkan, "FEAT-SGT-079: the command thread follows the job numbers "
-                                           "and waits up to 50 ms for the next job's list");
-                if (LatePublishEvery() != 0) {
-                    LOG_WARNING(Render_Vulkan, "FEAT-SGT-079: one in {} of the second thread's hand-over lists "
-                                               "is published late (test){}", LatePublishEvery(),
-                                ListMarksOn() ? "; off: not with SHADGT_RECORDER_B_MARKS=2" : "");
-                }
-            }
-        }
         if (!order_run_open) {
-            main_ring->SetBeforeEmit(nullptr, nullptr);
-            while (merge_run - f.runs_done.load(std::memory_order_acquire) >= Follow::Size) {
-                std::this_thread::yield();
-            }
-            const u64 run = merge_run;
-            f.stops[run & (Follow::Size - 1)].set.store(0, std::memory_order_release);
-            main_ring->RecordControl([this, run](Scheduler& scheduler) {
-                scheduler.ReplayMerged(merge_follow, run);
-            });
-            order_run_open = true;
-            ++order_runs;
-            main_ring->SetBeforeEmit([](void* self) { static_cast<NativeRenderer*>(self)->CloseOrderedRun(1); },
-                                     this);
+            // FEAT-SGT-079: the second owner's thread finds no run open (one was opened at the
+            // first owner's hand-over, and closed since): it still opens one, counted.
+            if (AmdGpu::Liverpool::OnSecondRecorder()) ++second_run_opens;
+            OpenMergedRunLocked();
         }
         const u32 context = own == b_ring.get() ? 1 : 0;
         const u64 first = s ? (s->job_first != 0 ? s->job_first : s->job_last) : 0;
@@ -445,6 +405,73 @@ void NativeRenderer::PublishOrdered(CommandRing* own, u64 start, u64 end,
     chunk.state.store(1, std::memory_order_release);
     ++order_next;
     ++order_published;
+}
+
+void NativeRenderer::PrepareOrderLocked() {
+    if (!order_table) {
+        order_table = std::make_unique<Scheduler::OrderedChunk[]>(OrderSize);
+        LOG_WARNING(Render_Vulkan, "FEAT-SGT-079: the command thread puts the chunks in order by "
+                                   "their number; the contexts publish them and write no order");
+        r.scheduler.before_command_thread_wait = [this] { CloseOrderedRun(2); };
+    }
+    if (MergeFollowOn()) {
+        using Follow = Scheduler::MergeFollow;
+        Follow& f = merge_follow;
+        if (!f.stops) {
+            f.queue[0].table = std::make_unique<Follow::Entry[]>(Follow::Size);
+            f.queue[1].table = std::make_unique<Follow::Entry[]>(Follow::Size);
+            f.stops = std::make_unique<Follow::Stop[]>(Follow::Size);
+            if (ListMarksOn()) {
+                list_marks.table = std::make_unique<ListMarks::Entry[]>(ListMarks::Size);
+                f.stamps[1].signal = std::make_unique<std::atomic<u64>[]>(Follow::StampSize);
+                f.stamps[0].signal = std::make_unique<std::atomic<u64>[]>(Follow::StampSize);
+                r.scheduler.follow_stamps = &f;
+                LOG_WARNING(Render_Vulkan, "FEAT-SGT-079: free marks name each context's open lists; "
+                                           "the command thread notes the submit that carries each list");
+            }
+            LOG_WARNING(Render_Vulkan, "FEAT-SGT-079: the command thread makes the order from the "
+                                       "job numbers (two queues, one per context)");
+            // FEAT-SGT-079 (SHADGT_RECORDER_B_FOLLOW=1): set before the first run is recorded.
+            if (const char* env = std::getenv("SHADGT_RECORDER_B_FOLLOW"); env && env[0] == '1') {
+                f.strict = true;
+                LOG_WARNING(Render_Vulkan, "FEAT-SGT-079: the command thread follows the job numbers "
+                                           "and waits up to 50 ms for the next job's list");
+                if (LatePublishEvery() != 0) {
+                    LOG_WARNING(Render_Vulkan, "FEAT-SGT-079: one in {} of the second thread's hand-over lists "
+                                               "is published late (test){}", LatePublishEvery(),
+                                ListMarksOn() ? "; off: not with SHADGT_RECORDER_B_MARKS=2" : "");
+                }
+            }
+        }
+    }
+}
+
+void NativeRenderer::OpenMergedRunLocked() {
+    using Follow = Scheduler::MergeFollow;
+    Follow& f = merge_follow;
+    CommandRing* main_ring = r.scheduler.CommandThreadRing();
+    main_ring->SetBeforeEmit(nullptr, nullptr);
+    while (merge_run - f.runs_done.load(std::memory_order_acquire) >= Follow::Size) {
+        std::this_thread::yield();
+    }
+    const u64 run = merge_run;
+    f.stops[run & (Follow::Size - 1)].set.store(0, std::memory_order_release);
+    main_ring->RecordControl([this, run](Scheduler& scheduler) {
+        scheduler.ReplayMerged(merge_follow, run);
+    });
+    order_run_open = true;
+    ++order_runs;
+    main_ring->SetBeforeEmit([](void* self) { static_cast<NativeRenderer*>(self)->CloseOrderedRun(1); },
+                             this);
+}
+
+void NativeRenderer::OpenRunForSecond() {
+    // FEAT-SGT-079 (SHADGT_RECORDER_B_QUEUE=1): the first owner, at its hand-over, opens the run
+    // the second owner's lists go into, so the second thread writes nothing on the main ring.
+    std::scoped_lock lock{order_mutex};
+    if (order_shutdown || !r.scheduler.CommandThreadRing()) return;
+    PrepareOrderLocked();
+    if (!order_run_open) OpenMergedRunLocked();
 }
 
 void NativeRenderer::PushMerged(u32 context, CommandRing* own, u64 start, u64 end,

@@ -739,6 +739,9 @@ u64 Scheduler::SubmitExecution(SubmitInfo& info) {
     AmdGpu::RecorderParts::Scope part{AmdGpu::RecorderParts::Part::Submits}; // DIAG-GT7-005
     // PERF-084: the queue lock is taken only around queue calls (the submit callback's sparse
     // binds take it themselves), so the command thread can submit while the recorder works.
+    if (submit_watch) [[unlikely]] {
+        submit_watch(); // FEAT-SGT-079 (count only)
+    }
     const u64 signal_value = work_semaphore.NextTick();
     const ScopedSubmitSignal submit_signal_scope{signal_value};
 

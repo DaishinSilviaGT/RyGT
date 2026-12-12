@@ -287,6 +287,25 @@ bool Rasterizer::SecondContextCurrent() const {
 }
 
 void NativeRenderer::LeaveToOwner(bool second) {
+    // FEAT-SGT-079 (SHADGT_RECORDER_B_QUEUE=1): the first owner's own leave item, on its thread.
+    const bool queue_leave = second && RecorderBMode() != 0 && r.liverpool->SecondQueueOn();
+    if (queue_leave) {
+        if (!b_record_context && RecorderBOn() && !ParallelRecordingRequested() &&
+            !SnapshotLease::Requested()) {
+            MakeSecondContext();
+        }
+        if (!second_watches_set) {
+            second_watches_set = true;
+            static const bool locks_line = [] {
+                const char* env = std::getenv("SHADGT_RECORDER_B_LOCKS");
+                return env && env[0] == '1';
+            }();
+            if (CommandRing* main_ring = r.scheduler.CommandThreadRing(); main_ring && locks_line) {
+                main_ring->SetEmitWatch(&CountSecondEmit);
+                r.scheduler.submit_watch = &CountSecondSubmit;
+            }
+        }
+    }
     RecordContext* want = second ? b_record_context.get() : &main_record_context;
     if (!want || want == current_context || RecorderBMode() == 0) {
         return; // the second context is made by the deal, at its first draw
@@ -296,6 +315,37 @@ void NativeRenderer::LeaveToOwner(bool second) {
     } else {
         ++own_refused;
     }
+    // The second owner's lists go into a run this thread opened: it writes no run of its own.
+    if (queue_leave && MergeFollowOn() && current_context == b_record_context.get()) {
+        static const bool downstream = [] {
+            const char* env = std::getenv("SHADGT_RECORDER_B_RING");
+            return env && env[0] == '3';
+        }();
+        if (downstream) OpenRunForSecond();
+    }
+}
+
+bool NativeRenderer::SecondOwnerHere() const {
+    return AmdGpu::Liverpool::OnSecondRecorder() && r.liverpool->SecondQueueOn();
+}
+
+void NativeRenderer::CountSecondEmit() {
+    if (AmdGpu::Liverpool::OnSecondRecorder()) second_main_emits.fetch_add(1, std::memory_order_relaxed);
+}
+
+void NativeRenderer::CountSecondSubmit() {
+    if (AmdGpu::Liverpool::OnSecondRecorder()) second_main_submits.fetch_add(1, std::memory_order_relaxed);
+}
+
+void NativeRenderer::MakeSecondContext() {
+    std::scoped_lock lock{mutex};
+    if (b_record_context) return;
+    const u32 chunk = RecorderBChunk();
+    b_record_context = std::make_unique<RecordContext>();
+    LOG_WARNING(Render_Vulkan, "FEAT-SGT-079: {} are recorded in a second context{}",
+                chunk != 0 ? fmt::format("chunks of {} draws inside passes", chunk)
+                           : std::string{"runs of passes"},
+                RecorderBOwnRing() ? ", through its own command ring" : "");
 }
 
 bool NativeRenderer::LeaveContext(RecordContext& want, u32 place) {
@@ -323,7 +373,10 @@ bool NativeRenderer::LeaveContext(RecordContext& want, u32 place) {
         Splice();
         order_place = 0;
         if (const u32 feed_min = FeedGpuMin(); feed_min != 0 && b_deal.unfed >= feed_min) {
-            const u64 tick = r.scheduler.CurrentTick();
+            // FEAT-SGT-079: not by the second owner, which does not submit: `unfed` stays, and
+            // the first owner's next hand-over feeds the GPU by the same rule.
+            const u64 tick = SecondOwnerHere() ? (second_feeds_left.fetch_add(1, std::memory_order_relaxed), 0)
+                                               : r.scheduler.CurrentTick();
             if (tick > 1 && r.scheduler.IsFree(tick - 1)) {
                 r.scheduler.Flush();
                 b_deal.unfed = 0;
@@ -364,6 +417,19 @@ bool NativeRenderer::LeaveContext(RecordContext& want, u32 place) {
                                 take(stop_site_requests[4]), take(stop_site_requests[5]),
                                 take(stop_site_requests[6]), take(stop_site_requests[7]),
                                 take(stop_yields));
+                }
+                if (r.liverpool->SecondQueueOn()) {
+                    u64 opens = 0;
+                    {
+                        std::scoped_lock order_lock{order_mutex};
+                        opens = std::exchange(second_run_opens, 0);
+                    }
+                    LOG_WARNING(Render_Vulkan,
+                                "FEAT-SGT-079 main ring in 10 s: emits by the second thread {}, submits by "
+                                "the second thread {}; runs the second thread still opened {}; submits it "
+                                "left to the first owner {}, GPU feeds {}",
+                                take(second_main_emits), take(second_main_submits), opens,
+                                take(second_flushes_left), take(second_feeds_left));
                 }
             }
             locks_reported = now;
@@ -639,11 +705,7 @@ void NativeRenderer::RecorderBDeal(bool dispatch, const AmdGpu::Regs& regs) {
         }
         if (second) {
             if (!b_record_context) {
-                b_record_context = std::make_unique<RecordContext>();
-                LOG_WARNING(Render_Vulkan, "FEAT-SGT-079: {} are recorded in a second context{}",
-                            chunk != 0 ? fmt::format("chunks of {} draws inside passes", chunk)
-                                       : std::string{"runs of passes"},
-                            RecorderBOwnRing() ? ", through its own command ring" : "");
+                MakeSecondContext();
             }
             want = b_record_context.get();
         }

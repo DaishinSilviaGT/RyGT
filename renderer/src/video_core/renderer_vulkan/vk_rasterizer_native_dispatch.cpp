@@ -668,7 +668,7 @@ void NativeRenderer::DispatchDirect() {
         r.FrameDumpDispatch(pipeline->GetStage(Shader::SwStage::Compute), cs_program,
                             false); // NAT-118
     }
-    UiHires::Get().scale = 0.f;
+    UiHires::DrawMapping().scale = 0.f;
     SyncUiReads(pipeline->GetStages());
     Stream& s = Begin();
     const u64 work_before = s.resource_recording_serial;
@@ -1129,7 +1129,7 @@ void NativeRenderer::DispatchIndirect(VAddr address, u32 offset, u32 size) {
         r.FrameDumpDispatch(pipeline->GetStage(Shader::SwStage::Compute),
                             r.liverpool->DrawCsRegs(), true); // NAT-118
     }
-    UiHires::Get().scale = 0.f;
+    UiHires::DrawMapping().scale = 0.f;
     SyncUiReads(pipeline->GetStages());
     Stream& s = Begin();
     auto args = GuestBuffer(address + offset, std::max<u32>(size, 12), false);

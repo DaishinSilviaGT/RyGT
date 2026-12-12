@@ -796,6 +796,14 @@ void NativeRenderer::ChunkFlushCheck() {
     // Long lists are run and submitted as they grow, so the GPU starts on them (as the old
     // path's SubmitChunkIfNeeded does).
     if (Ctx().stream.commands >= SpliceAfter) {
+        if (r.liverpool->SecondQueueOn() && SecondOwnerHere()) {
+            // FEAT-SGT-079: the second owner does not submit: its list goes with the next
+            // submit, and the first owner's next hand-over feeds the GPU (`unfed`).
+            b_deal.unfed += u32(Ctx().stream.commands);
+            Splice();
+            second_flushes_left.fetch_add(1, std::memory_order_relaxed);
+            return;
+        }
         Splice();
         r.scheduler.Flush();
         return;
@@ -820,6 +828,11 @@ void NativeRenderer::ChunkFlushCheck() {
     }
     const u64 tick = r.scheduler.CurrentTick();
     if (tick > 1 && r.scheduler.IsFree(tick - 1)) {
+        if (r.liverpool->SecondQueueOn() && SecondOwnerHere()) {
+            // FEAT-SGT-079: left to the first owner's next hand-over, by the same rule.
+            second_feeds_left.fetch_add(1, std::memory_order_relaxed);
+            return;
+        }
         Splice();
         r.scheduler.Flush();
     }

@@ -254,6 +254,9 @@ private:
             const BeforeEmitFn fn = std::exchange(before_emit, nullptr);
             fn(before_emit_context);
         }
+        if (emit_watch) [[unlikely]] { // FEAT-SGT-079 (SHADGT_RECORDER_B_LOCKS=1): counted only
+            emit_watch();
+        }
         const size_t reserve = sizeof(Header) + sizeof(F) + extra_bytes + 32;
         u8* const base = Reserve(reserve);
         u8* const fn_at = base + sizeof(Header);
@@ -274,7 +277,15 @@ public:
         before_emit_context = context;
     }
 
+    /// FEAT-SGT-079 (count only): called before every command recorded into this ring; set
+    /// once, by the thread that records into it, before the second recorder thread records.
+    using EmitWatchFn = void (*)();
+    void SetEmitWatch(EmitWatchFn fn) noexcept {
+        emit_watch = fn;
+    }
+
 private:
+    EmitWatchFn emit_watch = nullptr;
     BeforeEmitFn before_emit = nullptr;
     void* before_emit_context = nullptr;
 

@@ -133,8 +133,8 @@ void NativeRenderer::ProbeDraw(const Targets& targets, const AmdGpu::Regs& regs)
     }
     std::array<u32, 2> vertex_lengths{};
     std::string vertex_recorded;
-    for (u32 i = 0; i < probe_vertices.size(); ++i) {
-        const auto& pv = probe_vertices[i];
+    for (u32 i = 0; i < Ctx().probe_vertices.size(); ++i) {
+        const auto& pv = Ctx().probe_vertices[i];
         Ctx().stream.cmd.copyBuffer(pv.buffer, vk::Buffer{Handle<VkBuffer_T>(buffer->NativeHandle())},
                               vk::BufferCopy{.srcOffset = pv.offset,
                                              .dstOffset = block * 2 + 1024 + 4096 + 512 * i,

@@ -704,6 +704,7 @@ void NativeRenderer::CheckAndRefreshSources(Native::ImageEntry& texture) {
         ProbeRefresh(texture, what); // DIAG-179 (diagnosis)
     }
     NATIVE_DIAGNOSTIC(stats.source_copies += picks.size());
+    NATIVE_DIAGNOSTIC(Ctx().source_copies += picks.size()); // FEAT-SGT-079: as the statistic
     ++s.commands;
 }
 
@@ -955,6 +956,7 @@ void NativeRenderer::SyncPartFromWholes(Native::ImageEntry& part, const DrawnRan
             }
         }
         stats.source_copies += runs.size();
+        Ctx().source_copies += runs.size(); // FEAT-SGT-079
         ++s.commands;
         static std::atomic<u32> logged{};
         if (logged++ < 8 || SeqTraced(&part)) {

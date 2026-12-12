@@ -149,7 +149,7 @@ void NativeRenderer::SyncUiRange(VAddr address, u64 size, bool keep) {
 
 bool NativeRenderer::PrepareUiTarget(Targets& targets, const GraphicsPipeline& pipeline) {
     auto& state = UiHires::Get();
-    state.scale = 0.f;
+    UiHires::DrawMapping().scale = 0.f; // FEAT-SGT-079: per recorder thread
     hud_spread = false;
     menu_ui = false;
     const bool ui_layer = pipeline.GetGraphicsKey().color_buffers[0].hdr_ui_layer;
@@ -241,7 +241,7 @@ bool NativeRenderer::PrepareUiTarget(Targets& targets, const GraphicsPipeline& p
         targets.state.height = proxy.size.height;
         proxy.ui_used |= ui_layer;
         UiHires::MarkStale(proxy, true);
-        UiHires::SetMapping(state, proxy, full); // WIDE-001: the HUD in the 16:9 middle
+        UiHires::SetMapping(proxy, full); // WIDE-001: the HUD in the 16:9 middle
         // WIDE-008: while the race camera runs (driving, paused, in the pits) the HUD's side
         // elements go to the screen's edges; what is in the middle stays. The screens before
         // the start and the results keep their layout.

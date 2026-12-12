@@ -1974,6 +1974,7 @@ void NativeRenderer::PushBindings(const Pipeline& pipeline, vk::PipelineBindPoin
     const bool in_slot = &b >= c.binding_slots.data() &&
                          &b < c.binding_slots.data() + c.binding_slots.size();
     // A prepared draw's bindings live in it, kept until its jobs have run (FreePrepared).
+    PreparedDraw* const binding_prepared = Ctx().binding_prepared; // FEAT-SGT-079
     const bool in_prepared = binding_prepared && &b == &binding_prepared->bindings;
     if (binder && (in_slot || in_prepared) && !parallel_binding_capture && s.cmd.Ring()) {
         const u64 from = OT::Enabled() ? OT::Ticks() : 0;
