@@ -158,6 +158,11 @@ public:
     static u32 JobWhere() noexcept {
         return t_job_where;
     }
+    /// FEAT-SGT-079 (SHADGT_RECORDER_B_QUEUE): whether the calling thread runs a leave or end item,
+    /// which carries the number of the job it goes before but is not part of that job.
+    static bool JobItem() noexcept {
+        return t_job_item;
+    }
     /// FEAT-SGT-079: a thread that records a job for the recorder takes the job's number.
     static void SetJobNumber(u64 number, u64 info = 0) noexcept {
         t_job_number = number;
@@ -400,6 +405,7 @@ private:
     std::function<void()> before_work;
     std::atomic<bool> before_work_on{false};
     static inline thread_local u32 t_job_where = 3;
+    static inline thread_local bool t_job_item = false; // FEAT-SGT-079
     static inline thread_local u64 t_job_info = 0;
     static inline thread_local u32 push_work = 0;
     static constexpr u64 JobInfoSize = 1 << 16;

@@ -319,6 +319,7 @@ void NativeRenderer::OnUnmap(VAddr address, u64 size) {
     mapping_waiters.fetch_add(1, std::memory_order_acq_rel); // PERF-GTS-368
     std::scoped_lock lock{mutex};
     mapping_waiters.fetch_sub(1, std::memory_order_acq_rel);
+    VersionSourceScope version_source{*this, VersionSource::Mapping}; // FEAT-SGT-079
     trace.Next(4);
     CancelLinearDownloads(address, size);
     if (FaultAheadEnabled() && size != 0) {
@@ -380,6 +381,7 @@ void NativeRenderer::OnNewMapping(VAddr address, u64 size) {
     mapping_waiters.fetch_add(1, std::memory_order_acq_rel); // PERF-GTS-368
     std::scoped_lock lock{mutex};
     mapping_waiters.fetch_sub(1, std::memory_order_acq_rel);
+    VersionSourceScope version_source{*this, VersionSource::Mapping}; // FEAT-SGT-079
     CancelLinearDownloads(address, size);
     std::optional<std::vector<Native::MappingRefreshRange>> plan;
     std::unordered_set<VAddr> prepared_pages;

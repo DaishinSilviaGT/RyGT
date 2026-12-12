@@ -504,6 +504,12 @@ public:
     bool SecondQueueOn() const {
         return second_queue;
     }
+    /// FEAT-SGT-079: whether a second recorder thread runs (SHADGT_RECORDER_B_TAG=3).
+    bool HasSecondRecorder() const {
+        return second_recorder != nullptr;
+    }
+    /// FEAT-SGT-079: whether jobs go through the draw pipe (and so carry job numbers).
+    static bool DrawPipeWanted();
 
 private:
     std::unique_ptr<DrawPipe> draw_pipe;

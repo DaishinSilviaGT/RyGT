@@ -239,6 +239,125 @@ u64 NativeRenderer::SubVersion(Native::ImageEntry& entry, u32 mip, u32 layer) {
     return entry.sub_versions[at];
 }
 
+u8 NativeRenderer::VersionsRequested() {
+    const char* env = std::getenv("SHADGT_RECORDER_B_VERSIONS"); // FEAT-SGT-079
+    return env && (env[0] == '1' || env[0] == '2') ? u8(env[0] - '0') : u8{0};
+}
+
+u64 NativeRenderer::JobWriteVersion(u32 site, u64 clock) {
+    // FEAT-SGT-079: a version from the job the calling thread records, which it makes alone; the
+    // clock's order (who got here first) is checked against it. Both callers (WrittenSubresources,
+    // GpuWrote) are reached from works and FindDisplay that hold `mutex`.
+    using Pipe = AmdGpu::DrawPipe;
+    if (!versions_checked) {
+        versions_checked = true;
+        // Without the draw pipe no work has a job number (versions with no job saturate at 65535).
+        // A second recorder without its own queue records one job on two threads (the hand-over
+        // lends the job), each counting its own versions from 0.
+        const char* why = !AmdGpu::Liverpool::DrawPipeWanted() ? "the draw pipe is off"
+                          : r.liverpool && r.liverpool->HasSecondRecorder() &&
+                                  !r.liverpool->SecondQueueOn()
+                              ? "a second recorder runs without its own queue (SHADGT_RECORDER_B_QUEUE=1)"
+                              : nullptr;
+        if (why) {
+            versions_mode = 0;
+            LOG_WARNING(Render_Vulkan, "FEAT-SGT-079: SHADGT_RECORDER_B_VERSIONS is off: {}", why);
+            return clock;
+        }
+        LOG_WARNING(Render_Vulkan, "FEAT-SGT-079: write versions from job numbers ({}); 10 s versions "
+                                   "line", versions_mode == 2 ? "in use" : "checked only");
+    }
+    auto& c = version_check;
+    // A leave or end item carries the number of the job after it: it counts as work with no job.
+    const u64 job = Pipe::JobItem() ? 0 : Pipe::JobNumber();
+    u64 version;
+    bool overflow = false;
+    if (job != 0) {
+        // The n-th version this thread handed out for this job; one job runs on one thread.
+        static thread_local u64 t_job = 0;
+        static thread_local u64 t_sub = 0;
+        if (t_job != job) {
+            t_job = job;
+            t_sub = 0;
+        }
+        u64 sub = t_sub;
+        if (sub > VersionSubMask) {
+            sub = VersionSubMask;
+            overflow = true;
+        } else {
+            ++t_sub;
+        }
+        u64 number = job;
+        if (number > (~u64{0} >> VersionSubBits)) {
+            number = ~u64{0} >> VersionSubBits;
+            overflow = true;
+        }
+        version = (number << VersionSubBits) | sub;
+    } else {
+        // No job (present, map changes, the idle hook, urgent work, leave and end items, other
+        // threads): just after the newest version, never into the next job's.
+        const u64 newest = c.newest.load(std::memory_order_relaxed);
+        version = newest + 1;
+        if ((version & VersionSubMask) == 0) {
+            version = newest;
+            overflow = true;
+        }
+        u32 source = 3;
+        if (t_version_source == VersionSource::Present) {
+            source = 0;
+        } else if (t_version_source == VersionSource::Mapping) {
+            source = 1;
+        } else if (Pipe::JobWhere() == 1 && !Pipe::JobItem()) {
+            source = 2;
+        }
+        c.no_job[source].fetch_add(1, std::memory_order_relaxed);
+    }
+    c.handed.fetch_add(1, std::memory_order_relaxed);
+    if (overflow) {
+        c.overflow.fetch_add(1, std::memory_order_relaxed);
+    }
+    // The clock always goes up: a job version not above every earlier one disagrees with it.
+    u64 newest = c.newest.load(std::memory_order_relaxed);
+    while (newest < version &&
+           !c.newest.compare_exchange_weak(newest, version, std::memory_order_relaxed)) {
+    }
+    if (version <= newest) {
+        (version < newest ? c.behind : c.equal).fetch_add(1, std::memory_order_relaxed);
+        if (c.logged.fetch_add(1, std::memory_order_relaxed) < 16) {
+            LOG_WARNING(Render_Vulkan, "FEAT-SGT-079 versions: {} at {} job {} version {}:{} after "
+                        "{}:{} (clock {}, where {}, item {}, on the second thread {})",
+                        version < newest ? "out of job order" : "equal",
+                        site == 0 ? "a picture write" : "a memory write", job,
+                        version >> VersionSubBits, version & VersionSubMask,
+                        newest >> VersionSubBits, newest & VersionSubMask, clock, Pipe::JobWhere(),
+                        Pipe::JobItem(), AmdGpu::Liverpool::OnSecondRecorder());
+        }
+    }
+    return versions_mode == 2 ? version : clock;
+}
+
+void NativeRenderer::ReportVersions() {
+    // FEAT-SGT-079 (SHADGT_RECORDER_B_VERSIONS): every 10 s.
+    const auto now = std::chrono::steady_clock::now();
+    if (now - versions_reported < std::chrono::seconds{10}) {
+        return;
+    }
+    versions_reported = now; // the first line covers everything since start
+    auto& c = version_check;
+    const auto take = [](std::atomic<u64>& v) { return v.exchange(0, std::memory_order_relaxed); };
+    const u64 handed = take(c.handed), behind = take(c.behind), equal = take(c.equal);
+    const u64 overflow = take(c.overflow);
+    std::array<u64, 4> no_job{};
+    for (u32 i = 0; i < 4; ++i) {
+        no_job[i] = take(c.no_job[i]);
+    }
+    LOG_WARNING(Render_Vulkan,
+                "FEAT-SGT-079 versions in 10 s: handed out {}, out of job order {}, equal {}, with no "
+                "job number {} (present {}, mapping {}, idle {}, other {}), sub-index overflow {}",
+                handed, behind, equal, no_job[0] + no_job[1] + no_job[2] + no_job[3], no_job[0],
+                no_job[1], no_job[2], no_job[3], overflow);
+}
+
 void NativeRenderer::WrittenSubresources(const Native::ImageEntry* entry, u64 at,
                                          const DrawnRange* range) {
     if (!entry) {
@@ -251,7 +370,7 @@ void NativeRenderer::WrittenSubresources(const Native::ImageEntry* entry, u64 at
     const bool first_write = watched && written->write_version.load(std::memory_order_relaxed) == 0;
 #endif
     const u64 previous = written->write_version.load(std::memory_order_relaxed);
-    const u64 version = at != 0 ? at : ++write_clock;
+    const u64 version = at != 0 ? at : NextWriteVersion(0); // FEAT-SGT-079
     // FIX-SGT-072: if a volume fill ran out of memory and a draw has since written the
     // image, retrying the older prefix would overwrite the new draw.
     if (written->rewrite == Native::ImageEntry::Rewrite::Clear &&

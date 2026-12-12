@@ -88,7 +88,7 @@ static std::optional<u64> SameTexelKey(const Shader::Info& cs,
 
 void NativeRenderer::GpuWrote(VAddr address, u64 size, const std::array<u32, 2>* pattern,
                               bool exact) {
-    const u64 clock = ++write_clock; // NAT-148: when the memory was rewritten
+    const u64 clock = NextWriteVersion(1); // NAT-148: when the memory was rewritten
     // A private region can contain GPU-only bytes that a CPU partial write must merge.
     // Remember only a complete directly imported range with no overlapping region.
     bool guest_authoritative = false;

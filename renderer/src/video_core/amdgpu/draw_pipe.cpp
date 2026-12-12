@@ -428,7 +428,9 @@ void DrawPipe::RunSecond() {
                 number &= NumberMask;
                 t_job_number = number;
                 t_job_info = number ? JobInfoOf(number) : 0;
+                t_job_item = true;
                 split_hooks.leave(1);
+                t_job_item = false;
                 t_job_number = 0;
                 t_job_info = 0;
                 ++b_ended_local;
@@ -942,7 +944,9 @@ void DrawPipe::Run(std::stop_token stop) {
                     WaitTurn(0, number);
                     t_job_number = number;
                     t_job_info = JobInfoOf(number);
+                    t_job_item = true;
                     split_hooks.leave(0);
+                    t_job_item = false;
                     t_job_number = 0;
                     t_job_info = 0;
                     ++a_left_local;

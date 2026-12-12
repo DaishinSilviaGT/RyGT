@@ -444,6 +444,10 @@ static bool DrawPipeRequested() {
     return requested;
 }
 
+bool Liverpool::DrawPipeWanted() {
+    return DrawPipeRequested();
+}
+
 void Liverpool::SecondRecorder::Run(Common::UniqueFunction<void>& job) {
     work = &job;
     state.store(1, std::memory_order_release);

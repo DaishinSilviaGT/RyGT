@@ -2799,6 +2799,50 @@ private:
     u64 write_clock = 0;
     std::unordered_map<const Native::ImageEntry*, std::unordered_map<u32, u64>> held_versions;
 
+    /// FEAT-SGT-079 (SHADGT_RECORDER_B_VERSIONS): write versions from the game-command thread's
+    /// job numbers, which any recorder can make alone: job << VersionSubBits | the n-th version
+    /// that job's thread handed out. Work with no job goes just after the newest version. Mode 0
+    /// off, 1 the clock is used and the job order checked beside it, 2 the job versions are used
+    /// (the clock still runs for the check).
+    static constexpr u32 VersionSubBits = 16;
+    static constexpr u64 VersionSubMask = (u64{1} << VersionSubBits) - 1;
+    static u8 VersionsRequested();
+    u8 versions_mode = VersionsRequested();
+    bool versions_checked = false;
+    enum class VersionSource : u8 { None, Present, Mapping };
+    static inline thread_local VersionSource t_version_source = VersionSource::None;
+    struct VersionSourceScope {
+        VersionSourceScope(const NativeRenderer& n, VersionSource source) {
+            if (n.versions_mode != 0) {
+                t_version_source = source;
+                set = true;
+            }
+        }
+        ~VersionSourceScope() {
+            if (set) {
+                t_version_source = VersionSource::None;
+            }
+        }
+        bool set = false;
+    };
+    struct VersionCheck {
+        std::atomic<u64> newest{0}; ///< the newest job version handed out
+        std::atomic<u64> handed{0}, behind{0}, equal{0}, overflow{0};
+        std::array<std::atomic<u64>, 4> no_job{}; ///< present, mapping, idle hook, other
+        std::atomic<u32> logged{0};
+    } version_check;
+    std::chrono::steady_clock::time_point versions_reported{};
+    /// A new write version (`site`: 0 a picture written, 1 a GPU write to memory).
+    u64 NextWriteVersion(u32 site) {
+        const u64 clock = ++write_clock;
+        if (versions_mode == 0) [[likely]] {
+            return clock;
+        }
+        return JobWriteVersion(site, clock);
+    }
+    u64 JobWriteVersion(u32 site, u64 clock);
+    void ReportVersions();
+
     /// NAT-105: the pages native textures watch (each watched once in the page manager, which
     /// counts at most 255 watchers a page; many textures share pages).
     PageWatchTracker page_watches;

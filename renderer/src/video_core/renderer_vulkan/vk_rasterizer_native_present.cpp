@@ -1150,6 +1150,7 @@ std::optional<NativeRenderer::Display> NativeRenderer::FindDisplay(const VideoCo
                                                                    vk::Extent2D output_size) {
     Native::OrderedTiming::Scope ordered_timing{Native::OrderedTiming::FindDisplay}; // DIAG-SGT-023
     std::scoped_lock lock{mutex};
+    VersionSourceScope version_source{*this, VersionSource::Present}; // FEAT-SGT-079
     CollectTemporalPictures(r.scheduler.GetWorkSemaphore()->KnownGpuTick());
     (void)A82CaptureAfterRace(); // Observe race even when target shader does not run.
     if (InPlaceSampled()) {
