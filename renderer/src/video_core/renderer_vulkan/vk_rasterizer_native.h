@@ -2141,7 +2141,22 @@ private:
     RecordContext main_record_context;
     /// FEAT-SGT-079: the context the recorder records into (changed only under `mutex`, by the
     /// thread that records). Ctx() reads through it: one more load than the plain member was.
-    RecordContext* current_context = &main_record_context;
+    /// FEAT-SGT-079: which owner's context holds the turn. One word for every thread.
+    std::atomic<RecordContext*> current_context{&main_record_context};
+    /// FEAT-SGT-079 (SHADGT_RECORDER_B_CTX=1, with _TAG=3 and _OWN_LISTS=1): the context THIS
+    /// thread records into, set by the two recorder threads at each work's deal. Unset on every
+    /// other thread, which reads the turn as before. Counted wherever it differs from the turn.
+    static inline thread_local RecordContext* t_ctx = nullptr;
+    static bool PerThreadCtxOn();
+    std::array<std::atomic<u64>, 4> ctx_differs{}; ///< at the deal, a list's start, a list's end, a job stamp
+    std::atomic<u64> ctx_sets{0};
+    std::chrono::steady_clock::time_point ctx_reported{};
+    void CtxCheck(u32 site) {
+        if (RecordContext* mine = t_ctx;
+            mine && mine != current_context.load(std::memory_order_relaxed)) {
+            ctx_differs[site].fetch_add(1, std::memory_order_relaxed);
+        }
+    }
     /// FEAT-SGT-079 (SHADGT_RECORDER_B): a second context (streams, lists, bindings scratch,
     /// memos), made at its first use. On the recorder thread for now: runs of passes are dealt
     /// to it and each hand-over splices the open list, so lists run in recording order.
@@ -2170,7 +2185,9 @@ private:
     u64 order_runs = 0, order_published = 0, order_full = 0;
     void PublishOrdered(CommandRing* own, u64 start, u64 end, const vk::CommandBuffer* list,
                         const Stream* s);
-    void CloseOrderedRun();
+    /// trigger: 1 an entry on the main ring, 2 a thread about to wait for the command thread,
+    /// 3 the recorder idle, 0 anything else.
+    void CloseOrderedRun(u32 trigger = 0);
     /// FEAT-SGT-079 (SHADGT_RECORDER_B_NUMBERS=1, count only): the job numbers of the command
     /// thread (every job it queues has one) against the order the lists are published in. A
     /// list carries the numbers of the first and last job that recorded into it. Nothing
@@ -2374,7 +2391,7 @@ private:
         }
         MarkCheck& k = marks;
         k.made[site].fetch_add(1, std::memory_order_relaxed);
-        const u32 context = current_context != &main_record_context;
+        const u32 context = ContextIndex();
         if (Ctx().stream.list) {
             std::atomic<u64>& low = k.low[context][site];
             u64 seen = low.load(std::memory_order_relaxed);
@@ -2420,6 +2437,28 @@ private:
     u64 ListMark(u64 tick);
     bool MarkFree(u64 mark, u64 done);
     void NoteMarksSubmit();
+    /// FEAT-SGT-079 (SHADGT_RECORDER_B_SUBMITS=1, counted only): where a run of lists ends. The
+    /// closing context's side is what it has published (exact). The other context's side is
+    /// derived from the job numbers - its lists that begin before the closer's position, ready
+    /// when its mark covers the jobs queued before that position - and compared with what is
+    /// really used: the lists it had published when the run was closed.
+    static bool SubmitPositionsOn() {
+        static const bool on = [] {
+            const char* env = std::getenv("SHADGT_RECORDER_B_SUBMITS");
+            return env && env[0] == '1' && MergeFollowOn();
+        }();
+        return on;
+    }
+    struct SubmitCheck {
+        std::array<std::atomic<u64>, 4> trigger{}; ///< inside a submit, other main-ring entry, before a wait, idle or other
+        std::array<std::atomic<u64>, 5> kind{};    ///< first owner's job, second's, recorder with no job, another thread, command thread
+        std::array<std::atomic<u64>, 4> result{};  ///< same, a list from after the position, the owner not there yet, no number
+        // under `mutex` (Splice)
+        std::array<std::pair<size_t, u64>, 4> threads{};
+        u64 threads_more = 0;
+    };
+    SubmitCheck submit_check;
+    void NoteClosePosition(u32 trigger, u64 head0, u64 head1);
     /// FEAT-SGT-079: runs an ended list in the command order; one recorded through the second
     /// context's ring has that ring replayed up to here first.
     void ExecuteList(const CmdBuf& list, const Stream* s = nullptr);
@@ -2441,7 +2480,7 @@ private:
     /// producer, and its placeholders replay in its jobs' order from its context's lists.
     std::array<std::unique_ptr<Native::RecorderBinder<BindJob>>, 2> binders;
     u8 ContextIndex() const {
-        return current_context == &main_record_context ? 0 : 1;
+        return &Ctx() == &main_record_context ? 0 : 1;
     }
     Native::RecorderBinder<BindJob>* CtxBinder() const {
         return binders[ContextIndex()].get();
@@ -2468,14 +2507,16 @@ private:
     /// a wrong hand-off from a race), 0 off.
     int binder_mode = 0;
     RecordContext& Ctx() {
-        return *current_context;
+        RecordContext* mine = t_ctx;
+        return mine ? *mine : *current_context.load(std::memory_order_relaxed);
     }
     static bool BufferOrderOn(); ///< PERF-SGT-120
     static u64 BufferOrderHash(const std::array<u64, 3>& key);
     void BufferOrderFrame(); ///< PERF-SGT-120: at the frame's end
     void BufferOrderFrame(RecordContext& c); ///< FEAT-SGT-079: one context's
     const RecordContext& Ctx() const {
-        return *current_context;
+        const RecordContext* mine = t_ctx;
+        return mine ? *mine : *current_context.load(std::memory_order_relaxed);
     }
     bool center_wide_menu = false;
     u64 frame = 0;

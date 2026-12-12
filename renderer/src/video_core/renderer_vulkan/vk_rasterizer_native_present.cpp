@@ -17,11 +17,12 @@ static bool Gt7TitlePageAfter(u64 finished) {
 }
 
 void NativeRenderer::StampJob(Stream& s) {
+    CtxCheck(3);
     const u64 number = AmdGpu::DrawPipe::JobNumber();
     const u64 chunk = AmdGpu::DrawPipe::JobChunk();
     if (number != 0 && number != s.job_last) {
         if (const u32 work = AmdGpu::DrawPipe::JobWork(); work == 1 || work == 2) {
-            const bool in_second = current_context != &main_record_context;
+            const bool in_second = ContextIndex() != 0;
             if ((work == 2) != in_second) {
                 order_draws_elsewhere[in_second].fetch_add(1, std::memory_order_relaxed);
             }
@@ -29,11 +30,11 @@ void NativeRenderer::StampJob(Stream& s) {
     }
     if (!s.list) {
         if (MarksOn() && &s == &Ctx().stream) {
-            marks.open_tick[current_context != &main_record_context].store(
+            marks.open_tick[ContextIndex()].store(
                 r.scheduler.CurrentTick(), std::memory_order_relaxed);
         }
         if (MergeFollowOn()) { // this thread's list is open: its mark stays where it is
-            AmdGpu::DrawPipe::SetOwnerListOpen(current_context != &main_record_context, true);
+            AmdGpu::DrawPipe::SetOwnerListOpen(ContextIndex() != 0, true);
         }
         s.job_first = s.job_last = number;
         s.chunk_first = s.chunk_last = chunk;
@@ -164,6 +165,20 @@ void NativeRenderer::NoteMarksSubmit() {
         return;
     }
     k.last_signal = signal;
+    {
+        SubmitCheck& sc = submit_check;
+        const size_t id = std::hash<std::thread::id>{}(std::this_thread::get_id());
+        bool found = false;
+        for (auto& [thread, n] : sc.threads) {
+            if (n == 0 || thread == id) {
+                thread = id;
+                ++n;
+                found = true;
+                break;
+            }
+        }
+        sc.threads_more += !found;
+    }
     if (AmdGpu::DrawPipe::JobNumber() == 0) {
         ++k.submits_no_job[std::min<u32>(AmdGpu::DrawPipe::JobWhere(), 5)];
         return;
@@ -302,7 +317,7 @@ void NativeRenderer::PublishOrdered(CommandRing* own, u64 start, u64 end,
         order_table = std::make_unique<Scheduler::OrderedChunk[]>(OrderSize);
         LOG_WARNING(Render_Vulkan, "FEAT-SGT-079: the command thread puts the chunks in order by "
                                    "their number; the contexts publish them and write no order");
-        r.scheduler.before_command_thread_wait = [this] { CloseOrderedRun(); };
+        r.scheduler.before_command_thread_wait = [this] { CloseOrderedRun(2); };
     }
     if (MergeFollowOn()) {
         using Follow = Scheduler::MergeFollow;
@@ -334,7 +349,7 @@ void NativeRenderer::PublishOrdered(CommandRing* own, u64 start, u64 end,
             });
             order_run_open = true;
             ++order_runs;
-            main_ring->SetBeforeEmit([](void* self) { static_cast<NativeRenderer*>(self)->CloseOrderedRun(); },
+            main_ring->SetBeforeEmit([](void* self) { static_cast<NativeRenderer*>(self)->CloseOrderedRun(1); },
                                      this);
         }
         const u32 context = own == b_ring.get() ? 1 : 0;
@@ -378,7 +393,7 @@ void NativeRenderer::PublishOrdered(CommandRing* own, u64 start, u64 end,
         });
         order_run_open = true;
         ++order_runs;
-        main_ring->SetBeforeEmit([](void* self) { static_cast<NativeRenderer*>(self)->CloseOrderedRun(); },
+        main_ring->SetBeforeEmit([](void* self) { static_cast<NativeRenderer*>(self)->CloseOrderedRun(1); },
                                  this);
     }
     if (order_next - order_consumed.load(std::memory_order_acquire) >= OrderSize) {
@@ -397,7 +412,58 @@ void NativeRenderer::PublishOrdered(CommandRing* own, u64 start, u64 end,
     ++order_published;
 }
 
-void NativeRenderer::CloseOrderedRun() {
+void NativeRenderer::NoteClosePosition(u32 trigger, u64 head0, u64 head1) {
+    using Pipe = AmdGpu::DrawPipe;
+    SubmitCheck& k = submit_check;
+    const auto count = [](std::atomic<u64>& v) { v.fetch_add(1, std::memory_order_relaxed); };
+    count(k.trigger[ActiveSubmitSignal() != 0 ? 0 : trigger == 1 ? 1 : trigger == 2 ? 2 : 3]);
+    // The closer's position: the job it is in, or the last job the recorder took.
+    u64 position = Pipe::JobNumber();
+    int own = -1;      // the owner whose side is exact
+    bool after = false; // the position is after job `position`, not inside it
+    if (position != 0) {
+        own = Pipe::JobWork() == 2;
+        count(k.kind[own]);
+    } else {
+        const u32 where = Pipe::JobWhere();
+        if (where == 5) { // the game-command thread: no rule yet
+            count(k.kind[4]);
+            count(k.result[3]);
+            return;
+        }
+        count(k.kind[where == 3 ? 3 : 2]);
+        own = where == 3 ? -1 : 0;
+        position = Pipe::JobsTaken();
+        after = true;
+        if (position == 0) {
+            count(k.result[3]);
+            return;
+        }
+    }
+    const u32 position_owner = (Pipe::JobInfoOf(position) & 0xff) == 2;
+    const std::array<u64, 2> heads{head0, head1};
+    for (u32 context = 0; context < 2; ++context) {
+        if (int(context) == own) {
+            continue;
+        }
+        if (heads[context] != 0) {
+            const auto& last = merge_follow.queue[context]
+                                   .table[(heads[context] - 1) & (Scheduler::MergeFollow::Size - 1)];
+            if (last.first == 0) {
+                count(k.result[3]);
+                continue;
+            }
+            if (after ? last.first > position : last.first >= position) {
+                count(k.result[1]); // a list from after the position is in the run
+                continue;
+            }
+        }
+        const u64 need = Pipe::OwnerJobsBefore(context, position) + (after && position_owner == context);
+        count(k.result[Pipe::OwnerMark(context) < need ? 2 : 0]);
+    }
+}
+
+void NativeRenderer::CloseOrderedRun(u32 trigger) {
     std::scoped_lock lock{order_mutex};
     if (!order_run_open) {
         return;
@@ -418,6 +484,10 @@ void NativeRenderer::CloseOrderedRun() {
         // The run ends at the lists published so far: later ones belong to the next run.
         Scheduler::MergeFollow& f = merge_follow;
         Scheduler::MergeFollow::Stop& stop = f.stops[merge_run & (Scheduler::MergeFollow::Size - 1)];
+        if (SubmitPositionsOn()) {
+            NoteClosePosition(trigger, f.queue[0].head.load(std::memory_order_relaxed),
+                              f.queue[1].head.load(std::memory_order_relaxed));
+        }
         stop.at0.store(f.queue[0].head.load(std::memory_order_relaxed), std::memory_order_relaxed);
         stop.at1.store(f.queue[1].head.load(std::memory_order_relaxed), std::memory_order_relaxed);
         stop.set.store(1, std::memory_order_release);
@@ -556,6 +626,37 @@ void NativeRenderer::ExecuteList(const CmdBuf& list, const Stream* s) {
                                         m.cross_place[2], m.cross_place[0], m.no_job[1], m.no_job[2],
                                         m.no_job[3], m.no_job[4], m.no_job[5]);
                             own_leaves[0] = own_leaves[1] = own_refused = 0;
+                            if (SubmitPositionsOn()) {
+                                SubmitCheck& sc = submit_check;
+                                const auto take = [](std::atomic<u64>& v) {
+                                    return v.exchange(0, std::memory_order_relaxed);
+                                };
+                                std::array<u64, 4> by_thread{};
+                                u64 more = 0;
+                                {
+                                    std::scoped_lock submit_lock{mutex};
+                                    for (u32 n = 0; n < 4; ++n) {
+                                        by_thread[n] = sc.threads[n].second;
+                                        sc.threads[n].second = 0;
+                                    }
+                                    more = sc.threads_more;
+                                    sc.threads_more = 0;
+                                }
+                                LOG_WARNING(Render_Vulkan,
+                                            "FEAT-SGT-079 run closes in 10 s: inside a submit {}, at another main-"
+                                            "ring entry {}, before a wait for the command thread {}, idle or other "
+                                            "{}; closed from a first owner's job {}, a second owner's {}, the "
+                                            "recorder with no job {}, another thread {}, the command thread {}; "
+                                            "the other context's side by job numbers: same as used {}, a list "
+                                            "from after the position {}, the owner not there yet {}, no number {}; "
+                                            "submits by thread: {} / {} / {} / {} (others {})",
+                                            take(sc.trigger[0]), take(sc.trigger[1]), take(sc.trigger[2]),
+                                            take(sc.trigger[3]), take(sc.kind[0]), take(sc.kind[1]),
+                                            take(sc.kind[2]), take(sc.kind[3]), take(sc.kind[4]),
+                                            take(sc.result[0]), take(sc.result[1]), take(sc.result[2]),
+                                            take(sc.result[3]), by_thread[0], by_thread[1], by_thread[2],
+                                            by_thread[3], more);
+                            }
                             if (MarksOn()) {
                                 MarkCheck& k = marks;
                                 static constexpr std::array<const char*, MarkCheck::Sites> names{
@@ -633,7 +734,7 @@ void NativeRenderer::ExecuteList(const CmdBuf& list, const Stream* s) {
     }
     own_ring_bypassed += a_ring != nullptr;
     if (MergeFollowOn()) { // a list that goes straight to the main ring is not open any more
-        AmdGpu::DrawPipe::SetOwnerListOpen(current_context != &main_record_context, false);
+        AmdGpu::DrawPipe::SetOwnerListOpen(ContextIndex() != 0, false);
     }
     r.scheduler.CommandBuffer().executeCommands(list);
 }
@@ -641,7 +742,8 @@ void NativeRenderer::ExecuteList(const CmdBuf& list, const Stream* s) {
 void NativeRenderer::Splice(std::source_location where) {
     Native::OrderedTiming::Scope ordered_timing{Native::OrderedTiming::Splice}; // DIAG-SGT-023
     std::scoped_lock lock{mutex};
-    if (MarksOn()) {
+    CtxCheck(2);
+    if (MarksOn() || SubmitPositionsOn()) {
         NoteMarksSubmit();
     }
     AmdGpu::RecorderParts::Scope recorder_part{AmdGpu::RecorderParts::Part::Splices};

@@ -682,6 +682,7 @@ void DrawPipe::Run(std::stop_token stop) {
                 batch.front().PrefetchHints();
             }
             t_job_number = ++jobs_run; // FEAT-SGT-079: its number in the queueing order
+            jobs_taken.store(jobs_run, std::memory_order_relaxed);
             t_job_info = JobInfoOf(jobs_run);
             if (before_work_on.load(std::memory_order_acquire)) before_work();
             work();

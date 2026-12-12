@@ -138,6 +138,18 @@ bool NativeRenderer::ChunkGateWanted() {
     return on;
 }
 
+bool NativeRenderer::PerThreadCtxOn() {
+    static const bool on = [] {
+        const auto is = [](const char* name, char value) {
+            const char* env = std::getenv(name);
+            return env && env[0] == value;
+        };
+        return is("SHADGT_RECORDER_B_CTX", '1') && is("SHADGT_RECORDER_B_TAG", '3') &&
+               is("SHADGT_RECORDER_B_OWN_LISTS", '1') && RecorderBMode() != 0 && RecorderBChunk() != 0;
+    }();
+    return on;
+}
+
 void NativeRenderer::ChunkGateClose(bool next_on) {
     auto& g = chunk_gate;
     const auto generation = ChunkGateGenerations();
@@ -282,7 +294,17 @@ void NativeRenderer::LeaveToOwner(bool second) {
 }
 
 bool NativeRenderer::LeaveContext(RecordContext& want, u32 place) {
-    RecordContext& from = *current_context;
+    RecordContext& from = *current_context.load(std::memory_order_relaxed);
+    // FEAT-SGT-079: the list published here is the turn holder's, whichever thread asks.
+    struct CtxSwap {
+        RecordContext* saved = t_ctx;
+        explicit CtxSwap(RecordContext* turn) {
+            if (saved) t_ctx = turn;
+        }
+        ~CtxSwap() {
+            if (saved) t_ctx = saved;
+        }
+    } ctx_swap{&from};
     // HUD lists open without a main list run at the main list's next splice: the hand-over
     // waits for it.
     if (!from.stream.list && (from.hud_stream.list || from.hud_black_stream.list)) {
@@ -306,7 +328,22 @@ bool NativeRenderer::LeaveContext(RecordContext& want, u32 place) {
     DrainBinder(); // no bind job still reads the context being left
     if (retires_held) device->RotateRetires(); // FEAT-SGT-079: the chunk left is published
     if (ChunkGateWanted()) ChunkGateClose(RecorderBOn());
-    current_context = &want;
+    current_context.store(&want, std::memory_order_release);
+    if (PerThreadCtxOn()) {
+        const auto now = std::chrono::steady_clock::now();
+        if (now - ctx_reported >= std::chrono::seconds{10}) {
+            if (ctx_reported != std::chrono::steady_clock::time_point{}) {
+                const auto take = [](std::atomic<u64>& v) { return v.exchange(0, std::memory_order_relaxed); };
+                LOG_WARNING(Render_Vulkan,
+                            "FEAT-SGT-079 context per thread in 10 s: set at {} works; the thread's context "
+                            "differed from the turn: at the deal {}, at a list's start {}, at a list's end "
+                            "{}, at a job stamp {}",
+                            take(ctx_sets), take(ctx_differs[0]), take(ctx_differs[1]),
+                            take(ctx_differs[2]), take(ctx_differs[3]));
+            }
+            ctx_reported = now;
+        }
+    }
     // The context taken up last recorded several passes ago: its targets are looked up again.
     want.targets_memo.valid = false;
     return true;
@@ -329,6 +366,21 @@ void NativeRenderer::RecorderBDeal(bool dispatch, const AmdGpu::Regs& regs) {
     if (RecorderBMode() == 0) {
         return;
     }
+    // FEAT-SGT-079: when the deal is done, this thread records the work into the context that
+    // holds the turn; from here on it reads that context from its own pointer.
+    struct CtxSet {
+        NativeRenderer& n;
+        ~CtxSet() {
+            if (!PerThreadCtxOn()) return;
+            RecordContext* turn = n.current_context.load(std::memory_order_relaxed);
+            t_ctx = turn;
+            n.ctx_sets.fetch_add(1, std::memory_order_relaxed);
+            RecordContext* expected = AmdGpu::Liverpool::OnSecondRecorder() && n.b_record_context
+                                          ? n.b_record_context.get()
+                                          : &n.main_record_context;
+            if (turn != expected) n.ctx_differs[0].fetch_add(1, std::memory_order_relaxed);
+        }
+    } ctx_set{*this};
     // FEAT-SGT-079: with chunks dealt to two contexts, what one chunk gives up is freed only
     // after the chunk beside it was published (and at the latest two frames on).
     if (RecorderBChunk() != 0) {
@@ -438,9 +490,9 @@ void NativeRenderer::RecorderBDeal(bool dispatch, const AmdGpu::Regs& regs) {
 }
 
 void NativeRenderer::AcquireList(Stream& s) {
-    chunk_tag_check.recorder_in_second += current_context != &main_record_context &&
+    chunk_tag_check.recorder_in_second += ContextIndex() != 0 &&
                                           !AmdGpu::Liverpool::OnSecondRecorder(); // FEAT-SGT-079
-    if (current_context != &main_record_context && RecorderBOwnRing() && RingEnabled() &&
+    if (ContextIndex() != 0 && RecorderBOwnRing() && RingEnabled() &&
         r.scheduler.CommandThreadRing() && !Native::GpuCheckpoints::Requested() &&
         !Scheduler::ThreadRing()) { // FEAT-SGT-079
         if (!b_ring) b_ring = r.scheduler.NewWorkerRing();
@@ -453,7 +505,7 @@ void NativeRenderer::AcquireList(Stream& s) {
         }
     }
     // The first context's lists through a ring of its own, once the second context exists.
-    if (current_context == &main_record_context && RecorderBOwnRingMode() >= 2 && b_record_context &&
+    if (ContextIndex() == 0 && RecorderBOwnRingMode() >= 2 && b_record_context &&
         RecorderBOn() && RingEnabled() && r.scheduler.CommandThreadRing() &&
         !Native::GpuCheckpoints::Requested() && !Scheduler::ThreadRing() &&
         !ParallelRecordingRequested()) {
@@ -508,7 +560,7 @@ void NativeRenderer::BeginAhead() {
     if (!reuse || intel || parallel || worker) return;
     std::scoped_lock lock{mutex};
     const bool ring_available = RingEnabled() && r.scheduler.CommandThreadRing() && !Native::GpuCheckpoints::Requested();
-    CloseOrderedRun(); // FEAT-SGT-079: the recorder is idle: the command thread stops waiting for chunks
+    CloseOrderedRun(3); // FEAT-SGT-079: the recorder is idle: the command thread stops waiting for chunks
     if (!NativeBeginAheadAllowed(reuse, intel, parallel, worker, Ctx().stream.list != nullptr, ring_available)) return;
     Begin();
 }
@@ -522,6 +574,7 @@ CmdBuf NativeRenderer::CmdOf(Native::Rhi::CommandList& list) const {
 }
 
 NativeRenderer::Stream& NativeRenderer::Begin() {
+    CtxCheck(1);
     Native::OrderedTiming::Scope ordered_timing{Native::OrderedTiming::Begin}; // DIAG-SGT-023
     // DLSS-GT7-001: work other than a HUD draw of the open batch runs after the batch.
     if (temporal.hud_batch_open && !Ctx().display_draw_now) {

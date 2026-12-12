@@ -219,6 +219,10 @@ public:
     static void SetPushWork(u32 work) noexcept {
         push_work = work;
     }
+    /// FEAT-SGT-079: the number of the last job the recorder took from the queue.
+    static u64 JobsTaken() noexcept {
+        return jobs_taken.load(std::memory_order_relaxed);
+    }
     static u64 JobInfoOf(u64 number) noexcept {
         return job_info ? job_info[number & (JobInfoSize - 1)].load(std::memory_order_relaxed) : 0;
     }
@@ -361,6 +365,7 @@ private:
     static inline std::unique_ptr<std::atomic<u64>[]> job_before;
     static inline std::array<std::atomic<u64>, 2> jobs_done{};
     static inline std::atomic<u64> jobs_kept{0};
+    static inline std::atomic<u64> jobs_taken{0};
     static inline std::array<std::atomic<bool>, 2> owner_open{};
     static inline std::array<std::atomic<u64>, 2> owner_mark{};
     u64 push_second_jobs = 0; ///< command thread: second owner's jobs queued so far

@@ -618,7 +618,7 @@ void NativeRenderer::DispatchDirect() {
     std::scoped_lock lock{mutex};
     AmdGpu::RecorderParts::Scope recorder_part{AmdGpu::RecorderParts::Part::Dispatches};
     RecorderBDeal(true, r.liverpool->DrawRegs()); // FEAT-SGT-079
-    r.liverpool->SelectRecorderCopy(current_context != &main_record_context);
+    r.liverpool->SelectRecorderCopy(ContextIndex() != 0);
 #if !defined(NDEBUG)
     const auto start = std::chrono::steady_clock::now();
     struct Timed {
@@ -1104,7 +1104,7 @@ void NativeRenderer::DispatchIndirect(VAddr address, u32 offset, u32 size) {
     if(SceneTrace::Id())r.FrameDumpEvent(fmt::format("scene-pass id={} kind=dispatch-indirect arguments={:#x}+{} bytes={}",SceneTrace::Id(),address,offset,size));
     AmdGpu::RecorderParts::Scope recorder_part{AmdGpu::RecorderParts::Part::Dispatches};
     RecorderBDeal(true, r.liverpool->DrawRegs()); // FEAT-SGT-079
-    r.liverpool->SelectRecorderCopy(current_context != &main_record_context);
+    r.liverpool->SelectRecorderCopy(ContextIndex() != 0);
 #if !defined(NDEBUG)
     t_timed = false; // OPT-001
 #endif
