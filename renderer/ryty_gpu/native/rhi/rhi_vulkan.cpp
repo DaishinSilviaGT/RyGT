@@ -553,6 +553,33 @@ public:
     bool PendingImageInit() override {
         return init_work.Any(init_mutex, pending_init);
     }
+    void RecordPendingImageInitNative(u64 native_cmdbuf, std::vector<std::pair<u64, u64>>* inited) override;
+    void KeepInitShadow() override { // FEAT-SGT-079 (S6)
+        std::scoped_lock lock{init_mutex};
+        init_shadow_on = true;
+        pending_numbers.resize(pending_init.size(), 0); // inits queued before: no number
+    }
+    u64 ImagesMade() override {
+        return images_made.load(std::memory_order_acquire);
+    }
+    bool InitShadowPending() override {
+        return init_shadow_any.load(std::memory_order_acquire);
+    }
+    void TakeInitShadow(std::vector<std::pair<u64, u64>>& out) override {
+        std::scoped_lock lock{init_mutex};
+        out.swap(init_shadow);
+        init_shadow.clear();
+        init_shadow_any.store(false, std::memory_order_release);
+    }
+    std::pair<u64, u64> TakeInitDropCounts() override {
+        std::scoped_lock lock{init_mutex};
+        return {std::exchange(init_dropped, 0), std::exchange(init_never, 0)};
+    }
+    /// FEAT-SGT-079: a destroyed image leaves the init queue (its destroy runs once the GPU ran
+    /// every list recorded before it was given up, so no list of those still needs its init).
+    /// Not at the give-up: with S6 a list's init point may be replayed after it (a resolve
+    /// scratch is given up right after its commands are recorded).
+    void ForgetPendingInit(vk::Image image);
 
     /// Destroys GPU objects once the GPU has run the lists recorded so far. Those are submitted
     /// with the next submission at the latest (render jobs record during a frame and the frame is
@@ -722,6 +749,14 @@ public:
     vk::CommandPool init_pool;
     std::deque<std::pair<u64, vk::CommandBuffer>> init_used; // (tick, buffer)
     std::vector<std::pair<vk::Image, vk::ImageAspectFlags>> pending_init;
+    /// FEAT-SGT-079 (S6, under init_mutex): each queued init's number (beside pending_init), and
+    /// the shadow: (handle, number) of the inits a recorder would have recorded at its next point.
+    bool init_shadow_on = false;
+    u64 init_number = 0, init_dropped = 0, init_never = 0;
+    std::vector<u64> pending_numbers;
+    std::vector<std::pair<u64, u64>> init_shadow;
+    std::atomic<bool> init_shadow_any{false};
+    std::atomic<u64> images_made{0}; ///< FEAT-SGT-079 (S6): InitImageLayout calls
     // Retain a non-owning wrapper for the scheduler's semaphore until this
     // device finishes its timing thread and deferred-resource collection.
     std::unique_ptr<VulkanFence> external_fence_owner;
@@ -798,7 +833,9 @@ VulkanBuffer::~VulkanBuffer() {
     });
 }
 VulkanImage::~VulkanImage() {
-    device.Retire([alloc = device.allocator, image = image, allocation = allocation] {
+    device.Retire([dev = &device, alloc = device.allocator, image = image, allocation = allocation] {
+        // FEAT-SGT-079: an image never inited is not left queued for a dead (or reused) handle.
+        dev->ForgetPendingInit(image);
 #ifndef NDEBUG
         const auto destroy_start = std::chrono::steady_clock::now();
 #endif
@@ -1425,7 +1462,35 @@ std::unique_ptr<Buffer> VulkanDevice::ImportHostMemory(void* memory, u64 size, u
 void VulkanDevice::InitImageLayout(vk::Image image, vk::ImageAspectFlags aspect) {
     std::scoped_lock lock{init_mutex};
     pending_init.emplace_back(image, aspect);
+    images_made.fetch_add(1, std::memory_order_release); // FEAT-SGT-079 (S6)
+    if (init_shadow_on) { // FEAT-SGT-079 (S6)
+        pending_numbers.push_back(++init_number);
+        init_shadow.emplace_back(reinterpret_cast<u64>(static_cast<VkImage>(image)), init_number);
+        init_shadow_any.store(true, std::memory_order_release);
+    }
     init_work.Publish(true);
+}
+
+void VulkanDevice::ForgetPendingInit(vk::Image image) {
+    std::scoped_lock lock{init_mutex};
+    for (size_t i = 0; i < pending_init.size(); ++i) {
+        if (pending_init[i].first != image) {
+            continue;
+        }
+        pending_init.erase(pending_init.begin() + i);
+        ++init_dropped;
+        if (i < pending_numbers.size()) {
+            const u64 number = pending_numbers[i];
+            pending_numbers.erase(pending_numbers.begin() + i);
+            if (std::ranges::none_of(init_shadow, [&](const auto& e) { return e.second == number; })) {
+                ++init_never; // S6: a recorder would have recorded it, and no list did
+            }
+        }
+        break;
+    }
+    const u64 handle = reinterpret_cast<u64>(static_cast<VkImage>(image));
+    std::erase_if(init_shadow, [&](const auto& e) { return e.first == handle; });
+    if (pending_init.empty()) init_work.Publish(false);
 }
 
 void VulkanDevice::RecordImageInit(Vulkan::CmdBuf cmd,
@@ -1465,12 +1530,31 @@ void VulkanDevice::RecordPendingImageInit(CommandList& list, std::vector<u64>* i
     {
         std::scoped_lock lock{init_mutex};
         images.swap(pending_init);
+        pending_numbers.clear(); // FEAT-SGT-079 (S6)
         init_work.Publish(false);
     }
     if (inited) { // FEAT-SGT-079 (S5)
         for (const auto& [image, aspect] : images) inited->push_back(reinterpret_cast<u64>(static_cast<VkImage>(image)));
     }
     RecordImageInit(static_cast<VulkanCommandList&>(list).C(), images);
+}
+
+void VulkanDevice::RecordPendingImageInitNative(u64 native_cmdbuf, std::vector<std::pair<u64, u64>>* inited) {
+    std::vector<std::pair<vk::Image, vk::ImageAspectFlags>> images;
+    std::vector<u64> numbers;
+    {
+        std::scoped_lock lock{init_mutex};
+        images.swap(pending_init);
+        numbers.swap(pending_numbers);
+        init_work.Publish(false);
+    }
+    if (inited) { // FEAT-SGT-079 (S6)
+        for (size_t i = 0; i < images.size(); ++i) {
+            inited->emplace_back(reinterpret_cast<u64>(static_cast<VkImage>(images[i].first)),
+                                 i < numbers.size() ? numbers[i] : 0);
+        }
+    }
+    RecordImageInit(Vulkan::CmdBuf{vk::CommandBuffer{reinterpret_cast<VkCommandBuffer>(native_cmdbuf)}}, images);
 }
 
 void VulkanDevice::UseExternalTimeline(Fence* fence, std::function<u64()> current) {
@@ -2207,6 +2291,7 @@ void VulkanQueue::Submit(std::span<CommandList* const> lists, std::span<const Fe
             .flags = vk::CommandBufferUsageFlagBits::eOneTimeSubmit,
         });
         device.RecordImageInit(Vulkan::CmdBuf{init_cmd}, device.pending_init);
+        device.pending_numbers.clear(); // FEAT-SGT-079 (S6)
         std::ignore = init_cmd.end();
         buffers.push_back(init_cmd);
     }

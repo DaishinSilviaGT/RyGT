@@ -1772,7 +1772,7 @@ std::optional<NativeRenderer::Display> NativeRenderer::FindDisplay(const VideoCo
         return std::nullopt;
     }
     // A display buffer nothing drew into yet starts in the general layout too.
-    if (device->PendingImageInit() || registry->HasPendingUploads()) {
+    if (InitsPending(Ctx().stream) || registry->HasPendingUploads()) { // FEAT-SGT-079 (S6): InitsPending
         Begin();
         PrepareImages();
     }

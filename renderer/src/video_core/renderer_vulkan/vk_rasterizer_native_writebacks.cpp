@@ -800,7 +800,7 @@ void NativeRenderer::PrepareImages(std::span<const Native::ImageEntry* const> bo
     AmdGpu::RecorderParts::Scope part{AmdGpu::RecorderParts::Part::Uploads}; // DIAG-GT7-005
     Native::SlowCallTrace<6> trace{t_timed, "prepare-images",
         {"pending-init-lock", "pending-upload-lock", "end-rendering", "initialize", "global-barrier", "uploads"}};
-    const bool init = device->PendingImageInit();
+    const bool init = InitsPending(Ctx().stream); // FEAT-SGT-079 (S6): see there
     trace.Next(1);
     registry->SetUploadFrame(frame); // PERF-GTS-384
     // PERF-109: the stale textures the work uses, with the uploads queued.
@@ -824,7 +824,7 @@ void NativeRenderer::PrepareImages(std::span<const Native::ImageEntry* const> bo
     std::vector<u64> s5_inited; // FEAT-SGT-079 (S5)
     if (init) {
         trace.Next(3);
-        device->RecordPendingImageInit(*s.list, s5 ? &s5_inited : nullptr);
+        RecordInits(s, S6Images, s5 ? &s5_inited : nullptr); // FEAT-SGT-079 (S6)
     }
     if (uploads) {
         trace.Next(4);
@@ -888,6 +888,15 @@ struct NativeRenderer::S5Books {
     std::atomic<u64> upload_differs{0}, upload_again{0}, use_early{0}, init_early{0}, no_job{0};
     std::atomic<u64> wb_differs{0}, wb_dedup{0}, wb_replaced{0}, wb_pulled{0}, wb_frame_end{0};
     std::atomic<u64> wb_copied_deferred{0}, frame_back{0}, ct_ns{0};
+    /// FEAT-SGT-079 (S6): points a recorder left (where it would have recorded inits, or found
+    /// some queued), run by the command thread; inits it recorded; inits left on a recorder.
+    std::atomic<u64> s6_points{0}, s6_extra{0}, s6_run{0}, s6_empty{0}, s6_inits{0}, s6_ct_ns{0};
+    std::array<std::atomic<u64>, S6Paths> s6_left{}, s6_left_inits{};
+    /// Against the shadow (where the recorder would have put each init): the same point, an
+    /// earlier one (the command thread met it first), a later one (must be 0); twice (must be 0).
+    std::atomic<u64> s6_same{0}, s6_earlier{0}, s6_later{0}, s6_twice{0}, s6_unmatched{0};
+    /// Command thread only: init numbers recorded, and those met on one side only so far.
+    std::unordered_set<u64> s6_numbers, s6_real_first, s6_would_first;
 
     void Advance(u64 f) {
         if (f > frame) { // the frame ended: what is still deferred goes back at its end
@@ -986,6 +995,46 @@ struct NativeRenderer::S5Books {
                                 .count()),
                         std::memory_order_relaxed);
     }
+
+    /// FEAT-SGT-079 (S6, command thread): the inits it just recorded at a recorder's point
+    /// (`real`), and those the recorder would have recorded there (`would`), as (handle, number).
+    void S6Run(const std::vector<std::pair<u64, u64>>& real, const std::vector<std::pair<u64, u64>>& would) {
+        s6_run.fetch_add(1, std::memory_order_relaxed);
+        if (real.empty()) s6_empty.fetch_add(1, std::memory_order_relaxed);
+        s6_inits.fetch_add(real.size(), std::memory_order_relaxed);
+        if (inited.size() > (u64{1} << 20)) inited.clear(); // old images; the hints keep them
+        if (s6_numbers.size() > (u64{1} << 20)) s6_numbers.clear();
+        const auto has = [](const std::vector<std::pair<u64, u64>>& v, u64 number) {
+            return std::ranges::any_of(v, [&](const auto& e) { return e.second == number; });
+        };
+        for (const auto& [handle, number] : real) {
+            inited.insert(handle);
+            init_met[handle & (TableSize - 1)].store(handle, std::memory_order_relaxed);
+            if (number == 0) continue; // queued before the numbers began
+            if (!s6_numbers.insert(number).second) s6_twice.fetch_add(1, std::memory_order_relaxed);
+            if (has(would, number)) {
+                s6_same.fetch_add(1, std::memory_order_relaxed);
+            } else if (s6_would_first.erase(number)) {
+                s6_later.fetch_add(1, std::memory_order_relaxed); // its recorder point ran first
+            } else {
+                s6_real_first.insert(number);
+            }
+        }
+        for (const auto& [handle, number] : would) {
+            if (number == 0 || has(real, number)) continue;
+            if (s6_real_first.erase(number)) {
+                s6_earlier.fetch_add(1, std::memory_order_relaxed);
+            } else {
+                s6_would_first.insert(number);
+            }
+        }
+        for (auto* side : {&s6_real_first, &s6_would_first}) {
+            if (side->size() > TableSize) { // images given up before both sides met them
+                s6_unmatched.fetch_add(side->size(), std::memory_order_relaxed);
+                side->clear();
+            }
+        }
+    }
 };
 
 namespace {
@@ -1000,11 +1049,17 @@ void NativeRenderer::InstallS5() {
     auto* const books = new S5Books{}; // never freed: markers may still be replayed at teardown
     books->follow = &merge_follow;
     merge_follow.s5_on = true;
+    if (S6()) device->KeepInitShadow(); // FEAT-SGT-079 (S6): before the books go live
+
     g_s5_live.store(true, std::memory_order_relaxed);
     s5_books.store(books, std::memory_order_release);
     LOG_WARNING(Render_Vulkan, "FEAT-SGT-079: S5: uploads, image inits and write-backs are noted by markers "
                                "in each owner's ring; the command thread keeps their books in GPU order "
                                "and checks them (the recorders still record them where they did)");
+    if (S6()) {
+        LOG_WARNING(Render_Vulkan, "FEAT-SGT-079: S6: image inits are recorded by the command thread as it "
+                                   "replays each list, where the recorder would have recorded them");
+    }
 }
 
 u64 NativeRenderer::S5Id(const Native::ImageEntry* entry) {
@@ -1146,6 +1201,86 @@ void NativeRenderer::ReportS5() {
                 take(b->wb_pulled), take(b->wb_frame_end), take(b->wb_copied_deferred), take(b->no_job),
                 take(b->frame_back), take(b->use_early), take(b->init_early), take(f.s5_cpu_submits[0]),
                 take(f.s5_cpu_submits[1]), take(f.s5_cpu_early[0]), take(f.s5_cpu_early[1]), take(b->ct_ns) / 1000);
+}
+
+// FEAT-SGT-079 (SHADGT_RECORDER_B_DOWNSTREAM=6, S6): image inits recorded by the command thread.
+// Where a recorder would record the inits queued (or finds some queued), it records a command
+// instead; the command thread runs it as it replays the list, and records every init queued by
+// then into that list at that point. A picture's user comes after its make (a recorder makes it
+// before it binds it), so the first point the command thread replays after the make, in GPU
+// order, comes before every user: the point in the user's own list at the latest (each list
+// that may use a picture with an init queued has one, before its work). The command thread
+// takes only init_mutex (a leaf lock), never the renderer's mutex.
+bool NativeRenderer::InitsPending(const Stream& s) {
+    if (DownstreamLevel() < 6 || !S6() || !s5_books.load(std::memory_order_relaxed)) {
+        return device->PendingImageInit();
+    }
+    // Images made before this list's last point are inited there at the latest (the command
+    // thread replays that point before this list's later commands).
+    if (device->ImagesMade() == s.s6_made_seen) {
+        return false;
+    }
+    return device->PendingImageInit() || device->InitShadowPending();
+}
+
+void NativeRenderer::RecordInits(Stream& s, u32 path, std::vector<u64>* s5_inited) {
+    S5Books* const books = S6() ? s5_books.load(std::memory_order_acquire) : nullptr;
+    if (!books) {
+        device->RecordPendingImageInit(*s.list, s5_inited);
+        return;
+    }
+    s.s6_made_seen = device->ImagesMade(); // before the shadow: an image made after is the next point's
+    std::vector<std::pair<u64, u64>> would; // the shadow: what the recorder records here today
+    device->TakeInitShadow(would);
+    for (const auto& [handle, number] : would) {
+        books->init_noted[handle & (S5Books::TableSize - 1)].store(handle, std::memory_order_relaxed);
+    }
+    books->s6_points.fetch_add(1, std::memory_order_relaxed);
+    if (would.empty()) books->s6_extra.fetch_add(1, std::memory_order_relaxed);
+    if (!s.cmd.Ring()) { // no command thread replays this list: recorded here, as before
+        std::vector<u64> here;
+        device->RecordPendingImageInit(*s.list, &here);
+        books->s6_left[path].fetch_add(1, std::memory_order_relaxed);
+        books->s6_left_inits[path].fetch_add(here.size(), std::memory_order_relaxed);
+        if (s5_inited) *s5_inited = std::move(here);
+        return;
+    }
+    Native::Rhi::Device* const dev = device.get();
+    s.cmd.Run([books, dev, would = std::move(would)](vk::CommandBuffer cmd) {
+        const auto from = std::chrono::steady_clock::now();
+        std::vector<std::pair<u64, u64>> real;
+        dev->RecordPendingImageInitNative(reinterpret_cast<u64>(static_cast<VkCommandBuffer>(cmd)), &real);
+        books->S6Run(real, would);
+        books->s6_ct_ns.fetch_add(u64(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                          std::chrono::steady_clock::now() - from)
+                                          .count()),
+                                  std::memory_order_relaxed);
+    });
+}
+
+void NativeRenderer::ReportS6() {
+    S5Books* const b = s5_books.load(std::memory_order_acquire);
+    if (!b) {
+        return;
+    }
+    const auto take = [](std::atomic<u64>& v) { return v.exchange(0, std::memory_order_relaxed); };
+    const auto [dropped, never] = device->TakeInitDropCounts();
+    LOG_WARNING(Render_Vulkan,
+                "FEAT-SGT-079 downstream S6 in 10 s: init points recorders left {} (of them where today's "
+                "recorder records none {}), run by the command thread {} (finding nothing queued {}); inits "
+                "the command thread recorded {}; against where the recorder would have put them: the same "
+                "point {}, an earlier one {} (another list's point replayed first), a later one {} (must be "
+                "0), given up unmatched {} | inits still recorded by a recorder (a list no command thread "
+                "replays): pictures {} points ({} inits), depth stand-in {} ({}), resolve scratch {} ({}) "
+                "| checks (must be 0): a user replayed before its init {}, an init recorded twice {}, an "
+                "init due and never recorded {} | images given up with their init still queued {} | "
+                "command thread on inits {} us",
+                take(b->s6_points), take(b->s6_extra), take(b->s6_run), take(b->s6_empty), take(b->s6_inits),
+                take(b->s6_same), take(b->s6_earlier), take(b->s6_later), take(b->s6_unmatched),
+                take(b->s6_left[S6Images]), take(b->s6_left_inits[S6Images]), take(b->s6_left[S6DepthStandIn]),
+                take(b->s6_left_inits[S6DepthStandIn]), take(b->s6_left[S6ResolveScratch]),
+                take(b->s6_left_inits[S6ResolveScratch]), b->init_early.load(std::memory_order_relaxed),
+                take(b->s6_twice), never, dropped, take(b->s6_ct_ns) / 1000);
 }
 
 u32 NativeRenderer::FeedGpuMin() {

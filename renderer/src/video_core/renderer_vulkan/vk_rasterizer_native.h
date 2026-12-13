@@ -111,6 +111,14 @@ struct GtsSceneBinding;
 class GraphicsPipeline;
 class ComputePipeline;
 
+/// FEAT-SGT-079: SHADGT_RECORDER_B_DOWNSTREAM's level (0 off, 1-DownstreamTop). The one parse:
+/// every reader takes the level from here, so a new level cannot be half accepted.
+inline constexpr int DownstreamTop = 6;
+inline int DownstreamEnvLevel() {
+    const char* env = std::getenv("SHADGT_RECORDER_B_DOWNSTREAM");
+    return env && env[0] >= '1' && env[0] <= '0' + DownstreamTop ? env[0] - '0' : 0;
+}
+
 class NativeRenderer {
 public:
     explicit NativeRenderer(Rasterizer& rasterizer);
@@ -359,6 +367,8 @@ private:
         /// that recorded into this list (0: begun outside a job).
         u64 job_first = 0, job_last = 0;
         u64 chunk_first = 0, chunk_last = 0; ///< those jobs' chunk numbers
+        /// FEAT-SGT-079 (S6): the device's image count at this list's last init point.
+        u64 s6_made_seen = 0;
         bool rendering = false;
         RenderState render{};
         DynamicState dynamic{};
@@ -2594,6 +2604,23 @@ private:
     bool S5() const {
         return DownstreamLevel() >= 5 && S3();
     }
+    /// FEAT-SGT-079 (SHADGT_RECORDER_B_DOWNSTREAM=6, S6): as S5, and a recorder no longer
+    /// records image inits: where it would, it leaves a command the command thread runs as it
+    /// replays the list, which records every init queued by then into that list (RecordInits).
+    /// S5's books are the shadow: where the recorder would have put each init is counted.
+    bool S6() const {
+        return DownstreamLevel() >= 6 && S5();
+    }
+    enum S6Path : u32 { S6Images, S6DepthStandIn, S6ResolveScratch, S6Paths };
+    /// Whether an init is to be recorded at this point of `s`'s list: one is queued (S6: and an
+    /// image was made since the list's last init point, as the queue empties only when the
+    /// command thread replays a point).
+    bool InitsPending(const Stream& s);
+    /// The inits queued, at this point of `s`'s list: recorded here (levels 0-5, and at S6 a list
+    /// no command thread replays), or left to the command thread (S6). `s5_inited` as for
+    /// RecordPendingImageInit.
+    void RecordInits(Stream& s, u32 path, std::vector<u64>* s5_inited);
+    void ReportS6();
     enum S5Kind : u32 {
         S5UploadDone = 1, S5UploadUse, S5InitDone, S5InitUse, S5WbDeferred, S5WbPulled, S5WbCopied, S5Kinds
     };
@@ -2834,11 +2861,9 @@ private:
     /// a wrong hand-off from a race), 0 off.
     int binder_mode = 0;
     /// FEAT-SGT-079: SHADGT_RECORDER_B_DOWNSTREAM=1 set at all (keeps the off path inline).
-    /// Every level DownstreamLevel() takes (1-5): a level missed here reads the turn word.
-    static inline const bool downstream_env = [] {
-        const char* env = std::getenv("SHADGT_RECORDER_B_DOWNSTREAM");
-        return env && env[0] >= '1' && env[0] <= '5';
-    }();
+    /// The same parse as DownstreamLevel() (DownstreamEnvLevel): a level missed here would read
+    /// the turn word.
+    static inline const bool downstream_env = DownstreamEnvLevel() != 0;
     RecordContext& Ctx() {
         RecordContext* mine = t_ctx;
         return mine ? *mine

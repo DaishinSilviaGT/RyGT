@@ -599,6 +599,20 @@ public:
     virtual void RecordPendingImageInit(CommandList& list, std::vector<u64>* inited = nullptr) = 0;
     /// Whether images were created since the last RecordPendingImageInit.
     virtual bool PendingImageInit() = 0;
+    /// FEAT-SGT-079 (S6): as RecordPendingImageInit, into a native command buffer (the command
+    /// thread's, when it replays a list); `inited` gets (native handle, init number) pairs.
+    virtual void RecordPendingImageInitNative(u64 native_cmdbuf,
+                                              std::vector<std::pair<u64, u64>>* inited) = 0;
+    /// FEAT-SGT-079 (S6): from now on each queued init gets a number and a shadow entry, taken
+    /// where a recorder would have recorded it (TakeInitShadow); for counting only.
+    virtual void KeepInitShadow() = 0;
+    /// FEAT-SGT-079 (S6): images queued for their init so far (a count, read without a lock).
+    virtual u64 ImagesMade() = 0;
+    virtual bool InitShadowPending() = 0;
+    virtual void TakeInitShadow(std::vector<std::pair<u64, u64>>& out) = 0;
+    /// FEAT-SGT-079: images given up with their init still queued (dropped from the queue), and
+    /// of them those whose shadow was taken already (S6: an init due and never recorded).
+    virtual std::pair<u64, u64> TakeInitDropCounts() = 0;
 };
 
 } // namespace Native::Rhi

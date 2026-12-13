@@ -175,7 +175,7 @@ bool NativeRenderer::DownstreamWanted() {
                           : SnapshotLease::Requested()             ? "snapshot leases off"
                                                                    : nullptr;
         if (why) {
-            LOG_WARNING(Render_Vulkan, "FEAT-SGT-079: SHADGT_RECORDER_B_DOWNSTREAM (1-5) is off: it needs {}", why);
+            LOG_WARNING(Render_Vulkan, "FEAT-SGT-079: SHADGT_RECORDER_B_DOWNSTREAM (1-6) is off: it needs {}", why);
             return false;
         }
         LOG_WARNING(Render_Vulkan, "FEAT-SGT-079: downstream ordering (test): each recorder records into and "
@@ -187,10 +187,8 @@ bool NativeRenderer::DownstreamWanted() {
 }
 
 int NativeRenderer::DownstreamLevel() {
-    static const int level = [] {
-        const char* env = std::getenv("SHADGT_RECORDER_B_DOWNSTREAM");
-        return env && env[0] >= '1' && env[0] <= '5' ? env[0] - '0' : 0; // FEAT-SGT-079: 3 = S3, 4 = S4, 5 = S5
-    }();
+    // FEAT-SGT-079: 3 = S3, 4 = S4, 5 = S5, 6 = S6; the one parse (DownstreamEnvLevel).
+    static const int level = DownstreamEnvLevel();
     return level;
 }
 
@@ -214,7 +212,7 @@ bool NativeRenderer::Downstream() const {
         return true;
     }
     static const bool logged = [] {
-        LOG_WARNING(Render_Vulkan, "FEAT-SGT-079: SHADGT_RECORDER_B_DOWNSTREAM (1-5) is off: SHADGT_RECORDER_B_QUEUE=1 "
+        LOG_WARNING(Render_Vulkan, "FEAT-SGT-079: SHADGT_RECORDER_B_DOWNSTREAM (1-6) is off: SHADGT_RECORDER_B_QUEUE=1 "
                                    "is not in force");
         return true;
     }();
@@ -479,6 +477,7 @@ void NativeRenderer::ReportRequests() {
                 take(f.keyed_later), take(f.keyed_earlier), take(f.keyed_timeouts), take(f.recorder_feeds), take(f.ct_would_feed),
                 take(f.feed_threshold_differs), take(f.feed_idle_differs), take(f.ct_request_ns) / 1000,
                 take(f.ct_stamp_ns) / 1000, take(f.req_parked), take(f.req_parked_max_ns) / 1000, in_queue);
+    if (S6()) ReportS6(); // FEAT-SGT-079 (S6): first, it reads S5's user check
     if (S5()) ReportS5(); // FEAT-SGT-079 (S5)
     if (!f.ct_feeds) {
         return;
@@ -1460,6 +1459,7 @@ void NativeRenderer::RecorderBDeal(bool dispatch, const AmdGpu::Regs& regs) {
 }
 
 void NativeRenderer::AcquireList(Stream& s) {
+    s.s6_made_seen = 0; // FEAT-SGT-079 (S6): a new list leaves its own init point
     chunk_tag_check.recorder_in_second += ContextIndex() != 0 &&
                                           !AmdGpu::Liverpool::OnSecondRecorder(); // FEAT-SGT-079
     if (S3()) NoteListBegun(s); // FEAT-SGT-079 (S3): open from here, for retire marks

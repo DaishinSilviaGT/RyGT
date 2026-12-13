@@ -687,7 +687,7 @@ void NativeRenderer::DispatchDirect() {
     }
     NoteSkippedReads(b, &pipeline->GetStage(Shader::SwStage::Compute)); // FIX-SGT-048
     ReadFillShader(pipeline->GetStage(Shader::SwStage::Compute), b); // NAT-120
-    const bool image_work = device->PendingImageInit() || registry->HasPendingUploads();
+    const bool image_work = InitsPending(s) || registry->HasPendingUploads(); // FEAT-SGT-079 (S6)
 #if !defined(NDEBUG)
     {
         // DIAG-GTS-452: what "image work recorded" is, for listed programs' dispatches.
@@ -1410,7 +1410,7 @@ void NativeRenderer::ResolveDraw(const AmdGpu::Regs& regs) {
             if (!scratch) UNREACHABLE_MSG("Unable to allocate resolve format intermediate");
             std::vector<u64> s5_inited; // FEAT-SGT-079 (S5)
             const bool s5 = s5_books.load(std::memory_order_relaxed) != nullptr;
-            device->RecordPendingImageInit(*s.list, s5 ? &s5_inited : nullptr);
+            RecordInits(s, S6ResolveScratch, s5 ? &s5_inited : nullptr); // FEAT-SGT-079 (S6)
             if (s5) S5Inited(s, s5_inited);
             auto middle = region;
             middle.dstSubresource.baseArrayLayer = 0;
