@@ -104,6 +104,12 @@ struct UploadTicket {
     u32 groups = 0;
     u64 image = 0; ///< native handle
     std::vector<Rhi::BufferImageCopy> copies;
+    /// FEAT-SGT-079 (S8): order-free facts of the candidate, for the sequencer's decision: the
+    /// picture's hash epoch at the copy, whether the old recorder rule found it due (its hash
+    /// differed from the last snapshot's; false: a hash only, no staging), and the way back.
+    u64 epoch = 0;
+    bool old_due = true;
+    std::shared_ptr<LayerHashShared> back; ///< the entry's layer_hash (its s8_restale)
     std::atomic<bool> met{false};       ///< the command thread settled it (a hint for recorders)
     std::atomic<bool> cancelled{false}; ///< a recorder uploaded the texture where no point could go
     std::atomic<u32> settles{0};
@@ -206,6 +212,10 @@ public:
     std::shared_ptr<UploadTicket> s7_ticket;
     std::atomic<bool> s7_open{false};
     std::atomic<u64> s7_gen{0};
+    /// FEAT-SGT-079 (S8): bumped wherever content_hash is forgotten and after an upload a recorder
+    /// recorded itself (the sequencer's hash book is not trusted across one). The sequencer's way
+    /// back is layer_hash->s8_restale.
+    std::atomic<u64> s8_epoch{0};
 
     /// NAT-120: GPU work rewrote the guest memory of this render target from its first byte
     /// (GT Sport clears depth buffers and pictures with a fill shader). Applied at the
@@ -346,6 +356,7 @@ public:
         std::function<void(ImageEntry&, std::shared_ptr<UploadTicket>)> point;
         std::function<void(ImageEntry&)> recorded;
         std::function<void(ImageEntry&)> use; ///< QueueUploadForUse's texture is used next
+        bool decide = false; ///< FEAT-SGT-079 (S8): the sequencer decides whether it is due
     };
     void SetS7Hooks(S7Hooks hooks) {
         s7_hooks = std::move(hooks);
@@ -359,6 +370,17 @@ public:
     std::array<std::atomic<u64>, 10> s7_left{};
     std::atomic<u64> s7_tickets{0}, s7_ticket_bytes{0}, s7_snapshot_ns{0}, s7_unchanged{0};
     std::atomic<u64> s7_tickets_all{0};
+    /// FEAT-SGT-079 (S8): candidates with a hash only (bytes as the last snapshot's), uses that
+    /// joined an open ticket of the same bytes, tickets of 4 MiB or more (the once-a-frame rule
+    /// stays on the recorder for them), the recorder's time on hash-only candidates (ns), and
+    /// pictures marked stale again from the sequencer's way back.
+    std::atomic<u64> s8_hash_only{0}, s8_joined{0}, s8_large{0}, s8_added_ns{0}, s8_restaled{0};
+    /// FEAT-SGT-079 (S8, recorder): applies the sequencer's way back at a use, before the use asks
+    /// for uploads.
+    void S8Check(ImageEntry& entry) {
+        if (entry.layer_hash->s8_restale.load(std::memory_order_relaxed)) [[unlikely]] S8Restale(entry);
+    }
+    void S8Restale(ImageEntry& entry);
     /// FEAT-SGT-079 (S5): called by RecordUploads after each upload it recorded.
     void SetUploadedHook(std::function<void(ImageEntry&)> hook) {
         uploaded_hook = std::move(hook);

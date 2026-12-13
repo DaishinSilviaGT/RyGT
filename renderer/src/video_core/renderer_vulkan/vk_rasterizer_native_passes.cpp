@@ -175,7 +175,7 @@ bool NativeRenderer::DownstreamWanted() {
                           : SnapshotLease::Requested()             ? "snapshot leases off"
                                                                    : nullptr;
         if (why) {
-            LOG_WARNING(Render_Vulkan, "FEAT-SGT-079: SHADGT_RECORDER_B_DOWNSTREAM (1-7) is off: it needs {}", why);
+            LOG_WARNING(Render_Vulkan, "FEAT-SGT-079: SHADGT_RECORDER_B_DOWNSTREAM (1-8) is off: it needs {}", why);
             return false;
         }
         LOG_WARNING(Render_Vulkan, "FEAT-SGT-079: downstream ordering (test): each recorder records into and "
@@ -212,7 +212,7 @@ bool NativeRenderer::Downstream() const {
         return true;
     }
     static const bool logged = [] {
-        LOG_WARNING(Render_Vulkan, "FEAT-SGT-079: SHADGT_RECORDER_B_DOWNSTREAM (1-7) is off: SHADGT_RECORDER_B_QUEUE=1 "
+        LOG_WARNING(Render_Vulkan, "FEAT-SGT-079: SHADGT_RECORDER_B_DOWNSTREAM (1-8) is off: SHADGT_RECORDER_B_QUEUE=1 "
                                    "is not in force");
         return true;
     }();
@@ -477,6 +477,7 @@ void NativeRenderer::ReportRequests() {
                 take(f.keyed_later), take(f.keyed_earlier), take(f.keyed_timeouts), take(f.recorder_feeds), take(f.ct_would_feed),
                 take(f.feed_threshold_differs), take(f.feed_idle_differs), take(f.ct_request_ns) / 1000,
                 take(f.ct_stamp_ns) / 1000, take(f.req_parked), take(f.req_parked_max_ns) / 1000, in_queue);
+    if (S8()) ReportS8(); // FEAT-SGT-079 (S8): first, it reads S5's user check
     if (S7()) ReportS7(); // FEAT-SGT-079 (S7): first, it reads S5's user check
     if (S6()) ReportS6(); // FEAT-SGT-079 (S6): first, it reads S5's user check
     if (S5()) ReportS5(); // FEAT-SGT-079 (S5)

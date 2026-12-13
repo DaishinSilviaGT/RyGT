@@ -1977,6 +1977,7 @@ void ImageRegistry::GpuWrote(VAddr address, u64 size, const std::array<u32, 2>* 
                 }();
                 if (forget_hash) {
                     entry.content_hash = 0;
+                    entry.s8_epoch.fetch_add(1, std::memory_order_relaxed); // FEAT-SGT-079 (S8)
 #ifndef NDEBUG
                     static std::atomic<u32> logged{};
                     if (const u32 n = logged++; n < 40 || n % 2000 == 0) {
@@ -2356,6 +2357,7 @@ bool ImageRegistry::LazyUploads() {
 // again).
 static void ForgetUploadedHash(ImageEntry& entry) {
     entry.content_hash = 0;
+    entry.s8_epoch.fetch_add(1, std::memory_order_relaxed); // FEAT-SGT-079 (S8)
     static std::atomic<u32> logged{};
     if (const u32 n = logged.fetch_add(1, std::memory_order_relaxed); n < 16 || n % 256 == 0) {
         LOG_WARNING(Render_Vulkan,
@@ -2422,6 +2424,33 @@ bool ImageRegistry::TakeTicket(ImageEntry& entry, std::vector<std::unique_ptr<Rh
     if (size <= HashedSize) { // hashed as today (FIX-160: a safe read; wholly readable, S7Reason)
         ticket->hash = Core::HashGuestBytes(info.guest_address, size) | 1;
         if (ticket->hash == entry.content_hash) {
+            if (s7_hooks.decide) [[unlikely]] {
+                // FEAT-SGT-079 (S8): the bytes hash as the last snapshot's (the old rule: not due).
+                // An open ticket of these bytes already has this use's point (S7Collect); else a
+                // candidate with the hash only goes to the sequencer, which decides from its own
+                // book. No bytes are copied: found due, it hands the picture back stale. It is not
+                // published as the open ticket (it records nothing): only this use's point holds it.
+                {
+                    std::scoped_lock lock{entry.sources_mutex};
+                    if (entry.s7_ticket && entry.s7_ticket->hash == ticket->hash &&
+                        !entry.s7_ticket->met.load(std::memory_order_acquire)) {
+                        s8_joined.fetch_add(1, std::memory_order_relaxed);
+                        return true;
+                    }
+                }
+                ticket->old_due = false;
+                ticket->epoch = entry.s8_epoch.load(std::memory_order_relaxed);
+                ticket->back = entry.layer_hash;
+                ticket->image = entry.image->NativeHandle();
+                ticket->gen = entry.s7_gen.fetch_add(1, std::memory_order_relaxed) + 1;
+                s8_hash_only.fetch_add(1, std::memory_order_relaxed);
+                s7_tickets_all.fetch_add(1, std::memory_order_relaxed);
+                s7_hooks.point(entry, std::move(ticket));
+                s8_added_ns.fetch_add(u64(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                              std::chrono::steady_clock::now() - from).count()),
+                                      std::memory_order_relaxed);
+                return true;
+            }
             s7_unchanged.fetch_add(1, std::memory_order_relaxed);
             return true; // today's rule: not uploaded again
         }
@@ -2434,6 +2463,7 @@ bool ImageRegistry::TakeTicket(ImageEntry& entry, std::vector<std::unique_ptr<Rh
     if (!snapshot || !snapshot->Mapped()) {
         s7_left[6].fetch_add(1, std::memory_order_relaxed);
         entry.content_hash = 0; // its hash was not taken for an upload
+        entry.s8_epoch.fetch_add(1, std::memory_order_relaxed); // FEAT-SGT-079 (S8)
         return false; // today's path tries (and retries) on its own
     }
     if (!Core::RytyMemory::GuardedCopy(snapshot->Mapped(), reinterpret_cast<const void*>(info.guest_address),
@@ -2490,6 +2520,11 @@ bool ImageRegistry::TakeTicket(ImageEntry& entry, std::vector<std::unique_ptr<Rh
     entry.last_stale = 255;
     if (uploaded_hook) ticket->s5_serial = entry.s5_uploads.fetch_add(1, std::memory_order_relaxed) + 1;
     ticket->gen = entry.s7_gen.fetch_add(1, std::memory_order_relaxed) + 1;
+    if (s7_hooks.decide) [[unlikely]] { // FEAT-SGT-079 (S8): the sequencer decides from these
+        ticket->epoch = entry.s8_epoch.load(std::memory_order_relaxed);
+        ticket->back = entry.layer_hash;
+        if (size >= HashedSize) s8_large.fetch_add(1, std::memory_order_relaxed);
+    }
     {
         std::scoped_lock lock{entry.sources_mutex};
         entry.s7_ticket = ticket;
@@ -2528,6 +2563,19 @@ void ImageRegistry::RecordTicket(u64 native_cmdbuf, const UploadTicket& t) {
     }
     list->CopyBufferToNativeImage(linear, t.image, t.copies);
     list->Barrier(Rhi::ScopeTransfer, Rhi::ScopeDraw | Rhi::ScopeCompute);
+}
+
+// FEAT-SGT-079 (S8, recorder): the sequencer found a hash-only candidate due (its book holds other
+// bytes for the picture): stale again with its hash forgotten, so the use about to ask for
+// uploads copies its bytes.
+void ImageRegistry::S8Restale(ImageEntry& entry) {
+    if (!entry.layer_hash->s8_restale.exchange(false, std::memory_order_acq_rel)) {
+        return;
+    }
+    entry.content_hash = 0;
+    entry.s8_epoch.fetch_add(1, std::memory_order_relaxed);
+    MarkStale(entry, Stale::CpuWrite);
+    s8_restaled.fetch_add(1, std::memory_order_relaxed);
 }
 
 u32 ImageRegistry::RecordUploads(Rhi::CommandList& list, std::span<ImageEntry* const> bound,
@@ -2969,6 +3017,7 @@ u32 ImageRegistry::RecordUploads(Rhi::CommandList& list, std::span<ImageEntry* c
             uploaded_hook(*entry); // FEAT-SGT-079 (S5)
         }
         if (s7_hooks.recorded) [[unlikely]] {
+            entry->s8_epoch.fetch_add(1, std::memory_order_relaxed); // FEAT-SGT-079 (S8)
             s7_hooks.recorded(*entry); // FEAT-SGT-079 (S7): later than its tickets
         }
         ++uploaded;

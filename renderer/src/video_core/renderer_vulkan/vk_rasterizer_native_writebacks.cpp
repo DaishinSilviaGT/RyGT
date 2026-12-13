@@ -803,6 +803,7 @@ void NativeRenderer::PrepareImages(std::span<const Native::ImageEntry* const> bo
     const bool init = InitsPending(Ctx().stream); // FEAT-SGT-079 (S6): see there
     trace.Next(1);
     registry->SetUploadFrame(frame); // PERF-GTS-384
+    if (S8()) [[unlikely]] S8Uses(bound); // FEAT-SGT-079 (S8): the sequencer's way back first
     // PERF-109: the stale textures the work uses, with the uploads queued.
     const bool bound_stale = std::ranges::any_of(bound, [&](const Native::ImageEntry* entry) {
         return entry && entry->from_cpu && registry->UploadDue(*entry);
@@ -919,7 +920,24 @@ struct NativeRenderer::S5Books {
     /// Command thread only: per picture, the last upload it knows of.
     struct S7Book {
         u64 gen = 0;
+        u64 hash = 0, epoch = 0; ///< FEAT-SGT-079 (S8): its bytes' hash (0: not known), epoch
     };
+    /// FEAT-SGT-079 (S8): the sequencer decides whether a candidate is due. Due (recorded), not
+    /// due (same bytes as its last upload; replaced or cancelled), each against the old recorder
+    /// rule; discarded candidates (hashes), their snapshots and bytes; hash-only candidates found
+    /// due (handed back stale); uses the recorder skipped; time (ns).
+    bool s8 = false;
+    std::atomic<u64> s8_due{0}, s8_same{0}, s8_gone{0}, s8_due_old_not{0}, s8_same_old_due{0};
+    std::atomic<u64> s8_gone_old_due{0}, s8_discards{0}, s8_discard_snaps{0}, s8_discard_bytes{0};
+    std::atomic<u64> s8_back{0}, s8_skipped{0}, s8_ns{0};
+
+    void S8Discard(const Native::UploadTicket& t) {
+        s8_discards.fetch_add(1, std::memory_order_relaxed);
+        if (t.staging) {
+            s8_discard_snaps.fetch_add(1, std::memory_order_relaxed);
+            s8_discard_bytes.fetch_add(t.size, std::memory_order_relaxed);
+        }
+    }
     std::unordered_map<u64, S7Book> s7_book;
 
     void Advance(u64 f) {
@@ -1074,9 +1092,31 @@ struct NativeRenderer::S5Books {
         bool upload = false;
         if (t.cancelled.load(std::memory_order_acquire) || t.gen <= k.gen) {
             s7_replaced.fetch_add(1, std::memory_order_relaxed);
+            if (s8) { // FEAT-SGT-079 (S8): not due, newer bytes are there (or a recorder's upload)
+                s8_gone.fetch_add(1, std::memory_order_relaxed);
+                if (t.old_due) s8_gone_old_due.fetch_add(1, std::memory_order_relaxed);
+                S8Discard(t);
+            }
+        } else if (s8 && t.hash != 0 && t.hash == k.hash && t.epoch == k.epoch) {
+            // FEAT-SGT-079 (S8): not due, the picture holds these bytes from its last upload here.
+            k.gen = t.gen;
+            s8_same.fetch_add(1, std::memory_order_relaxed);
+            if (t.old_due) s8_same_old_due.fetch_add(1, std::memory_order_relaxed);
+            S8Discard(t);
+        } else if (s8 && !t.staging) {
+            // FEAT-SGT-079 (S8): due, but a hash only: the next use marks the picture stale again.
+            t.back->s8_restale.store(true, std::memory_order_release);
+            s8_back.fetch_add(1, std::memory_order_relaxed);
+            s8_due_old_not.fetch_add(1, std::memory_order_relaxed);
         } else {
             upload = true;
             k.gen = t.gen;
+            if (s8) { // FEAT-SGT-079 (S8): due, recorded
+                k.hash = t.hash;
+                k.epoch = t.epoch;
+                s8_due.fetch_add(1, std::memory_order_relaxed);
+                if (!t.old_due) s8_due_old_not.fetch_add(1, std::memory_order_relaxed);
+            }
         }
         s7_settled_all.fetch_add(1, std::memory_order_relaxed);
         if (upload) {
@@ -1088,9 +1128,10 @@ struct NativeRenderer::S5Books {
         }
         (taker ? s7_same : s7_earlier).fetch_add(1, std::memory_order_relaxed);
         t.met.store(true, std::memory_order_release);
-        s7_ct_ns.fetch_add(u64(std::chrono::duration_cast<std::chrono::nanoseconds>(
-                                   std::chrono::steady_clock::now() - from).count()),
-                           std::memory_order_relaxed);
+        const u64 spent = u64(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                  std::chrono::steady_clock::now() - from).count());
+        s7_ct_ns.fetch_add(spent, std::memory_order_relaxed);
+        if (s8) s8_ns.fetch_add(spent, std::memory_order_relaxed); // FEAT-SGT-079 (S8)
         if (t.s5_serial != 0) { // S5's books: the picture holds this upload's content from here
             S5Note note{.kind = S5UploadDone, .id = t.id, .a = t.s5_serial, .key = t.key};
             Run(note);
@@ -1103,6 +1144,7 @@ struct NativeRenderer::S5Books {
         if (s7_book.size() > (u64{1} << 20)) s7_book.clear();
         S7Book& k = s7_book[id];
         k.gen = std::max(k.gen, gen);
+        k.hash = 0; // FEAT-SGT-079 (S8): what it uploaded is not in the book
     }
 
     void S6Trim() {
@@ -1405,12 +1447,76 @@ void NativeRenderer::InstallS7() {
             books->s7_cancelled.fetch_add(1, std::memory_order_relaxed);
         }
     };
-    hooks.use = [](Native::ImageEntry& entry) {
+    hooks.use = [this, s8 = S8()](Native::ImageEntry& entry) {
+        if (s8) [[unlikely]] registry->S8Check(entry); // FEAT-SGT-079 (S8): the way back first
         if (auto ticket = OpenTicket(entry)) t_s7_used.push_back(std::move(ticket));
     };
+    hooks.decide = S8(); // FEAT-SGT-079 (S8)
+    s5_books.load(std::memory_order_acquire)->s8 = hooks.decide;
     registry->SetS7Hooks(std::move(hooks));
     LOG_WARNING(Render_Vulkan, "FEAT-SGT-079: S7: uploads of textures the CPU wrote are decided and recorded "
                                "by the command thread (the recorder copies their bytes where it reads them today)");
+    if (S8()) {
+        LOG_WARNING(Render_Vulkan, "FEAT-SGT-079: S8: whether such an upload is due is decided by the sequencer "
+                                   "(the command thread) in job order from its own book; the recorder hands "
+                                   "candidates (bytes, or a hash only), and keeps the once-a-frame rule for "
+                                   "textures of 4 MiB or more");
+    }
+}
+
+// FEAT-SGT-079 (SHADGT_RECORDER_B_DOWNSTREAM=8, S8): the "is it due" decision of those uploads
+// moves to the sequencer. A recorder, at a use whose texture was written since the last
+// snapshot (needs_upload: set by the page watch, cleared by the recorder that reads the bytes
+// into a candidate), hashes the bytes and copies them (old rule: due) or hands the hash alone
+// (old rule: not due), or joins the open ticket of the same bytes. The sequencer, at the first
+// point it replays, decides from its book (S7Book: the hash and epoch of the last upload it
+// recorded, its upload numbers): older bytes than those there are dropped, the same bytes are
+// not due, others are recorded; a hash-only candidate found due is handed back (s8_restale) and
+// the picture's next use marks it stale with its hash forgotten. Kept on the recorder: the page
+// watch and the once-a-frame rule of textures of 4 MiB or more (ImageRegistry::UploadDue).
+void NativeRenderer::S8Uses(std::span<const Native::ImageEntry* const> bound) {
+    S5Books* const books = s5_books.load(std::memory_order_acquire);
+    if (!books) {
+        return;
+    }
+    u64 skipped = 0;
+    for (const Native::ImageEntry* entry : bound) {
+        if (!entry || !entry->from_cpu) continue;
+        auto& e = const_cast<Native::ImageEntry&>(*entry);
+        registry->S8Check(e);
+        if (e.s7_gen.load(std::memory_order_relaxed) != 0 && !e.needs_upload.load(std::memory_order_relaxed)) {
+            ++skipped; // a texture that had a candidate, not written since its last one
+        }
+    }
+    if (skipped) books->s8_skipped.fetch_add(skipped, std::memory_order_relaxed);
+}
+
+void NativeRenderer::ReportS8() {
+    S5Books* const b = s5_books.load(std::memory_order_acquire);
+    if (!b) {
+        return;
+    }
+    const auto take = [](std::atomic<u64>& v) { return v.exchange(0, std::memory_order_relaxed); };
+    const u64 full = registry->s7_tickets.load(std::memory_order_relaxed); // S7's line takes it
+    const u64 hash_only = take(registry->s8_hash_only);
+    const u64 due = take(b->s8_due), back = take(b->s8_back), same = take(b->s8_same), gone = take(b->s8_gone);
+    const u64 same_old = take(b->s8_same_old_due), gone_old = take(b->s8_gone_old_due);
+    LOG_WARNING(Render_Vulkan,
+                "FEAT-SGT-079 downstream S8 in 10 s: uses the recorder skipped (no write since a candidate's "
+                "bytes were read) {}; candidates handed to the sequencer {} (with bytes {}, hash only {}), uses "
+                "that joined an open ticket of the same bytes {}; decided by the sequencer: due {} (recorded {}, "
+                "hash only so handed back stale {}), not due {} (same bytes as its last upload {}, replaced or "
+                "cancelled {}); against the recorder's old rule: due where it said not {}, not due where it said "
+                "due {} (same bytes {}, replaced or cancelled {}); discarded: hashes {}, snapshots {} ({} KiB); "
+                "pictures marked stale again at a use {} | kept on the recorder: once-a-frame textures of 4 MiB "
+                "or more {} | checks (must be 0 in turn): handed back stale {}, a user replayed before its upload "
+                "{} | recorder on hash-only candidates {} us, sequencer settling (all of it, as S7's) {} us",
+                take(b->s8_skipped), full + hash_only, full, hash_only, take(registry->s8_joined), due + back, due,
+                back, same + gone, same, gone, take(b->s8_due_old_not),
+                same_old + gone_old, same_old, gone_old, take(b->s8_discards), take(b->s8_discard_snaps),
+                take(b->s8_discard_bytes) >> 10, take(registry->s8_restaled), take(registry->s8_large), back,
+                b->use_early.load(std::memory_order_relaxed), take(registry->s8_added_ns) / 1000,
+                take(b->s8_ns) / 1000);
 }
 
 void NativeRenderer::S7Collect(Stream& s, std::span<const Native::ImageEntry* const> bound,

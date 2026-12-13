@@ -113,7 +113,7 @@ class ComputePipeline;
 
 /// FEAT-SGT-079: SHADGT_RECORDER_B_DOWNSTREAM's level (0 off, 1-DownstreamTop). The one parse:
 /// every reader takes the level from here, so a new level cannot be half accepted.
-inline constexpr int DownstreamTop = 7;
+inline constexpr int DownstreamTop = 8;
 inline int DownstreamEnvLevel() {
     const char* env = std::getenv("SHADGT_RECORDER_B_DOWNSTREAM");
     return env && env[0] >= '1' && env[0] <= '0' + DownstreamTop ? env[0] - '0' : 0;
@@ -2640,6 +2640,17 @@ private:
     /// Points for `bound`'s open tickets before work recorded outside PrepareImages (dispatch).
     void S7Uses(Stream& s, std::span<const Native::ImageEntry* const> bound);
     void ReportS7();
+    /// FEAT-SGT-079 (SHADGT_RECORDER_B_DOWNSTREAM=8, S8): as S7, and whether such an upload is due
+    /// is decided by the sequencer (the command thread) in job order from its own book: the
+    /// recorder hands a candidate (bytes, or a hash only when they hash as the last snapshot's),
+    /// and the sequencer records it, discards it, or hands the picture back stale.
+    bool S8() const {
+        return DownstreamLevel() >= 8 && S7();
+    }
+    /// The sequencer's way back for `bound`, before the use asks for uploads; counts the uses
+    /// skipped (no write since a candidate's bytes were read).
+    void S8Uses(std::span<const Native::ImageEntry* const> bound);
+    void ReportS8();
     enum S5Kind : u32 {
         S5UploadDone = 1, S5UploadUse, S5InitDone, S5InitUse, S5WbDeferred, S5WbPulled, S5WbCopied, S5Kinds
     };
