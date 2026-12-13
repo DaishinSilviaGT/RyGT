@@ -529,7 +529,7 @@ GraphicsPipeline::GraphicsPipeline(
     vk::PipelineCache pipeline_cache, std::span<const Shader::Info*, MaxShaderStages> infos,
     std::span<const Shader::RuntimeInfo, MaxShaderStages> runtime_infos,
     const Shader::Gcn::FetchShaderData* fetch_shader_, std::span<const vk::ShaderModule> modules,
-    SerializationSupport& sdata, bool preloading)
+    SerializationSupport& sdata, bool preloading, bool try_whole_binary)
     : Pipeline{instance, scheduler, desc_heap, profile, pipeline_cache}, key{key_} {
     if (infos[u32(Shader::SwStage::TessellationControl)]) {
         const auto& tcs = runtime_infos[u32(Shader::SwStage::TessellationControl)].sw.tcs;
@@ -1319,6 +1319,21 @@ GraphicsPipeline::GraphicsPipeline(
     // AMD-322 / SHD-001: whether libraries keep link-time data for a second, optimized link.
     const bool lto_relink = compile_policy.background_optimization;
     if (compile_policy.libraries) {
+        // PERF-SGT-471: whole prewarm left no stage libraries for a released pipeline. Restore
+        // its binary if possible. A miss or driver refusal still takes the usual fast-link path.
+        if (try_whole_binary && amd_policy) {
+            HeavyBuildGate gate{tessellated};
+            pipeline = PipelineBinaryStore::TryLoadWholeGraphics(instance, device, pipeline_info);
+            if (pipeline) {
+                SetObjectName(device, *pipeline, "Graphics Pipeline {}", debug_str);
+#ifdef SHADGT_DIAGNOSTICS
+                const auto elapsed = std::chrono::steady_clock::now() - create_start;
+                LOG_INFO(Render_Vulkan, "PERF-SGT-471: {} restored from whole binary in {:.1f} ms",
+                         debug_str, std::chrono::duration<double, std::milli>(elapsed).count());
+#endif
+                return;
+            }
+        }
         // PERF-017: a pipeline first needed during play is built from four separately compiled
         // libraries and linked without cross-stage optimization, which the driver does in a
         // fraction of a full compile. A worker then links the same libraries with link-time
