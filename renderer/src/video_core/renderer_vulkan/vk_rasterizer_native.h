@@ -114,10 +114,12 @@ class ComputePipeline;
 
 /// FEAT-SGT-079: SHADGT_RECORDER_B_DOWNSTREAM's level (0 off, 1-DownstreamTop). The one parse:
 /// every reader takes the level from here, so a new level cannot be half accepted.
-inline constexpr int DownstreamTop = 9;
+inline constexpr int DownstreamTop = 10;
 inline int DownstreamEnvLevel() {
     const char* env = std::getenv("SHADGT_RECORDER_B_DOWNSTREAM");
-    return env && env[0] >= '1' && env[0] <= '0' + DownstreamTop ? env[0] - '0' : 0;
+    // FEAT-SGT-079 (S10): "10" (and no further digit) is level 10; the rest as before (one digit).
+    if (env && env[0] == '1' && env[1] == '0' && !(env[2] >= '0' && env[2] <= '9')) return 10;
+    return env && env[0] >= '1' && env[0] <= '9' ? env[0] - '0' : 0;
 }
 
 class NativeRenderer {
@@ -2687,6 +2689,27 @@ private:
     bool S9() const {
         return DownstreamLevel() >= 9 && S8();
     }
+    /// FEAT-SGT-079 (SHADGT_RECORDER_B_DOWNSTREAM=10, S10): as S9, and every change of the region
+    /// map becomes a job-stamped intent in a shared log, which the sequencer applies in job order
+    /// to its own map; each recorder read compares the view snapshot + the intents below its job
+    /// gives with the live map, which stays the one used (vk_rasterizer_native_map.cpp).
+    bool S10() const {
+        return DownstreamLevel() >= 10 && S9();
+    }
+    /// The live region index was rebuilt (a change of `regions`): its intent (buffer_map_mutex
+    /// held exclusively).
+    void S10Rebuilt();
+    /// Hands this thread's intents to the sequencer (with no index lock held).
+    void S10Emit();
+    /// Around a function that rebuilds the index under buffer_map_mutex: emits at its end.
+    struct S10EmitScope {
+        NativeRenderer& n;
+        ~S10EmitScope() {
+            if (n.S10()) n.S10Emit();
+        }
+    };
+    void S10Read(VAddr begin, VAddr end);
+    void ReportS10();
     enum S5Kind : u32 {
         S5UploadDone = 1, S5UploadUse, S5InitDone, S5InitUse, S5WbDeferred, S5WbPulled, S5WbCopied, S5Kinds
     };

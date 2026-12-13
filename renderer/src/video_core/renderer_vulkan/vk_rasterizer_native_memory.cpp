@@ -338,6 +338,7 @@ u32 NativeRenderer::DropRegionsOver(VAddr address, u64 size, u32 mirror_reason) 
     // NAT-146, FIX-GT7-086: regions over the range go (the device frees their buffers once the
     // GPU is done with them), and the mirrors over it. With `mutex` held. Returns how many.
     TurnStop turn_stop{*this, 3}; // FEAT-SGT-079: before any lock
+    S10EmitScope s10_emit{*this}; // FEAT-SGT-079 (S10): its intent, once the locks are released
     u32 dropped = 0;
     std::vector<std::pair<VAddr, VAddr>> map_dropped; // FEAT-SGT-079 (SHADGT_RECORDER_B_MAP=1)
     {

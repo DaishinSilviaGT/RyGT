@@ -20,6 +20,7 @@ void NativeRenderer::RebuildRegionIndex() {
         region_ends.push_back(region.end);
         region_ptrs.push_back(&region);
     }
+    if (S10()) S10Rebuilt(); // FEAT-SGT-079 (S10): the change, as a job-stamped intent
 }
 
 NativeRenderer::Region* NativeRenderer::RegionOver(VAddr address, u64 size) {
@@ -50,6 +51,7 @@ u64 RegionGrowSlack() {
 NativeRenderer::Region* NativeRenderer::MakeRegion(VAddr address, u64 size, bool write) {
     Native::OrderedTiming::Scope ordered_timing{Native::OrderedTiming::MakeRegion}; // DIAG-SGT-023
     TurnStop turn_stop{*this, 0}; // FEAT-SGT-079: before any lock
+    S10EmitScope s10_emit{*this}; // FEAT-SGT-079 (S10): its intents, once the locks are released
     auto* direct = r.buffer_cache.GetDirectMemory();
     // The new region takes in every region it overlaps (their GPU-written contents kept).
     VAddr begin = Common::AlignDown(address, 4096);

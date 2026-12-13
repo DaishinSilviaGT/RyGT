@@ -73,19 +73,71 @@ template <typename Map>
 void MapEraseIn(Map& map, VAddr begin, VAddr end) {
     map.erase(map.lower_bound(begin), map.lower_bound(end));
 }
+
+// FEAT-SGT-079 (SHADGT_RECORDER_B_DOWNSTREAM=10, S10): one change of the region map, stamped
+// with the job that made it (0: no job: the mapping thread, work outside a job): the extents it
+// took out, then those it put in. Immutable once published.
+struct S10Intent {
+    u64 seq = 0, job = 0;
+    bool in_ring = false; ///< met as a marker in its owner's ring (else queued, met by seq)
+    std::vector<std::pair<VAddr, VAddr>> removed, added;
+};
+using S10Map = std::map<VAddr, VAddr>; ///< region extents by begin
+/// Takes an extent out: exactly (true), or whatever overlaps it (false: the map had other extents).
+bool S10Remove(S10Map& map, VAddr begin, VAddr end) {
+    if (const auto it = map.find(begin); it != map.end() && it->second == end) {
+        map.erase(it);
+        return true;
+    }
+    auto it = map.upper_bound(begin);
+    if (it != map.begin() && std::prev(it)->second > begin) --it;
+    while (it != map.end() && it->first < end) it = map.erase(it);
+    return false;
+}
+/// Puts an extent in (false: something overlapped it, taken out first).
+bool S10Add(S10Map& map, VAddr begin, VAddr end) {
+    auto it = map.upper_bound(begin);
+    if (it != map.begin() && std::prev(it)->second > begin) --it;
+    bool clean = true;
+    while (it != map.end() && it->first < end) {
+        it = map.erase(it);
+        clean = false;
+    }
+    map.emplace(begin, end);
+    return clean;
+}
+/// The extents over [begin, end) (sorted).
+std::vector<std::pair<VAddr, VAddr>> S10Over(const S10Map& map, VAddr begin, VAddr end) {
+    std::vector<std::pair<VAddr, VAddr>> out;
+    auto it = map.upper_bound(begin);
+    if (it != map.begin() && std::prev(it)->second > begin) --it;
+    for (; it != map.end() && it->first < end; ++it) out.emplace_back(it->first, it->second);
+    return out;
+}
+/// A recorder thread's view (snapshot + every intent in the log), kept while nothing changed and
+/// its job is not below an intent's.
+struct S10View {
+    u64 version = ~u64{0}, max_job = 0;
+    S10Map map;
+};
+thread_local S10View t_s10_view;
+/// Intents published on this thread, handed to the sequencer once the index lock is released.
+thread_local std::vector<std::shared_ptr<S10Intent>> t_s10_pending;
 } // namespace
 
 /// One change of the page books for the sequencer's shadow: met by the sequencer where a
 /// recorder's ring has it (a marker), or taken from the queue before the next marker numbered
 /// after it.
 struct NativeRenderer::MapEvent {
-    enum Kind : u8 { Set, Clear, Range, Downloads, Take, Use }; ///< Use: FEAT-SGT-079 (S9)
+    /// Use: FEAT-SGT-079 (S9); Structure: FEAT-SGT-079 (S10)
+    enum Kind : u8 { Set, Clear, Range, Downloads, Take, Use, Structure };
     u64 seq = 0;
     u8 kind = 0, book = 0;
     VAddr a = 0, b = 0;
     std::vector<VAddr> pages;
     std::vector<std::array<VAddr, 3>> marks; ///< page, from, to
     std::unique_ptr<MapTakeNote> take;
+    std::shared_ptr<const S10Intent> intent; ///< FEAT-SGT-079 (S10)
 };
 
 struct NativeRenderer::MapBooks {
@@ -171,6 +223,116 @@ struct NativeRenderer::MapBooks {
     Counter s9_download_pages{}, s9_ns{};
     /// Sequencer only: pages it copied that were not filed again since [region, mirror].
     std::array<std::set<VAddr>, 2> placed;
+
+    // FEAT-SGT-079 (SHADGT_RECORDER_B_DOWNSTREAM=10, S10): region map intents.
+    // Publishers (buffer_map_mutex held exclusively): the live index at the last intent, and the
+    // job of the intent that put each extent in.
+    std::vector<std::pair<VAddr, VAddr>> s10_known;
+    std::map<VAddr, u64> s10_made_by;
+    // Under s10_mutex (leaf): the intents published and not yet applied, by seq; the sequencer's
+    // map as of what it applied; the version (changes at each publish and apply).
+    std::mutex s10_mutex;
+    std::map<u64, std::shared_ptr<const S10Intent>> s10_log;
+    std::shared_ptr<const S10Map> s10_snapshot = std::make_shared<const S10Map>();
+    std::atomic<u64> s10_version{0};
+    // Sequencer only: its map, the highest job applied, intents held for an extent not yet made.
+    S10Map s10_map;
+    u64 s10_max_job = 0;
+    std::vector<std::shared_ptr<const S10Intent>> s10_held;
+    Counter s10_held_now{}; ///< s10_held's size, for the report
+    // Counts: published [in a job, no job], extents taken out / put in; applied, held, applied
+    // out of job order (must be 0), not matching the sequencer's map (must be 0), fallback taken
+    // (a change of an extent a higher job made), reads compared / differing (must be 0), whole
+    // map compares / differing (must be 0), log over its cap, recorder and sequencer ns.
+    std::array<Counter, 2> s10_published{};
+    Counter s10_removed{}, s10_added{}, s10_applied{}, s10_held_count{}, s10_out_of_order{};
+    Counter s10_mismatch{}, s10_fallback{}, s10_reads{}, s10_read_differs{}, s10_wholes{};
+    Counter s10_whole_differs{}, s10_log_over{}, s10_recorder_ns{}, s10_ns{}, s10_filtered{};
+
+    /// The extents an intent takes out are all in the sequencer's map.
+    bool S10Ready(const S10Intent& in) const {
+        for (const auto& [b, e] : in.removed) {
+            const auto it = s10_map.find(b);
+            if (it == s10_map.end() || it->second != e) return false;
+        }
+        return true;
+    }
+    /// Sequencer: an intent met in replay order. One that takes out an extent a later intent in
+    /// the log puts in (the fallback: a lower job changed what a higher job made) waits for it.
+    /// A held intent may go once its extents are in and no earlier held one of its job waits.
+    bool S10HeldGoes(size_t index) const {
+        const S10Intent& in = *s10_held[index];
+        for (size_t i = 0; i < index; ++i) {
+            if (in.job != 0 && s10_held[i]->job == in.job) return false;
+        }
+        return S10Ready(in);
+    }
+    void S10Apply(const std::shared_ptr<const S10Intent>& in, bool from_held = false) {
+        const auto from = std::chrono::steady_clock::now();
+        // A job's intents stay in order: one met while an earlier one of its job is held waits
+        // too (a merge is two intents: its old extents out, then the new one in).
+        if (!from_held && in->job != 0 &&
+            std::ranges::any_of(s10_held, [&](const auto& held) { return held->job == in->job; })) {
+            Add(s10_held_count);
+            s10_held.push_back(in);
+            s10_held_now.store(s10_held.size(), std::memory_order_relaxed);
+            Add(s10_ns, MapNs(from));
+            return;
+        }
+        if (!S10Ready(*in) && !from_held) {
+            bool pending = false;
+            {
+                std::scoped_lock lock{s10_mutex};
+                for (const auto& [seq, other] : s10_log) {
+                    if (other == in) continue;
+                    for (const auto& extent : other->added) {
+                        pending |= std::ranges::find(in->removed, extent) != in->removed.end();
+                    }
+                }
+            }
+            if (pending) {
+                Add(s10_held_count);
+                s10_held.push_back(in);
+                s10_held_now.store(s10_held.size(), std::memory_order_relaxed);
+                Add(s10_ns, MapNs(from));
+                return;
+            }
+        }
+        bool matched = true;
+        for (const auto& [b, e] : in->removed) matched &= S10Remove(s10_map, b, e);
+        for (const auto& [b, e] : in->added) matched &= S10Add(s10_map, b, e);
+        if (!matched) Add(s10_mismatch);
+        if (in->job != 0 && in->in_ring && !from_held) { // queued ones are met by seq
+            if (in->job < s10_max_job) {
+                Add(s10_out_of_order);
+            } else {
+                s10_max_job = in->job;
+            }
+        }
+        Add(s10_applied);
+        {
+            auto snapshot = std::make_shared<const S10Map>(s10_map);
+            std::scoped_lock lock{s10_mutex};
+            s10_log.erase(in->seq);
+            s10_snapshot = std::move(snapshot);
+            s10_version.fetch_add(1, std::memory_order_release);
+        }
+        Add(s10_ns, MapNs(from));
+        // Held intents whose extents are now all in.
+        for (bool again = true; again;) {
+            again = false;
+            for (auto it = s10_held.begin(); it != s10_held.end(); ++it) {
+                if (S10HeldGoes(size_t(it - s10_held.begin()))) {
+                    const auto held = std::move(*it);
+                    s10_held.erase(it);
+                    s10_held_now.store(s10_held.size(), std::memory_order_relaxed);
+                    S10Apply(held, true);
+                    again = true;
+                    break;
+                }
+            }
+        }
+    }
 
     static size_t SlotOf(u64 key) {
         return size_t((key * 0x9E3779B97F4A7C15ull) >> (64 - MapSlotBits));
@@ -424,6 +586,9 @@ struct NativeRenderer::MapBooks {
             } else if (e.take) {
                 Take(*e.take);
             }
+            break;
+        case MapEvent::Structure: // FEAT-SGT-079 (S10): a region map intent, in replay order
+            if (e.intent) S10Apply(e.intent);
             break;
         case MapEvent::Use: { // FEAT-SGT-079 (S9): a user that found nothing to copy in its range
             const u32 m = e.book == MapMirrorDirty ? 1 : 0;
@@ -953,6 +1118,188 @@ void NativeRenderer::MapReadStructureSlow(VAddr begin, VAddr end) {
     MapBooks& b = Map();
     if (t_map_pic != MapPicNone) b.PicRead();
     if (const MapReader* r = b.Reader()) b.ReadStructure(*r, begin, end, t_map_use);
+    if (S10()) S10Read(begin, end); // FEAT-SGT-079 (S10)
+}
+
+// FEAT-SGT-079 (SHADGT_RECORDER_B_DOWNSTREAM=10, S10): region map intents. Every change of
+// `regions` (a make, grow or merge in MakeRegion, a drop by an unmap or a per-frame drop) is
+// found where the live index is rebuilt after it, as the extents it took out and put in, and
+// published as an intent stamped with the job that made it: into a shared log at once, and to
+// the sequencer as a marker in the owner's ring (queued by seq from a thread with no ring). The
+// sequencer applies the intents in replay order (job order) to its own map and publishes it as
+// a snapshot. A recorder at job k sees snapshot + the logged intents of jobs up to k (and those
+// with no job): each map read compares that view with the live map, which stays the one used
+// while the turns are on (the view and the live map must agree; nothing reads the view yet).
+// The fallback: an intent that takes out an extent a higher job put in (a lower job's make
+// merging another owner's make: under overlap only) is counted on the recorder, where the make
+// already runs with the other recorders at rest (TurnStop site 0), and the sequencer holds it,
+// with every later intent of its job (a merge is two: old extents out, the new one in), until
+// the intent that put the extent in is applied. Never met while the turns are on. The view holds
+// extents only (no buffers): nothing reads it yet, and mirrors are not in it. Addresses and
+// counts only.
+void NativeRenderer::S10Rebuilt() {
+    const auto from = std::chrono::steady_clock::now();
+    MapBooks& b = Map();
+    std::vector<std::pair<VAddr, VAddr>> now;
+    now.reserve(region_begins.size());
+    for (size_t i = 0; i < region_begins.size(); ++i) now.emplace_back(region_begins[i], region_ends[i]);
+    auto in = std::make_shared<S10Intent>();
+    std::ranges::set_difference(b.s10_known, now, std::back_inserter(in->removed));
+    std::ranges::set_difference(now, b.s10_known, std::back_inserter(in->added));
+    if (in->removed.empty() && in->added.empty()) {
+        return;
+    }
+    const MapWriter w = MapBooks::Writer();
+    in->job = w.job;
+    in->seq = MapSeq();
+    for (const auto& extent : in->removed) {
+        const auto made = b.s10_made_by.find(extent.first);
+        if (in->job != 0 && made != b.s10_made_by.end() && made->second > in->job) {
+            MapBooks::Add(b.s10_fallback); // a higher job made it: the sequencer holds this one
+        }
+        if (made != b.s10_made_by.end()) b.s10_made_by.erase(made);
+    }
+    for (const auto& extent : in->added) b.s10_made_by[extent.first] = in->job;
+    b.s10_known = now;
+    MapBooks::Add(b.s10_published[in->job != 0 ? 0 : 1]);
+    MapBooks::Add(b.s10_removed, in->removed.size());
+    MapBooks::Add(b.s10_added, in->added.size());
+    {
+        std::scoped_lock lock{b.s10_mutex};
+        if (b.s10_log.size() >= (size_t{1} << 16)) {
+            MapBooks::Add(b.s10_log_over);
+        } else {
+            b.s10_log.emplace(in->seq, in);
+        }
+        b.s10_version.fetch_add(1, std::memory_order_release);
+    }
+    // Handed to the sequencer once buffer_map_mutex is released (S10Emit: a ring may wait for
+    // room); the view below (rebuilt, so compared whole with the live map) sees it in the log.
+    t_s10_pending.push_back(std::move(in));
+    MapBooks::Add(b.s10_recorder_ns, MapNs(from));
+    t_s10_view.version = ~u64{0};
+    S10Read(0, 0);
+}
+
+void NativeRenderer::S10Emit() {
+    if (t_s10_pending.empty()) {
+        return;
+    }
+    auto pending = std::move(t_s10_pending);
+    t_s10_pending.clear();
+    Stream* const s = t_ctx ? &t_ctx->stream : nullptr;
+    CommandRing* const ring = s && s->list ? s->cmd.Ring() : nullptr;
+    const bool in_ring = ring && (ring == a_ring.get() || ring == b_ring.get()); // as MapEmit decides
+    for (auto& in : pending) {
+        in->in_ring = in_ring; // (read by the sequencer only, after the marker is published)
+        auto e = std::make_shared<MapEvent>();
+        e->kind = MapEvent::Structure;
+        e->seq = in->seq;
+        e->intent = std::move(in);
+        MapEmit(std::move(e));
+    }
+}
+
+void NativeRenderer::S10Read(VAddr begin, VAddr end) {
+    const auto from = std::chrono::steady_clock::now();
+    MapBooks& b = Map();
+    const bool in_job = t_ctx && !MapPipe::JobItem();
+    const u64 job = in_job ? MapPipe::JobNumber() : 0; // 0: sees every intent
+    S10View& v = t_s10_view;
+    S10Map uncached;
+    const S10Map* view = &v.map;
+    if (v.version != b.s10_version.load(std::memory_order_acquire) || (job != 0 && job < v.max_job)) {
+        std::shared_ptr<const S10Map> snapshot;
+        std::vector<std::shared_ptr<const S10Intent>> log;
+        u64 version = 0;
+        {
+            std::scoped_lock lock{b.s10_mutex};
+            snapshot = b.s10_snapshot;
+            version = b.s10_version.load(std::memory_order_relaxed);
+            log.reserve(b.s10_log.size());
+            for (const auto& [seq, in] : b.s10_log) log.push_back(in);
+        }
+        S10Map map = *snapshot;
+        u64 max_job = 0;
+        bool all = true;
+        for (const auto& in : log) { // by seq: in turn, job order
+            max_job = std::max(max_job, in->job);
+            if (job != 0 && in->job != 0 && in->job > job) {
+                all = false; // a higher job's: not seen from here
+                continue;
+            }
+            for (const auto& [lo, hi] : in->removed) S10Remove(map, lo, hi);
+            for (const auto& [lo, hi] : in->added) S10Add(map, lo, hi);
+        }
+        if (all) {
+            v.version = version;
+            v.max_job = max_job;
+            v.map = std::move(map);
+            // A view rebuilt after a change: compared whole with the live map, so every lookup
+            // until the next change (RegionOver included, not only these reads) is covered.
+            MapBooks::Add(b.s10_wholes);
+            bool same = v.map.size() == region_begins.size();
+            size_t i = 0;
+            for (auto it = v.map.begin(); same && it != v.map.end(); ++it, ++i) {
+                same = it->first == region_begins[i] && it->second == region_ends[i];
+            }
+            if (!same) MapBooks::Add(b.s10_whole_differs);
+        } else {
+            MapBooks::Add(b.s10_filtered); // a higher job's intent left out (in turn: must be 0)
+            uncached = std::move(map);
+            view = &uncached;
+        }
+    }
+    if (begin < end) {
+        // The live extents over the range, from the index the lookups use.
+        std::vector<std::pair<VAddr, VAddr>> live;
+        size_t i = size_t(std::upper_bound(region_ends.begin(), region_ends.end(), begin) -
+                          region_ends.begin());
+        for (; i < region_begins.size() && region_begins[i] < end; ++i) {
+            live.emplace_back(region_begins[i], region_ends[i]);
+        }
+        MapBooks::Add(b.s10_reads);
+        if (S10Over(*view, begin, end) != live) {
+            static std::atomic<u32> logged{};
+            if (logged.fetch_add(1, std::memory_order_relaxed) < 8) { // the first few, a line each
+                LOG_WARNING(Render_Vulkan,
+                            "FEAT-SGT-079 S10: the view from the sequencer's snapshot and the "
+                            "intents up to job {} differs from the live map over {:#x}-{:#x}",
+                            job, begin, end);
+            }
+            MapBooks::Add(b.s10_read_differs);
+        }
+    }
+    MapBooks::Add(b.s10_recorder_ns, MapNs(from));
+}
+
+void NativeRenderer::ReportS10() {
+    MapBooks& b = Map();
+    using B = MapBooks;
+    size_t log_now = 0, map_now = 0;
+    const u64 held_now = b.s10_held_now.load(std::memory_order_relaxed);
+    {
+        std::scoped_lock lock{b.s10_mutex};
+        log_now = b.s10_log.size();
+        map_now = b.s10_snapshot->size();
+    }
+    LOG_WARNING(Render_Vulkan,
+                "FEAT-SGT-079 downstream S10 in 10 s (region map intents; the live map stays the one "
+                "used): intents published {} in a job, {} with no job ({} extents taken out, {} put "
+                "in); applied by the sequencer {}: out of job order {} (must be 0), not matching its "
+                "map {} (must be 0), held for an extent a later intent makes {} (must be 0 in turn); "
+                "fallback taken (a lower job changed an extent a higher job made) {} (must be 0 in "
+                "turn); recorder views: reads compared {}, view differs from the live map {} (must "
+                "be 0), views rebuilt after a change and compared whole with the live map {}, "
+                "differs {} (must be 0), views that left out a higher job's intent {} (must be 0 "
+                "in turn); log over its cap {} (must be 0); now: intents not yet applied {}, held "
+                "{}, the sequencer's map {} regions; recorders {} us, sequencer {} us",
+                B::Take(b.s10_published[0]), B::Take(b.s10_published[1]), B::Take(b.s10_removed),
+                B::Take(b.s10_added), B::Take(b.s10_applied), B::Take(b.s10_out_of_order),
+                B::Take(b.s10_mismatch), B::Take(b.s10_held_count), B::Take(b.s10_fallback),
+                B::Take(b.s10_reads), B::Take(b.s10_read_differs), B::Take(b.s10_wholes),
+                B::Take(b.s10_whole_differs), B::Take(b.s10_filtered), B::Take(b.s10_log_over), log_now, held_now, map_now,
+                B::Take(b.s10_recorder_ns) / 1000, B::Take(b.s10_ns) / 1000);
 }
 
 void NativeRenderer::MapReadPages(MapBook book, VAddr begin, VAddr end, u8 use) {
