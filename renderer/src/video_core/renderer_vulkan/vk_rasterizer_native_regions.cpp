@@ -466,6 +466,7 @@ void NativeRenderer::SortRegionWrites() {
         return;
     }
     HitReaderCheck(); // FEAT-SGT-079 (HITS): may drop mirrors a record names
+    KeepFlush keep_flush{*this}; // FEAT-SGT-079 (KEEPS): the mirrors kept here, at the end
     // FEAT-SGT-079: asked only before a mirror is dropped here (no lock held there); marking
     // pages dirty does not ask. Stack retirements ask in DropMirrors.
     std::optional<TurnStop> turn_stop;
@@ -613,7 +614,7 @@ void NativeRenderer::SortRegionWrites() {
                     retired_watch_ranges.emplace_back(dropped.begin, dropped.end);
                     std::unique_lock map_lock{buffer_map_mutex};
                     NoteOwnedMapChange(); // PERF-GT7-133
-                    mirrors.erase(found); // freed once the GPU is done with it
+                    MirrorErase(found); // freed once the GPU is done with it (KEEPS: kept)
                     RebuildMirrorIndex(); // PERF-SGT-046
                 }
                 books.lock();
@@ -1068,6 +1069,7 @@ void NativeRenderer::MakePendingMirrors() {
     // FEAT-SGT-079: in a work (the other recorder cannot change the maps then) asked only before
     // the mirror map changes (a cold-mirror eviction or a new mirror), with no lock held there;
     // queueing ranges again does not ask. Outside a work asked here, as before.
+    KeepFlush keep_flush{*this}; // FEAT-SGT-079 (KEEPS): the mirrors kept here, at the end
     std::optional<TurnStop> turn_stop;
     if (t_work_depth == 0) turn_stop.emplace(*this, 5);
     std::vector<std::pair<VAddr, VAddr>> pending;
@@ -1292,7 +1294,7 @@ void NativeRenderer::MakePendingMirrors() {
                     buffer_log.Note(it->second.begin, it->second.end, true);
                     retired_watch_ranges.emplace_back(it->second.begin, it->second.end);
                     NoteOwnedMapChange(); // PERF-GT7-133
-                    it = mirrors.erase(it);
+                    it = MirrorErase(it); // FEAT-SGT-079 (KEEPS): kept
                 } else {
                     ++it;
                 }
@@ -1391,7 +1393,7 @@ void NativeRenderer::MakePendingMirrors() {
                 if (map_count) map_made.push_back({MapMirrorReplaced, it->second.begin, it->second.end, false}); // FEAT-SGT-079
                 retired_watch_ranges.emplace_back(it->second.begin, it->second.end);
                 NoteOwnedMapChange(); // PERF-GT7-133
-                it = mirrors.erase(it); // freed once the GPU is done with it
+                it = MirrorErase(it); // freed once the GPU is done with it (KEEPS: kept)
             }
             RebuildMirrorIndex(); // PERF-SGT-046
         }
@@ -1445,6 +1447,7 @@ void NativeRenderer::DropMirrors(VAddr address, u64 size, u32 diagnostic_reason)
             return;
         }
     }
+    KeepFlush keep_flush{*this}; // FEAT-SGT-079 (KEEPS): the mirrors kept here, at the end
     TurnStop turn_stop{*this, 2};
     for (auto it = FirstMirror(address); it != mirrors.end() && it->second.begin < address + size;) {
         if(diagnostic_reason!=~u32{0} && MirrorDiagnosticEnabled())
@@ -1460,7 +1463,7 @@ void NativeRenderer::DropMirrors(VAddr address, u64 size, u32 diagnostic_reason)
         retired_watch_ranges.emplace_back(it->second.begin, it->second.end);
         std::unique_lock map_lock{buffer_map_mutex};
         NoteOwnedMapChange(); // PERF-GT7-133
-        it = mirrors.erase(it); // freed once the GPU is done with it
+        it = MirrorErase(it); // freed once the GPU is done with it (KEEPS: kept)
         RebuildMirrorIndex(); // PERF-SGT-046
     }
 }

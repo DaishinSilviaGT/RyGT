@@ -216,6 +216,7 @@ void NativeRenderer::ResolveRetireMarks() {
     // FEAT-SGT-079 (S3, the command thread, at a submit): oldest first, a batch is resolved once
     // every list it names has run here and its submit is known; it is freed once the latest of
     // those submits (and its own tick + 2) is done.
+    if (KeepsOn()) KeepsSequencerSweep(); // FEAT-SGT-079 (KEEPS): keeps due since their marker
     RetireMarks& k = retire_marks;
     if (k.closed.load(std::memory_order_acquire)) return; // the device frees what is left
     using Follow = Scheduler::MergeFollow;

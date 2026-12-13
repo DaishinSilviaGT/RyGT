@@ -236,6 +236,10 @@ public:
     static constexpr u64 JobBooksWindow() noexcept {
         return JobInfoSize;
     }
+    /// FEAT-SGT-079 (KEEPS): whether those books are kept (EnableJobInfo).
+    static bool JobBooksOn() noexcept {
+        return job_before != nullptr;
+    }
     /// FEAT-SGT-079: how many of an owner's jobs have been recorded. Each thread counts the jobs
     /// it finishes; a second owner's job the recorder kept is counted by the recorder (and in
     /// OwnerJobsKept: one thread writing the other's count, which must go before overlap).

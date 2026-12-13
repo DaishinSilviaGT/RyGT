@@ -1138,6 +1138,9 @@ private:
         DirtyFlag dirty_any; ///< FEAT-SGT-079: !dirty_pages.empty(), read with no lock
         u64 used_frame = 0;
         std::vector<u64> hashes; ///< FIX-176: guest memory per 64 KB granule when last verified
+        /// FEAT-SGT-079 (KEEPS): as ImageEntry::keep_state (0 in the map, 1 kept, 2 released);
+        /// read and written through std::atomic_ref.
+        u8 keep_state = 0;
     };
     static constexpr u64 MirrorGranule = u64{64} * 1024; ///< FIX-176
     VAddr mirror_verify_cursor = 0;            ///< FIX-176
@@ -1456,6 +1459,44 @@ private:
         HitRun& operator=(const HitRun&) = delete;
     };
     void ReportHits();
+    /// FEAT-SGT-079 (KEEPS, SHADGT_RECORDER_B_KEEPS=1, test; off by default): a mirror or picture
+    /// taken out of its map is retired as before (index, books, generation, watch ranges) but its
+    /// object, buffer or image and views are kept, so a recorder that still names one never
+    /// meets it freed. Each drop is stamped with the highest job any recorder has taken (read
+    /// after the unlink) and sends a marker down its own ring; the sequencer frees the keep once
+    /// it met that marker and every job up to the stamp is recorded. The freed shell waits 2 s
+    /// (keep_state 2) so a late reader is counted, not crashed. Off: erased and destroyed as before.
+    /// See vk_rasterizer_native_eviction.cpp.
+    static bool KeepsOn();
+    struct KeepBook;
+    std::shared_ptr<KeepBook> keep_book;
+    /// Erases a mirror (under buffer_map_mutex, as before), or with KEEPS takes its node out and
+    /// keeps it. Returns the next mirror.
+    std::map<VAddr, Mirror>::iterator MirrorErase(std::map<VAddr, Mirror>::iterator it);
+    /// EvictImages: the pictures its Evict calls took out and the views on_evict took from them;
+    /// `pooled` of them gave their image to the recycle pool (not kept), `bypassed` went as
+    /// before (memory pressure).
+    void KeepImages(std::vector<std::unique_ptr<Native::ImageEntry>>&& entries,
+                    std::vector<vk::UniqueImageView>&& views, u32 pooled, u32 bypassed);
+    /// This thread's keeps since its last flush go to the book, with one marker on its own ring.
+    /// Called with no map lock held (KeepFlush at the droppers' starts runs it at their ends).
+    void KeepsFlush();
+    /// EvictImages, each frame: views the sequencer freed go to retired_views, and a sweep.
+    void KeepsFrame();
+    void KeepsStart(); ///< the constructor: the book (KeepsFrame and the sequencer read it unlocked)
+    /// The sequencer, at each submit it notes (ResolveRetireMarks, S3 and up): frees what is due.
+    void KeepsSequencerSweep();
+    void KeepsClose(); ///< ~NativeRenderer: everything kept goes, as before
+    void ReportKeeps();
+    /// A hit reading a picture or mirror: counted when it was kept (1) or released (2).
+    static void KeepTouch(const Native::ImageEntry& entry);
+    static void KeepTouchMirror(const Mirror& mirror);
+    struct KeepFlush {
+        NativeRenderer& n;
+        ~KeepFlush() {
+            if (KeepsOn()) n.KeepsFlush();
+        }
+    };
 
     /// OPT-013: the targets the previous draw resolved, by the registers that name them, while
     /// the registry made or dropped no picture and no memory was unmapped. Clears, rewrites,

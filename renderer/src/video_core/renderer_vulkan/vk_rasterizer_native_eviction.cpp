@@ -386,6 +386,7 @@ void NativeRenderer::EvictImages() {
     // targets of ever-changing sizes: the UI's blur panels, effects).
     constexpr u64 KeepFrames = 120;
     const u64 tick = r.scheduler.CurrentTick();
+    if (KeepsOn()) KeepsFrame(); // FEAT-SGT-079 (KEEPS): views the sequencer let go, and a sweep
     {
         const u64 done = r.scheduler.GetWorkSemaphore()->KnownGpuTick();
         while (!retired_views.empty() && MarkFree(retired_views.front().first, done)) {
@@ -731,6 +732,20 @@ void NativeRenderer::EvictImages() {
         return true;
     };
     trace.Next(3);
+    // FEAT-SGT-079 (KEEPS, SHADGT_RECORDER_B_KEEPS=1): the pictures taken out below and their
+    // views are kept, not freed (KeepImages); under memory pressure they go as before.
+    std::vector<std::unique_ptr<Native::ImageEntry>> keep_taken;
+    std::vector<vk::UniqueImageView> keep_views;
+    u32 keep_pooled = 0;
+    const bool keeping = KeepsOn() && !pressure;
+    const auto retire_view = [&](vk::UniqueImageView&& view) {
+        if (keeping) {
+            keep_views.push_back(std::move(view));
+            return;
+        }
+        retired_views.emplace_back(ListMark(tick), std::move(view));
+        NoteMark(6, tick);
+    };
     const auto on_evict = [&](Native::ImageEntry& entry) {
         if (kept_textures.erase(&entry) != 0) {
             kept_texture_bytes -= std::min<u64>(kept_texture_bytes,
@@ -798,18 +813,17 @@ void NativeRenderer::EvictImages() {
                     ++recycle_free;
                     ++recycle_pooled;
                     pooled = true;
+                    keep_pooled += keeping; // FEAT-SGT-079 (KEEPS): its image is not kept
                 } else {
                     if (key != recycle_keys.end()) recycle_keys.erase(key);
                     for (auto& record : waiting) {
-                        retired_views.emplace_back(ListMark(tick), std::move(record.view));
-                    NoteMark(6, tick);
+                        retire_view(std::move(record.view)); // FEAT-SGT-079 (KEEPS): or kept
                     }
                 }
             }
             if (const auto it = views.find(&entry); !pooled && it != views.end()) {
                 for (auto& record : it->second) {
-                    retired_views.emplace_back(ListMark(tick), std::move(record.view));
-                    NoteMark(6, tick);
+                    retire_view(std::move(record.view)); // FEAT-SGT-079 (KEEPS): or kept
                 }
                 views.erase(it);
             }
@@ -828,10 +842,13 @@ void NativeRenderer::EvictImages() {
             it = owners.empty() ? stencil_owners.erase(it) : std::next(it);
         }
     };
+    if (keeping) registry->SetKeepOut(&keep_taken); // FEAT-SGT-079 (KEEPS): to KeepImages below
+    u32 keep_went = 0; // FEAT-SGT-079 (KEEPS): pictures the three calls below took out
     // FIX-SGT-158: render targets a new target of another layout replaced at their address. Before
     // the idle eviction below, which could free one of them first (the list names live entries).
     {
         const u32 freed = registry->EvictSuperseded(frame, on_evict);
+        keep_went += freed;
         static std::atomic<u32> superseded_logged{};
         if (freed != 0) {
             if (const u32 n = superseded_logged++; n < 8 || n % 500 == 0) {
@@ -851,6 +868,7 @@ void NativeRenderer::EvictImages() {
             return kept_textures.contains(&entry) || keep(entry) || keep_new_texture(entry);
         },
         pressure ? ~u32{0} : 16);
+    keep_went += evicted;
     static std::atomic<u32> evict_logged{};
     if (pressure && evicted != 0 && OutOfMemoryLogDue(evict_logged)) {
         LOG_WARNING(Render_Vulkan, "FIX-SGT-140: {} idle pictures released under memory pressure",
@@ -871,8 +889,15 @@ void NativeRenderer::EvictImages() {
             }
         }
         if (!idle.empty()) {
-            recycle_early += registry->EvictListed(idle, frame - RecycleIdleFrames, on_evict);
+            const u32 listed = registry->EvictListed(idle, frame - RecycleIdleFrames, on_evict);
+            recycle_early += listed;
+            keep_went += listed;
         }
+    }
+    if (KeepsOn()) { // FEAT-SGT-079 (KEEPS)
+        registry->SetKeepOut(nullptr);
+        KeepImages(std::move(keep_taken), std::move(keep_views), keep_pooled,
+                   keeping ? 0 : keep_went);
     }
 #ifdef SHADGT_DIAGNOSTICS // PERF-SGT-356: diagnostics builds only
     if (newly_kept != 0) {
@@ -883,6 +908,426 @@ void NativeRenderer::EvictImages() {
         }
     }
 #endif
+}
+
+// FEAT-SGT-079 (KEEPS, SHADGT_RECORDER_B_KEEPS=1, test): see KeepsOn in the header. A thread's
+// keeps since its last flush (MirrorErase under the map lock, KeepImages) wait in KeepBook::pending; a flush
+// stamps them with the highest job any recorder has taken (read after the unlinks: a job not yet
+// taken cannot hold what was unlinked) and sends one marker down the thread's own ring (none: met
+// at once). The sequencer, meeting a marker, frees every keep whose marker it met and whose jobs
+// up to its stamp are all recorded (the owners' done counts against the jobs each queued before
+// the next one, as S12). Stricter than "the jobs below the dropping job": it also waits for jobs
+// above the dropper that a recorder had taken before the drop (the ones that could have read the
+// object out of turn). EvictImages' frame sweep frees what is due when no marker comes (counted
+// apart). Freed: a mirror's buffer and a picture's image, views and write-back buffers go to the
+// device as before (freed once the GPU is done); the shell stays 2 s with keep_state 2.
+namespace {
+
+using KeepPipe = AmdGpu::DrawPipe;
+using KeepClock = std::chrono::steady_clock;
+
+struct KeepCounts {
+    using C = std::atomic<u64>;
+    C kept_m, kept_m_bytes, kept_i, kept_i_bytes, kept_views, pooled, bypassed, cap_m, cap_i;
+    C flushes, marked, no_ring, freed_seq_m, freed_seq_i, freed_off_m, freed_off_i, freed_close;
+    C unrecorded, no_witness, touched_kept, touched_released, longest_us, longest_jobs;
+    C peak_m, peak_i, recorder_ns, sequencer_ns, off_ns, no_books, shells_only;
+};
+KeepCounts g_keep; // static: zero
+std::atomic<u64> g_keep_m_now{0}, g_keep_i_now{0}; ///< bytes kept now, mirrors and pictures
+
+void KeepAdd(std::atomic<u64>& c, u64 n = 1) {
+    c.fetch_add(n, std::memory_order_relaxed);
+}
+void KeepMax(std::atomic<u64>& c, u64 v) {
+    for (u64 old = c.load(std::memory_order_relaxed);
+         v > old && !c.compare_exchange_weak(old, v, std::memory_order_relaxed);) {
+    }
+}
+u64 KeepNs(KeepClock::time_point from) {
+    return u64(std::chrono::duration_cast<std::chrono::nanoseconds>(KeepClock::now() - from).count());
+}
+/// SHADGT_RECORDER_B_KEEPS_MB (default 1024): above this many bytes kept, a drop frees as before
+/// (counted; expected 0).
+u64 KeepCap() {
+    static const u64 cap = [] {
+        const char* env = std::getenv("SHADGT_RECORDER_B_KEEPS_MB");
+        return (env && *env ? std::strtoull(env, nullptr, 10) : u64{1024}) << 20;
+    }();
+    return cap;
+}
+/// 0: every job up to `stamp` is recorded; 1: one is not; 2: not yet known (no job after the
+/// stamp taken yet, so the books of the next job may not be written); 3: no job books are kept
+/// (SHADGT_RECORDER_B_NUMBERS off): the stamp cannot be checked.
+u32 KeepLower(u64 stamp) {
+    if (stamp == 0) {
+        return 0;
+    }
+    if (!KeepPipe::JobBooksOn()) {
+        return 3;
+    }
+    const u64 taken = KeepPipe::JobsTaken();
+    if (taken <= stamp) {
+        return 2; // a job after it taken means the next one was queued, with its books
+    }
+    if (taken - stamp >= KeepPipe::JobBooksWindow() / 2) {
+        return 0; // old enough to be done (as S12)
+    }
+    const u64 next = stamp + 1;
+    u64 sum = 0;
+    bool all = true;
+    for (u32 o = 0; o < KeepPipe::OwnerCount(); ++o) {
+        const u64 before = KeepPipe::OwnerJobsBefore(o, next);
+        sum += before;
+        all &= KeepPipe::OwnerJobsDone(o) >= before;
+    }
+    return sum != stamp ? 2 : all ? 0 : 1;
+}
+} // namespace
+
+struct NativeRenderer::KeepBook {
+    using MirrorNode = std::map<VAddr, Mirror>::node_type;
+    struct Item {
+        u64 stamp = 0, batch = 0, m_bytes = 0, i_bytes = 0;
+        bool met = false, witness_late = false, no_books = false;
+        KeepClock::time_point at{};
+        std::vector<MirrorNode> mirrors;
+        std::vector<std::unique_ptr<Native::ImageEntry>> images;
+        std::vector<vk::UniqueImageView> views;
+        bool Empty() const {
+            return mirrors.empty() && images.empty() && views.empty();
+        }
+    };
+    struct Shell {
+        KeepClock::time_point at{};
+        std::vector<MirrorNode> mirrors;
+        std::vector<std::unique_ptr<Native::ImageEntry>> images;
+    };
+    std::mutex mutex; ///< a leaf: guards the three below
+    std::deque<Item> items;
+    std::deque<Shell> shells;
+    std::vector<vk::UniqueImageView> views_back; ///< freed views, for retired_views (recorder)
+    std::atomic<u64> batches{0};
+    std::atomic<u64> count{0}; ///< items.size(), read with no lock (the per-submit sweep)
+    bool closed = false;
+    static thread_local Item pending; ///< this thread's keeps since its last flush
+
+    static KeepBook& Of(NativeRenderer& n) {
+        return *n.keep_book; // made by the constructor (KeepsStart)
+    }
+    /// The sequencer met batch `batch`'s marker.
+    void Met(u64 batch) {
+        const auto from = KeepClock::now();
+        {
+            std::scoped_lock lock{mutex};
+            for (auto& item : items) {
+                if (item.batch == batch) item.met = true;
+            }
+        }
+        Sweep(0);
+        KeepAdd(g_keep.sequencer_ns, KeepNs(from));
+    }
+    /// Frees what is due. who: 0 the sequencer, 1 the frame sweep, 2 closing (everything).
+    void Sweep(u32 who) {
+        const auto now = KeepClock::now();
+        std::vector<Item> going;
+        std::deque<Shell> old_shells;
+        {
+            std::scoped_lock lock{mutex};
+            for (auto it = items.begin(); it != items.end();) {
+                bool due = who == 2;
+                if (!due && it->met) {
+                    const u32 lower = KeepLower(it->stamp);
+                    if (lower == 0 || lower == 3) {
+                        due = true; // 3: no books, freed once met (counted)
+                        it->no_books = lower == 3;
+                    } else if (lower == 2 && now - it->at >= std::chrono::seconds{1}) {
+                        due = true; // the books cannot say for a second: freed (must be 0)
+                        it->witness_late = true;
+                    }
+                }
+                if (!due) {
+                    ++it;
+                    continue;
+                }
+                going.push_back(std::move(*it));
+                it = items.erase(it);
+            }
+            count.store(items.size(), std::memory_order_relaxed);
+            while (!shells.empty() && (who == 2 || now - shells.front().at >= std::chrono::seconds{2})) {
+                old_shells.push_back(std::move(shells.front()));
+                shells.pop_front();
+            }
+        }
+        if (going.empty()) {
+            return; // old_shells: no video memory left in them
+        }
+        const u64 taken = KeepPipe::JobsTaken();
+        std::vector<vk::UniqueImageView> views;
+        Shell shell{now, {}, {}};
+        for (auto& item : going) {
+            for (auto& node : item.mirrors) {
+                Mirror& mirror = node.mapped();
+                mirror.buffer.reset(); // the device frees it once the GPU is done
+                mirror.dirty_pages = {};
+                mirror.hashes = {};
+                std::atomic_ref<u8>{mirror.keep_state}.store(2, std::memory_order_release);
+                shell.mirrors.push_back(std::move(node));
+            }
+            for (auto& entry : item.images) {
+                entry->ReleaseForKeep();
+                shell.images.push_back(std::move(entry));
+            }
+            for (auto& view : item.views) views.push_back(std::move(view));
+            // Checked again from the job books where it is freed (must be 0 but when closing).
+            if (who != 2 && !item.witness_late && KeepLower(item.stamp) == 1) KeepAdd(g_keep.unrecorded);
+            if (item.witness_late) KeepAdd(g_keep.no_witness);
+            if (item.no_books) KeepAdd(g_keep.no_books);
+            g_keep_m_now.fetch_sub(item.m_bytes, std::memory_order_relaxed);
+            g_keep_i_now.fetch_sub(item.i_bytes, std::memory_order_relaxed);
+            const u64 m = item.mirrors.size(), i = item.images.size();
+            if (who == 0) {
+                KeepAdd(g_keep.freed_seq_m, m);
+                KeepAdd(g_keep.freed_seq_i, i);
+            } else if (who == 1) {
+                KeepAdd(g_keep.freed_off_m, m);
+                KeepAdd(g_keep.freed_off_i, i);
+            } else {
+                KeepAdd(g_keep.freed_close, m + i);
+            }
+            KeepMax(g_keep.longest_us, u64(std::chrono::duration_cast<std::chrono::microseconds>(
+                                               now - item.at).count()));
+            if (item.stamp != 0 && taken > item.stamp) KeepMax(g_keep.longest_jobs, taken - item.stamp);
+        }
+        std::scoped_lock lock{mutex};
+        for (auto& view : views) views_back.push_back(std::move(view));
+        if (who != 2) shells.push_back(std::move(shell));
+    }
+};
+
+thread_local NativeRenderer::KeepBook::Item NativeRenderer::KeepBook::pending;
+
+bool NativeRenderer::KeepsOn() {
+    static const bool on = [] {
+        const char* env = std::getenv("SHADGT_RECORDER_B_KEEPS");
+        return env && env[0] == '1';
+    }();
+    return on;
+}
+
+std::map<VAddr, NativeRenderer::Mirror>::iterator NativeRenderer::MirrorErase(
+    std::map<VAddr, Mirror>::iterator it) {
+    if (!KeepsOn()) [[likely]] {
+        return mirrors.erase(it);
+    }
+    const auto from = KeepClock::now();
+    const u64 bytes = it->second.end - it->second.begin;
+    if (g_keep_m_now.load(std::memory_order_relaxed) + g_keep_i_now.load(std::memory_order_relaxed) +
+            bytes > KeepCap()) {
+        KeepAdd(g_keep.cap_m);
+        return mirrors.erase(it); // freed as before
+    }
+    const auto next = std::next(it);
+    auto node = mirrors.extract(it);
+    std::atomic_ref<u8>{node.mapped().keep_state}.store(1, std::memory_order_release);
+    KeepBook::pending.mirrors.push_back(std::move(node));
+    KeepBook::pending.m_bytes += bytes;
+    KeepAdd(g_keep.kept_m);
+    KeepAdd(g_keep.kept_m_bytes, bytes);
+    KeepMax(g_keep.peak_m, g_keep_m_now.fetch_add(bytes, std::memory_order_relaxed) + bytes);
+    KeepAdd(g_keep.recorder_ns, KeepNs(from));
+    return next;
+}
+
+void NativeRenderer::KeepImages(std::vector<std::unique_ptr<Native::ImageEntry>>&& entries,
+                                std::vector<vk::UniqueImageView>&& views, u32 pooled,
+                                u32 bypassed) {
+    const auto from = KeepClock::now();
+    KeepAdd(g_keep.pooled, pooled);
+    KeepAdd(g_keep.bypassed, bypassed);
+    for (auto& entry : entries) {
+        // A shell whose image went to the recycle pool holds no picture's video memory.
+        const bool shell = !entry->image;
+        const u64 bytes = shell ? 0 : std::max<u64>(entry->info.guest_size, 1);
+        if (shell) KeepAdd(g_keep.shells_only);
+        if (g_keep_m_now.load(std::memory_order_relaxed) +
+                g_keep_i_now.load(std::memory_order_relaxed) + bytes > KeepCap()) {
+            KeepAdd(g_keep.cap_i);
+            entry.reset(); // freed as before
+            continue;
+        }
+        entry->keep_state.store(1, std::memory_order_release);
+        KeepBook::pending.i_bytes += bytes;
+        KeepAdd(g_keep.kept_i);
+        KeepAdd(g_keep.kept_i_bytes, bytes);
+        KeepMax(g_keep.peak_i, g_keep_i_now.fetch_add(bytes, std::memory_order_relaxed) + bytes);
+        KeepBook::pending.images.push_back(std::move(entry));
+    }
+    KeepAdd(g_keep.kept_views, views.size());
+    for (auto& view : views) KeepBook::pending.views.push_back(std::move(view));
+    KeepAdd(g_keep.recorder_ns, KeepNs(from));
+    KeepsFlush();
+}
+
+void NativeRenderer::KeepsFlush() {
+    if (KeepBook::pending.Empty()) {
+        return;
+    }
+    const auto from = KeepClock::now();
+    KeepBook& book = KeepBook::Of(*this);
+    KeepBook::Item item = std::move(KeepBook::pending);
+    KeepBook::pending = {};
+    item.stamp = std::max(KeepPipe::JobsTaken(), KeepPipe::JobNumber()); // after the unlinks
+    item.batch = book.batches.fetch_add(1, std::memory_order_relaxed) + 1;
+    item.at = from;
+    Stream* const s = t_ctx ? &t_ctx->stream : nullptr;
+    CommandRing* const ring = s && s->list ? s->cmd.Ring() : nullptr;
+    const bool own = ring && (ring == a_ring.get() || ring == b_ring.get()); // as MapEmit decides
+    item.met = !own;
+    KeepAdd(g_keep.flushes);
+    KeepAdd(own ? g_keep.marked : g_keep.no_ring);
+    const u64 batch = item.batch;
+    {
+        std::scoped_lock lock{book.mutex};
+        if (book.closed) {
+            g_keep_m_now.fetch_sub(item.m_bytes, std::memory_order_relaxed);
+            g_keep_i_now.fetch_sub(item.i_bytes, std::memory_order_relaxed);
+            return; // closing: freed here, as before
+        }
+        book.items.push_back(std::move(item));
+        book.count.store(book.items.size(), std::memory_order_relaxed);
+    }
+    if (own) {
+        const u64 before = ring->Recorded();
+        ring->RecordMarker([keep = keep_book, batch](Scheduler&) { keep->Met(batch); });
+        // PERF-SGT-447: a marker is no command; a full barrier right before it is still the last.
+        if (s->full_barrier_ring == ring && s->full_barrier_mark == before) {
+            s->full_barrier_mark = ring->Recorded();
+        }
+    }
+    KeepAdd(g_keep.recorder_ns, KeepNs(from));
+}
+
+void NativeRenderer::KeepsFrame() {
+    KeepsFlush();
+    if (!keep_book) {
+        ReportKeeps();
+        return;
+    }
+    const auto from = KeepClock::now();
+    KeepBook& book = *keep_book;
+    book.Sweep(1); // what no marker freed (no own ring, or due after its marker)
+    std::vector<vk::UniqueImageView> back;
+    {
+        std::scoped_lock lock{book.mutex};
+        back.swap(book.views_back);
+    }
+    const u64 tick = r.scheduler.CurrentTick();
+    for (auto& view : back) {
+        retired_views.emplace_back(ListMark(tick), std::move(view)); // freed once the GPU is done
+        NoteMark(6, tick);
+    }
+    KeepAdd(g_keep.off_ns, KeepNs(from));
+    ReportKeeps();
+}
+
+void NativeRenderer::KeepsStart() {
+    keep_book = std::make_shared<KeepBook>();
+}
+
+void NativeRenderer::KeepsSequencerSweep() {
+    if (!keep_book || keep_book->count.load(std::memory_order_relaxed) == 0) {
+        return;
+    }
+    const auto from = KeepClock::now();
+    keep_book->Sweep(0);
+    KeepAdd(g_keep.sequencer_ns, KeepNs(from));
+}
+
+void NativeRenderer::KeepsClose() {
+    KeepsFlush();
+    if (!keep_book) {
+        return;
+    }
+    KeepBook& book = *keep_book;
+    book.Sweep(2);
+    std::vector<vk::UniqueImageView> back;
+    {
+        std::scoped_lock lock{book.mutex};
+        book.closed = true;
+        back.swap(book.views_back);
+    }
+    const u64 tick = r.scheduler.CurrentTick();
+    for (auto& view : back) {
+        retired_views.emplace_back(ListMark(tick), std::move(view));
+        NoteMark(6, tick);
+    }
+}
+
+void NativeRenderer::KeepTouch(const Native::ImageEntry& entry) {
+    const u8 state = entry.keep_state.load(std::memory_order_acquire);
+    if (state == 1) KeepAdd(g_keep.touched_kept);
+    if (state == 2) KeepAdd(g_keep.touched_released);
+}
+
+void NativeRenderer::KeepTouchMirror(const Mirror& mirror) {
+    const u8 state = std::atomic_ref<u8>{const_cast<u8&>(mirror.keep_state)}.load(
+        std::memory_order_acquire);
+    if (state == 1) KeepAdd(g_keep.touched_kept);
+    if (state == 2) KeepAdd(g_keep.touched_released);
+}
+
+void NativeRenderer::ReportKeeps() {
+    static KeepClock::time_point since{};
+    const auto now = KeepClock::now();
+    if (since == KeepClock::time_point{}) {
+        since = now;
+        return;
+    }
+    if (now - since < std::chrono::seconds{10}) {
+        return;
+    }
+    since = now;
+    u64 items = 0, old = 0, oldest_ms = 0, shells = 0;
+    if (keep_book) {
+        std::scoped_lock lock{keep_book->mutex};
+        items = keep_book->items.size();
+        shells = keep_book->shells.size();
+        for (const auto& item : keep_book->items) {
+            const u64 ms = u64(std::chrono::duration_cast<std::chrono::milliseconds>(now - item.at).count());
+            oldest_ms = std::max(oldest_ms, ms);
+            if (ms >= 10000) ++old;
+        }
+    }
+    const auto take = [](std::atomic<u64>& c) { return c.exchange(0, std::memory_order_relaxed); };
+    const u64 m_now = g_keep_m_now.load(std::memory_order_relaxed);
+    const u64 i_now = g_keep_i_now.load(std::memory_order_relaxed);
+    const u64 peak_m = g_keep.peak_m.exchange(m_now, std::memory_order_relaxed);
+    const u64 peak_i = g_keep.peak_i.exchange(i_now, std::memory_order_relaxed);
+    LOG_WARNING(Render_Vulkan,
+                "FEAT-SGT-079 (KEEPS) in 10 s (mirrors and pictures taken out kept until the "
+                "sequencer met their marker and every job up to their stamp is recorded): kept "
+                "mirrors {} ({:.1f} MB), pictures {} ({:.1f} MB guest size), views {}; pictures "
+                "whose image went to the recycle pool (shell kept, 0 bytes) {} ({} shells kept), freed as before under memory "
+                "pressure {}, over the cap (freed as before; expected 0) mirrors {} pictures {}; "
+                "flushes {}: marked on an own ring {}, no own ring (met at once) {}; freed by the "
+                "sequencer mirrors {} pictures {}, by the frame sweep mirrors {} pictures {}, at close "
+                "{}, freed once met with no job books (SHADGT_RECORDER_B_NUMBERS off: stamp unchecked) {}; longest kept {} us, {} jobs; peak kept mirrors {:.1f} MB, pictures {:.1f} MB "
+                "(now {:.1f} + {:.1f} MB); checks (must be 0): freed with a job up to the stamp "
+                "unrecorded {} (a guard: the books that gated it, read again), freed after waiting 1 s for a job above the stamp {} (a stall of over 1 s at a load also counts), hits on a "
+                "released (freed) object {}, kept 10 s or more {} (oldest {} ms, now {} keeps, {} "
+                "shells); hits on a kept (dropped) object {} (0 in turn); recorders {} us, sequencer "
+                "{} us, frame sweep {} us",
+                take(g_keep.kept_m), take(g_keep.kept_m_bytes) / 1048576.0, take(g_keep.kept_i),
+                take(g_keep.kept_i_bytes) / 1048576.0, take(g_keep.kept_views), take(g_keep.pooled), take(g_keep.shells_only),
+                take(g_keep.bypassed), take(g_keep.cap_m), take(g_keep.cap_i), take(g_keep.flushes),
+                take(g_keep.marked), take(g_keep.no_ring), take(g_keep.freed_seq_m),
+                take(g_keep.freed_seq_i), take(g_keep.freed_off_m), take(g_keep.freed_off_i),
+                take(g_keep.freed_close), take(g_keep.no_books), take(g_keep.longest_us), take(g_keep.longest_jobs),
+                peak_m / 1048576.0, peak_i / 1048576.0, m_now / 1048576.0, i_now / 1048576.0,
+                take(g_keep.unrecorded), take(g_keep.no_witness), take(g_keep.touched_released), old,
+                oldest_ms, items, shells, take(g_keep.touched_kept), take(g_keep.recorder_ns) / 1000,
+                take(g_keep.sequencer_ns) / 1000, take(g_keep.off_ns) / 1000);
 }
 
 } // namespace Vulkan

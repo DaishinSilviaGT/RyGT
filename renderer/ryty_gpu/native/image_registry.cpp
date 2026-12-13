@@ -1572,7 +1572,12 @@ u32 ImageRegistry::RetireTaken(std::vector<std::unique_ptr<ImageEntry>>& taken,
 #ifndef NDEBUG
     stats.evicted += taken.size();
 #endif
-    return static_cast<u32>(taken.size());
+    const u32 count = static_cast<u32>(taken.size());
+    if (keep_out) { // FEAT-SGT-079 (KEEPS): kept by the caller, not destroyed with `taken`
+        for (auto& entry : taken) keep_out->push_back(std::move(entry));
+        taken.clear();
+    }
+    return count;
 }
 
 void ImageRegistry::MarkStale(ImageEntry& entry, Stale why) {

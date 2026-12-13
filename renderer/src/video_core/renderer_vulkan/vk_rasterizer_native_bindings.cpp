@@ -139,6 +139,7 @@ NativeRenderer::HitRun::~HitRun() {
 }
 
 void NativeRenderer::HitStampTexture(Native::ImageEntry& entry, bool sampled) {
+    if (KeepsOn()) KeepTouch(entry); // FEAT-SGT-079 (KEEPS): a hit on a kept or released picture
     const bool use = entry.last_use.load(std::memory_order_relaxed) != frame;
     sampled = sampled && entry.sampled_frame.load(std::memory_order_relaxed) != frame;
     if (use || sampled) {
@@ -151,6 +152,7 @@ void NativeRenderer::HitStampTexture(Native::ImageEntry& entry, bool sampled) {
 }
 
 void NativeRenderer::HitStampMirror(Mirror& mirror) {
+    if (KeepsOn()) KeepTouchMirror(mirror); // FEAT-SGT-079 (KEEPS)
     if (mirror.used_frame != frame) {
         t_hits.mirrors.emplace_back(&mirror, frame);
         HitAdd(HitMirrorRecorded);
@@ -185,6 +187,7 @@ void NativeRenderer::HitApply() {
     u64 newer = 0;
     for (const auto& [entry, stamp] : h.textures) {
         const u64 at = stamp & ~HitSampledBit;
+        if (KeepsOn()) KeepTouch(*entry); // FEAT-SGT-079 (KEEPS)
         if (entry->last_use.load(std::memory_order_relaxed) > at) {
             ++newer;
         } else {
@@ -200,6 +203,7 @@ void NativeRenderer::HitApply() {
     }
     for (const auto& [pointer, at] : h.mirrors) {
         Mirror& mirror = *static_cast<Mirror*>(pointer);
+        if (KeepsOn()) KeepTouchMirror(mirror); // FEAT-SGT-079 (KEEPS)
         if (mirror.used_frame > at) {
             ++newer;
         } else {

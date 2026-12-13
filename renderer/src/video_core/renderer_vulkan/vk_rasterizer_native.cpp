@@ -469,6 +469,7 @@ NativeRenderer::NativeRenderer(Rasterizer& rasterizer)
     : r{rasterizer}, in_place_storage_writes{InPlaceStorageWritesRequested()} {
     const char* dedup = std::getenv("SHADGT_DEDUP_DOWNLOAD_PAGES"); // PERF-SGT-231
     dedup_download_pages = !(dedup && dedup[0] == '0' && dedup[1] == '\0');
+    if (KeepsOn()) KeepsStart(); // FEAT-SGT-079 (KEEPS): the book, before any thread can drop
     copy_literal_samplers = true; // PERF-SGT-232: on unless exactly 0
     if (const char* value = std::getenv("SHADGT_COPY_LITERAL_SAMPLERS")) { // PERF-SGT-232
         copy_literal_samplers = !(value[0] == '0' && value[1] == '\0');
@@ -996,6 +997,7 @@ NativeRenderer::~NativeRenderer() {
     mirror_preparation.reset(); // Join before any device or direct-memory teardown.
     sampler_cache_epoch.fetch_add(1, std::memory_order_acq_rel);
     Native::LockTime::Lock lock{mutex, Native::LockTime::SiteOther}; // FEAT-SGT-079 (LOCKTIME)
+    if (KeepsOn()) KeepsClose(); // FEAT-SGT-079 (KEEPS): what is kept goes, as before, device alive
     if (auto* sidecar=FindParallelRuntime(this)) {
         sidecar->closing=true;
         EndRendering();Splice();

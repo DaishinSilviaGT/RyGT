@@ -247,6 +247,9 @@ public:
     /// wrote it (samples 0: the standard ones), which its layout changes must carry. Recorder
     /// thread only, set in draw order.
     mutable Vulkan::SampleLocations::Pattern written_locations{};
+    /// FEAT-SGT-079 (KEEPS, SHADGT_RECORDER_B_KEEPS=1): 0 in the registry, 1 taken out and kept,
+    /// 2 its image and views released (the shell waits a while, so a late reader finds this).
+    std::atomic<u8> keep_state{0};
 #ifdef SHADGT_DIAGNOSTICS
     /// DIAG-SGT-071 (diagnostics builds only): the last frame a draw or dispatch sampled it,
     /// through the recorder's binds or a prepared draw's commit, whatever SHADGT_ONE_OFF_LEARN
@@ -258,6 +261,20 @@ public:
 
     /// A view, made on first use.
     const Rhi::ImageView* View(Rhi::Device& device, const ImageViewKey& key);
+    /// FEAT-SGT-079 (KEEPS): a kept picture's video memory goes (views, image, write-back
+    /// buffers; each freed by the device once the GPU is done), its shell stays (keep_state 2).
+    void ReleaseForKeep() {
+        {
+            std::scoped_lock lock{views_mutex};
+            views.clear();
+        }
+        image.reset();
+        download_linear.reset();
+        download_tiled.reset();
+        download_params.reset();
+        download_padding.reset();
+        keep_state.store(2, std::memory_order_release);
+    }
 
 private:
     std::mutex views_mutex;
@@ -543,6 +560,12 @@ public:
     /// FIX-SGT-158: frees render targets a new target of another layout replaced at their
     /// address, each once it has gone unused for a few frames (recorder only, before Evict).
     u32 EvictSuperseded(u64 frame, const std::function<void(ImageEntry&)>& on_evict);
+    /// FEAT-SGT-079 (KEEPS, SHADGT_RECORDER_B_KEEPS=1): while set (by the evicting thread, around
+    /// its Evict calls), the pictures those calls take out go here, retired as before (unindexed,
+    /// unlinked, on_evict) but not destroyed: the caller keeps them. Null: destroyed as before.
+    void SetKeepOut(std::vector<std::unique_ptr<ImageEntry>>* out) {
+        keep_out = out;
+    }
     /// FIX-157: whether guest memory under a picture the GPU wrote still holds what it held
     /// when the picture was last uploaded from it (its content hash).
     bool MemoryUnchanged(const ImageEntry& entry);
@@ -629,6 +652,7 @@ private:
     std::unique_ptr<Rhi::Buffer> TilingParamsBuffer(const VideoCore::ImageInfo& info);
     bool PrepareTilingScratch(ImageEntry& entry, bool convert);
 
+    std::vector<std::unique_ptr<ImageEntry>>* keep_out = nullptr; ///< FEAT-SGT-079 (KEEPS)
     Rhi::Device& device;
     ImageFactory image_factory;
     std::function<bool(VAddr, u64)> backing_validator;
