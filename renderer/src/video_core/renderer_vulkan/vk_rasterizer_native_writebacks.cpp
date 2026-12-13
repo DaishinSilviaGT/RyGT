@@ -72,6 +72,7 @@ void NativeRenderer::QueueWriteback(const Native::ImageEntry* entry) {
                other->info.guest_size == entry->info.guest_size;
     });
     frame_writebacks.push_back(const_cast<Native::ImageEntry*>(entry));
+    Native::LockTime::NoteOrdered(Native::LockTime::OrdWriteback); // FEAT-SGT-079 (ordered1)
     TagWriteback(entry, true); // FEAT-SGT-079
     if (s5_books.load(std::memory_order_relaxed)) [[unlikely]] { // FEAT-SGT-079 (S5): into the deferred book
         S5Mark(Ctx().stream, {.kind = S5WbDeferred, .id = S5Id(entry), .a = entry->info.guest_address,

@@ -7,6 +7,7 @@ namespace Vulkan {
 
 void NativeRenderer::FillBuffer(VAddr address, u32 num_bytes, u32 value, bool is_gds) {
     Native::OrderedTiming::Scope ordered_timing{Native::OrderedTiming::FillCopyWrite}; // DIAG-SGT-023
+    Native::LockTime::NoteJobKind(Native::LockTime::JobFill); // FEAT-SGT-079 (ordered1)
     if (!is_gds) {
         NoteProgramTextureWrite(address, num_bytes, "fill"); // DIAG-185 (diagnosis)
         NoteHistory(address, num_bytes, 4, value);           // DIAG-187 (diagnosis)
@@ -96,6 +97,7 @@ void NativeRenderer::FillBuffer(VAddr address, u32 num_bytes, u32 value, bool is
 
 void NativeRenderer::CopyBuffer(VAddr dst, VAddr src, u32 num_bytes, bool dst_gds, bool src_gds) {
     Native::OrderedTiming::Scope ordered_timing{Native::OrderedTiming::FillCopyWrite}; // DIAG-SGT-023
+    Native::LockTime::NoteJobKind(Native::LockTime::JobFill); // FEAT-SGT-079 (ordered1)
     if (!dst_gds) {
         NoteProgramTextureWrite(dst, num_bytes, "copy"); // DIAG-185 (diagnosis)
         NoteHistory(dst, num_bytes, 5, src_gds ? 0 : src); // DIAG-187 (diagnosis)
@@ -209,6 +211,7 @@ void NativeRenderer::NoteInPlaceDma(VAddr address, u64 size, const char* what) {
 
 bool NativeRenderer::InlineWrite(VAddr address, std::span<const u8> data) {
     Native::OrderedTiming::Scope ordered_timing{Native::OrderedTiming::FillCopyWrite}; // DIAG-SGT-023
+    Native::LockTime::NoteJobKind(Native::LockTime::JobFill); // FEAT-SGT-079 (ordered1)
     if (data.empty() || data.size() % 4 != 0 || data.size() > 65536 || address % 4 != 0) {
         return false;
     }
@@ -366,6 +369,7 @@ u32 NativeRenderer::DropRegionsOver(VAddr address, u64 size, u32 mirror_reason) 
                 NoteHistory(it->second.begin, it->second.end - it->second.begin, 11,
                             0); // DIAG-187 (diagnosis)
                 NoteOwnedMapChange(); // PERF-GT7-133
+                Native::LockTime::NoteOrdered(Native::LockTime::OrdRegion); // FEAT-SGT-079 (ordered1)
                 if (retire) {
                     kept.push_back(regions.extract(it++)); // FEAT-SGT-079 (S12)
                 } else {

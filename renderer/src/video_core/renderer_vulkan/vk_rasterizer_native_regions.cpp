@@ -222,6 +222,7 @@ NativeRenderer::Region* NativeRenderer::MakeRegion(VAddr address, u64 size, bool
                 region.end = plan_end;
                 for (const auto& extent : plan_taken) {
                     RegionNode node = regions.extract(extent.begin);
+                    Native::LockTime::NoteOrdered(Native::LockTime::OrdRegion); // FEAT-SGT-079 (ordered1)
                     Region& old = node.mapped();
                     retired_watch_ranges.emplace_back(old.begin, old.end);
                     ChunkGateChange(old.begin, old.end); // FEAT-SGT-079
@@ -446,6 +447,7 @@ NativeRenderer::Region* NativeRenderer::MakeRegion(VAddr address, u64 size, bool
     std::unique_lock map_lock{buffer_map_mutex}; // OPT-010
     NoteOwnedMapChange(); // PERF-GT7-133
     auto [it, inserted] = regions.emplace(begin, std::move(region));
+    if (inserted) Native::LockTime::NoteOrdered(Native::LockTime::OrdRegion); // FEAT-SGT-079 (ordered1)
     RebuildRegionIndex(); // PERF-SGT-046
     // FEAT-SGT-079 (SHADGT_RECORDER_B_MAP=1): its page books are carried over by page (no event).
     NoteMapChange(olds.empty() ? MapRegionMade : olds.size() == 1 ? MapRegionGrown : MapRegionMerged,
@@ -465,6 +467,7 @@ void NativeRenderer::SortRegionWrites() {
     if (!has_pending_region_writes.exchange(false, std::memory_order_acq_rel)) {
         return;
     }
+    Native::LockTime::NoteOrdered(Native::LockTime::OrdPending); // FEAT-SGT-079 (ordered1)
     HitReaderCheck(); // FEAT-SGT-079 (HITS): may drop mirrors a record names
     KeepFlush keep_flush{*this}; // FEAT-SGT-079 (KEEPS): the mirrors kept here, at the end
     // FEAT-SGT-079: asked only before a mirror is dropped here (no lock held there); marking
@@ -856,6 +859,7 @@ std::optional<std::pair<vk::Buffer, u64>> NativeRenderer::MirrorBuffer(VAddr add
     {
         std::scoped_lock lock{mirror_queue_mutex};
         pending_mirrors.emplace_back(begin, candidate_end);
+        Native::LockTime::NoteOrdered(Native::LockTime::OrdMirrorQueue); // FEAT-SGT-079 (ordered1)
         mirror_candidates.erase(begin);
     }
     NoteMapChange(MapPendingQueued); // FEAT-SGT-079 (SHADGT_RECORDER_B_MAP=1)
@@ -945,6 +949,7 @@ bool NativeRenderer::RefreshMirror(Mirror& mirror) {
             MapTakeDone(std::move(note));
         }
     }
+    Native::LockTime::NoteOrdered(Native::LockTime::OrdTake); // FEAT-SGT-079 (ordered1)
     if (ChurnOn()) [[unlikely]] { // FEAT-SGT-079 (SHADGT_RECORDER_B_CHURN=1): before the flush in
         std::vector<VAddr> taken(pages); // GlobalBarrier marks pages for the next take
         std::ranges::sort(taken);
@@ -1066,6 +1071,7 @@ void NativeRenderer::MakePendingMirrors() {
         if(mirror_diag)NoteMirrorDiagnostic(MirrorPromotionBudget,~u64{0},~u64{0},~u64{0},~u64{0},unmap_generation.load());
         return; // Later draws still bind the original imported guest ranges.
     }
+    Native::LockTime::NoteOrdered(Native::LockTime::OrdPending); // FEAT-SGT-079 (ordered1)
     // FEAT-SGT-079: in a work (the other recorder cannot change the maps then) asked only before
     // the mirror map changes (a cold-mirror eviction or a new mirror), with no lock held there;
     // queueing ranges again does not ask. Outside a work asked here, as before.
@@ -1420,6 +1426,7 @@ void NativeRenderer::MakePendingMirrors() {
         NoteOwnedMapChange(); // PERF-GT7-133
         // FEAT-SGT-079: no books lock (under the map lock): the mirror is not in the map yet.
         const bool unfilled_any = !unfilled.empty();
+        Native::LockTime::NoteOrdered(Native::LockTime::OrdMirror); // FEAT-SGT-079 (ordered1)
         mirrors.emplace(begin, Mirror{.begin = begin,
                                       .end = end,
                                       .buffer = std::move(buffer),
@@ -2252,6 +2259,7 @@ void NativeRenderer::RefreshRegion(Region& region, VAddr address, u64 size) {
         if (!refresh[i].download_only)
             std::memcpy(refresh[i].mapped, cpu_copy.get() + i * 4096, bytes); // PERF-GTS-390
     }
+    Native::LockTime::NoteOrdered(Native::LockTime::OrdTake); // FEAT-SGT-079 (ordered1)
     if (ChurnOn()) [[unlikely]] { // FEAT-SGT-079 (SHADGT_RECORDER_B_CHURN=1): counted only
         std::vector<u8> churn_facts(pages.size());
         for (size_t i = 0; i < pages.size(); ++i) {

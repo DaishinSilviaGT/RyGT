@@ -299,6 +299,7 @@ vk::ImageView NativeRenderer::View(const Native::ImageEntry& entry,
             return *record.view;
         }
     }
+    Native::LockTime::NoteOrdered(Native::LockTime::OrdView); // FEAT-SGT-079 (ordered1)
     // As the texture cache's ImageView (texture_cache/image_view.cpp), on the native image.
     const auto& image_desc = entry.image->Desc();
     const vk::Image image{Handle<VkImage_T>(entry.image->NativeHandle())};
@@ -813,7 +814,9 @@ vk::Sampler NativeRenderer::MakeSampler(const AmdGpu::Sampler& sharp,
                                        0, {state.raw0, state.raw1}, is_depth})
                  .first;
         ++samplers_made;
+        Native::LockTime::NoteOrdered(Native::LockTime::OrdSampler); // FEAT-SGT-079 (ordered1)
     }
+    Native::LockTime::NoteOrdered(Native::LockTime::OrdSamplerBook); // FEAT-SGT-079 (ordered1)
     it->second.epoch = sampler_epoch.load(std::memory_order_relaxed); // FIX-GTS-503
     if (sampler_lookup.size() > (1u << 20)) {
         sampler_lookup.clear();

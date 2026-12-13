@@ -130,6 +130,7 @@ void NativeRenderer::GpuWrote(VAddr address, u64 size, const std::array<u32, 2>*
     }
     for (auto* entry : it->second) {
         entry->stencil_clear_pending = true;
+        Native::LockTime::NoteOrdered(Native::LockTime::OrdPicture); // FEAT-SGT-079 (ordered1)
         entry->stencil_clear_value = static_cast<u8>(lo);
         entry->rewrite_clock = std::max(entry->rewrite_clock, clock);
     }
@@ -372,6 +373,7 @@ void NativeRenderer::ApplyRewrite(Native::ImageEntry& entry) {
     };
     if (!claim.valid) {
         entry.rewrite = Rewrite::Upload;
+        Native::LockTime::NoteOrdered(Native::LockTime::OrdPicture); // FEAT-SGT-079 (ordered1)
     }
     const auto& info = entry.info;
 #if !defined(NDEBUG)
@@ -456,6 +458,7 @@ void NativeRenderer::ApplyRewrite(Native::ImageEntry& entry) {
             fill_pending = ++entry.volume_fill_failures < VolumeFillAttempts;
             if (fill_pending) {
                 entry.rewrite = Rewrite::Clear;
+                Native::LockTime::NoteOrdered(Native::LockTime::OrdPicture); // FEAT-SGT-079 (ordered1)
             } else {
                 entry.volume_fill_failures = 0; // dropped, as before
             }
@@ -619,6 +622,7 @@ bool NativeRenderer::MetaClearDispatch(const Shader::Info& cs) {
 
 void NativeRenderer::DispatchDirect() {
     Native::OrderedTiming::Scope ordered_timing{Native::OrderedTiming::DispatchTotal}; // DIAG-SGT-023
+    Native::LockTime::NoteJobKind(Native::LockTime::JobDispatchDirect); // FEAT-SGT-079 (ordered1)
     YieldToMappingChanges(); // PERF-GTS-368
     Native::LockTime::Lock lock{mutex, Native::LockTime::SiteDispatch}; // FEAT-SGT-079 (LOCKTIME)
     AmdGpu::RecorderParts::Scope recorder_part{AmdGpu::RecorderParts::Part::Dispatches};
@@ -1113,6 +1117,7 @@ void NativeRenderer::DispatchDirect() {
 
 void NativeRenderer::DispatchIndirect(VAddr address, u32 offset, u32 size) {
     Native::OrderedTiming::Scope ordered_timing{Native::OrderedTiming::DispatchTotal}; // DIAG-SGT-023
+    Native::LockTime::NoteJobKind(Native::LockTime::JobDispatchIndirect); // FEAT-SGT-079 (ordered1)
     YieldToMappingChanges(); // PERF-GTS-368
     Native::LockTime::Lock lock{mutex, Native::LockTime::SiteDispatch}; // FEAT-SGT-079 (LOCKTIME)
 #if !defined(NDEBUG)

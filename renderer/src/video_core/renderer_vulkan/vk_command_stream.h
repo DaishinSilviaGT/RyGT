@@ -20,6 +20,7 @@
 
 #include "common/assert.h"
 #include "common/types.h"
+#include "video_core/amdgpu/lock_time.h" // FEAT-SGT-079 (ordered1)
 #include "video_core/renderer_vulkan/vk_common.h"
 
 namespace Vulkan {
@@ -500,6 +501,7 @@ public:
     void copyQueryPoolResults(vk::QueryPool pool, u32 first, u32 count, vk::Buffer dst,
                               vk::DeviceSize offset, vk::DeviceSize stride,
                               vk::QueryResultFlags flags) const {
+        Native::LockTime::NoteOrdered(Native::LockTime::OrdCopy); // FEAT-SGT-079 (ordered1)
         Call([=](vk::CommandBuffer cmd) {
             cmd.copyQueryPoolResults(pool, first, count, dst, offset, stride, flags);
         });
@@ -527,6 +529,7 @@ public:
 
     void blitImage(vk::Image src, vk::ImageLayout src_layout, vk::Image dst,
                    vk::ImageLayout dst_layout, vk::ImageBlit region, vk::Filter filter) const {
+        Native::LockTime::NoteOrdered(Native::LockTime::OrdCopy); // FEAT-SGT-079 (ordered1)
         Call([=](vk::CommandBuffer cmd) { cmd.blitImage(src, src_layout, dst, dst_layout, region, filter); });
     }
 
@@ -681,6 +684,7 @@ public:
 #if !defined(NDEBUG)
         DiagNoteCmdBarrier(where);
 #endif
+        Native::LockTime::NoteOrdered(Native::LockTime::OrdBarrier); // FEAT-SGT-079 (ordered1)
         if (!ring) {
             direct.pipelineBarrier2(info);
             return;
@@ -724,6 +728,7 @@ public:
 
     void copyBuffer(vk::Buffer src, vk::Buffer dst,
                     vk::ArrayProxy<const vk::BufferCopy> const& regions) const {
+        Native::LockTime::NoteOrdered(Native::LockTime::OrdCopy); // FEAT-SGT-079 (ordered1)
         if (!ring) {
             direct.copyBuffer(src, dst, regions);
             return;
@@ -735,6 +740,7 @@ public:
 
     void copyBufferToImage(vk::Buffer src, vk::Image dst, vk::ImageLayout layout,
                            vk::ArrayProxy<const vk::BufferImageCopy> const& regions) const {
+        Native::LockTime::NoteOrdered(Native::LockTime::OrdCopy); // FEAT-SGT-079 (ordered1)
         if (!ring) {
             direct.copyBufferToImage(src, dst, layout, regions);
             return;
@@ -747,6 +753,7 @@ public:
 
     void copyImageToBuffer(vk::Image src, vk::ImageLayout layout, vk::Buffer dst,
                            vk::ArrayProxy<const vk::BufferImageCopy> const& regions) const {
+        Native::LockTime::NoteOrdered(Native::LockTime::OrdCopy); // FEAT-SGT-079 (ordered1)
         if (!ring) {
             direct.copyImageToBuffer(src, layout, dst, regions);
             return;
@@ -760,6 +767,7 @@ public:
     void copyImage(vk::Image src, vk::ImageLayout src_layout, vk::Image dst,
                    vk::ImageLayout dst_layout,
                    vk::ArrayProxy<const vk::ImageCopy> const& regions) const {
+        Native::LockTime::NoteOrdered(Native::LockTime::OrdCopy); // FEAT-SGT-079 (ordered1)
         if (!ring) {
             direct.copyImage(src, src_layout, dst, dst_layout, regions);
             return;
@@ -772,6 +780,7 @@ public:
     void resolveImage(vk::Image src, vk::ImageLayout src_layout, vk::Image dst,
                       vk::ImageLayout dst_layout,
                       vk::ArrayProxy<const vk::ImageResolve> const& regions) const {
+        Native::LockTime::NoteOrdered(Native::LockTime::OrdCopy); // FEAT-SGT-079 (ordered1)
         if (!ring) {
             direct.resolveImage(src, src_layout, dst, dst_layout, regions);
             return;
@@ -784,6 +793,7 @@ public:
     void clearColorImage(vk::Image image, vk::ImageLayout layout,
                          const vk::ClearColorValue& color,
                          vk::ArrayProxy<const vk::ImageSubresourceRange> const& ranges) const {
+        Native::LockTime::NoteOrdered(Native::LockTime::OrdCopy); // FEAT-SGT-079 (ordered1)
         if (!ring) {
             direct.clearColorImage(image, layout, color, ranges);
             return;
@@ -797,6 +807,7 @@ public:
     void clearDepthStencilImage(vk::Image image, vk::ImageLayout layout,
                                 const vk::ClearDepthStencilValue& value,
                                 vk::ArrayProxy<const vk::ImageSubresourceRange> const& ranges) const {
+        Native::LockTime::NoteOrdered(Native::LockTime::OrdCopy); // FEAT-SGT-079 (ordered1)
         if (!ring) {
             direct.clearDepthStencilImage(image, layout, value, ranges);
             return;
@@ -808,11 +819,13 @@ public:
     }
 
     void fillBuffer(vk::Buffer dst, vk::DeviceSize offset, vk::DeviceSize size, u32 data) const {
+        Native::LockTime::NoteOrdered(Native::LockTime::OrdCopy); // FEAT-SGT-079 (ordered1)
         Call([=](vk::CommandBuffer cmd) { cmd.fillBuffer(dst, offset, size, data); });
     }
 
     void updateBuffer(vk::Buffer dst, vk::DeviceSize offset, vk::DeviceSize size,
                       const void* data) const {
+        Native::LockTime::NoteOrdered(Native::LockTime::OrdCopy); // FEAT-SGT-079 (ordered1)
         if (!ring) {
             direct.updateBuffer(dst, offset, size, data);
             return;

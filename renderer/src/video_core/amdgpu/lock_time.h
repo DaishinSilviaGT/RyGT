@@ -16,6 +16,7 @@
 
 #include <array>
 #include <atomic>
+#include <bit>
 #include <cstdint>
 #include <cstdlib>
 #include <mutex>
@@ -132,6 +133,68 @@ enum Lookup : std::uint8_t {
 };
 inline constexpr std::uint32_t kTimedLookups = BufDirect;
 
+/// FEAT-SGT-079 (ordered1, same switch; counting only): what a recorder's job did that another
+/// recorder or the sequencer could observe, or that must happen in job order. A bit per kind, set
+/// at the site that does it (after its early returns), in a job only. Hard kinds first; from
+/// OrdStamp on, shared writes that commute (a newer stamp wins, a table insert under its own lock).
+enum OrderedBit : std::uint8_t {
+    OrdRegion,        ///< a region made or taken out of the map
+    OrdMirror,        ///< a mirror made or erased
+    OrdGeneration,    ///< buffer_generation / buffer_hard_generation bumped
+    OrdRegistry,      ///< a picture made or evicted, a registry change noted (its generation)
+    OrdView,          ///< a view made (the entry's view list grows)
+    OrdPipeline,      ///< a new pipeline key in the shared cache (graphics or compute)
+    OrdSampler,       ///< a sampler made
+    OrdPending,       ///< pending CPU writes sorted, pending mirrors taken to be made
+    OrdWriteback,     ///< a write-back queued for the frame
+    OrdPicture,       ///< picture state: rewrite, stencil clear, marked stale, rewrite seen
+    OrdCopy,          ///< a copy, fill, update, clear, blit or resolve recorded
+    OrdBarrier,       ///< a pipeline barrier recorded (layout changes are recorded as these)
+    OrdGlobalBarrier, ///< GlobalBarrierWith (the stream's resource-recording serial moved)
+    OrdTake,          ///< region or mirror pages taken: guest bytes written into them, dirty pages cleared
+    OrdStamp,         ///< commutes: last-use stamps applied (HitApply, a registry find's hit)
+    OrdSamplerBook,   ///< commutes: the sampler lookup line and epoch stamp (sampler memo miss)
+    OrdSharedSet,     ///< commutes: a long-lived descriptor set put in the shared table
+    OrdPictureCheck,  ///< commutes: a layer check's frame mark or posted check (LayersRewritten)
+    OrdMirrorQueue,   ///< commutes: a range queued for a mirror (made later, in MakePendingMirrors)
+    OrdBits
+};
+inline constexpr std::uint32_t kOrdHard = (1u << OrdStamp) - 1;
+/// The hard kinds that are GPU work recorded into the job's own list (no book or picture change).
+inline constexpr std::uint32_t kOrdRecorded = 1u << OrdCopy | 1u << OrdBarrier | 1u << OrdGlobalBarrier;
+/// The job kinds, as bits (a job that ran none is "other", one that ran two "mixed").
+enum JobKind : std::uint8_t { JobDraw, JobDispatchDirect, JobDispatchIndirect, JobFill, JobKindBits };
+/// Report rows: the four kinds, other, mixed.
+inline constexpr std::uint32_t kJobRows = JobKindBits + 2;
+/// Classes: no bit, commuting bits only, any hard bit.
+inline constexpr std::uint32_t kOrdClasses = 3;
+/// LayersRewritten outcomes: read only, checked (frame mark or post), marked stale.
+inline constexpr std::uint32_t kLayerOutcomes = 3;
+/// Binding repeats against the previous push on the same recorder: buffer slots same / all,
+/// image slots same / all, sets same / all / not comparable, pushes with every set the same / all,
+/// compares timed (one in 64) / their ticks.
+enum Repeat : std::uint8_t {
+    RepBufSame, RepBufAll, RepImgSame, RepImgAll, RepSetSame, RepSetAll, RepSetNoKey,
+    RepPushSame, RepPushAll, RepTimed, RepTicks, Repeats
+};
+
+/// The ordered1 counts of a slot (written by its thread only, as the rest).
+struct OrderedCounts {
+    using C = std::atomic<std::uint64_t>;
+    std::array<C, kJobRows * kOrdClasses> jobs{}, ticks{}, net{}; ///< [row * 3 + class]
+    std::array<C, kOrdClasses * Phases> phase{};                   ///< [class * Phases + phase]
+    std::array<C, OrdBits> bit_jobs{}, bit_ticks{}, bit_events{}, emit_jobs{}, pipe_jobs{}, look_bit{};
+    std::array<C, 64> scope_jobs{}; ///< jobs that entered each DIAG-SGT-023 site
+    /// Lookups that did ordered work, by class [c * Lookups + kind]: 0 commuting only, 1 hard but
+    /// recorded GPU work only (copies, barriers), 2 a book or picture change. Count, sampled ticks.
+    std::array<C, 3 * Lookups> look_wrote{}, look_wrote_ticks{}, look_wrote_sampled{};
+    std::array<C, kLayerOutcomes> layer{};
+    std::array<C, Repeats> repeat{};
+    /// Hard jobs whose hard kinds are recorded GPU work only (kOrdRecorded): count, ticks, net.
+    std::array<C, 3> recorded_only{};
+    C notes{0}; ///< counting operations (for the overhead estimate)
+};
+
 inline std::uint64_t Ticks() {
     return __rdtsc();
 }
@@ -157,6 +220,7 @@ struct alignas(64) Slot {
     /// Stage lookups (see Lookup): counts, and the ticks and number of the sampled ones.
     std::array<std::atomic<std::uint64_t>, Lookups> look{};
     std::array<std::atomic<std::uint64_t>, Lookups> look_ticks{}, look_sampled{};
+    OrderedCounts ord{}; ///< FEAT-SGT-079 (ordered1)
 };
 
 /// Threads with no slot (game threads changing mappings, the rest): shared totals by kind.
@@ -197,6 +261,19 @@ struct ThreadState {
     std::array<std::uint8_t, 32> phase_stack{};
     std::uint32_t phase_depth = 0;
     std::array<std::uint32_t, 32> look_seq{}; ///< one lookup in 16 is timed, by its first kind
+    /// ordered1: this job's bits, the bits since the innermost lookup began, the job kinds, the
+    /// sites entered, the bits set in the emit and pipeline phases, the job's lock and stop waits,
+    /// the slot's phase totals at the job's start, ordered notes made.
+    std::uint32_t job_bits = 0;
+    std::uint32_t scope_bits = 0;
+    std::uint8_t job_kinds = 0;
+    std::uint64_t job_sites = 0;
+    std::uint32_t emit_bits = 0, pipe_bits = 0;
+    std::uint64_t job_wait = 0;
+    std::array<std::uint64_t, Phases> job_phase{};
+    std::uint64_t events = 0;
+    std::uint32_t look_depth = 0;
+    std::uint32_t repeat_seq = 0;
 };
 inline thread_local ThreadState t_state;
 
@@ -264,6 +341,7 @@ public:
         } else if (which == Yield && s.in_job) {
             Add(me->yield_in_job, took);
         }
+        if (s.in_job && which != Turn) s.job_wait += took; // ordered1: net of stop and yield waits
         Add(me->clock_reads, 2);
     }
     WaitScope(const WaitScope&) = delete;
@@ -280,8 +358,17 @@ public:
     JobScope() {
         if (!On() || !Register(KindRecorder)) return;
         start = Ticks();
-        t_state.in_job = true;
-        t_state.job_start = start;
+        ThreadState& s = t_state;
+        s.in_job = true;
+        s.job_start = start;
+        // FEAT-SGT-079 (ordered1): this job's classification starts empty.
+        s.job_bits = 0;
+        s.scope_bits = 0;
+        s.job_kinds = 0;
+        s.job_sites = 0;
+        s.emit_bits = s.pipe_bits = 0;
+        s.job_wait = 0;
+        for (std::uint32_t p = 0; p < Phases; ++p) s.job_phase[p] = s.slot->phase[p].load(std::memory_order_relaxed);
         Enter(g_jobs, 2, start);
     }
     ~JobScope() {
@@ -294,13 +381,118 @@ public:
         Add(s.slot->jobs, 1);
         Add(s.slot->clock_reads, 2);
         Add(s.slot->shared_ops, 2);
+        Classify(s, now - start);
     }
     JobScope(const JobScope&) = delete;
     JobScope& operator=(const JobScope&) = delete;
 
 private:
+    /// FEAT-SGT-079 (ordered1): the job by kind and class, with the same ticks InJob took (so the
+    /// classes add up to `jobs` and InJob exactly), net of its lock and stop waits.
+    static void Classify(ThreadState& s, std::uint64_t took) {
+        OrderedCounts& o = s.slot->ord;
+        const std::uint32_t kinds = s.job_kinds;
+        const std::uint32_t row = kinds == 0 ? JobKindBits
+                                  : (kinds & (kinds - 1)) != 0 ? JobKindBits + 1
+                                                               : std::uint32_t(std::countr_zero(kinds));
+        const std::uint32_t cls = (s.job_bits & kOrdHard) ? 2 : s.job_bits ? 1 : 0;
+        Add(o.jobs[row * kOrdClasses + cls], 1);
+        Add(o.ticks[row * kOrdClasses + cls], took);
+        Add(o.net[row * kOrdClasses + cls], took > s.job_wait ? took - s.job_wait : 0);
+        if (cls == 2 && (s.job_bits & kOrdHard & ~kOrdRecorded) == 0) {
+            Add(o.recorded_only[0], 1);
+            Add(o.recorded_only[1], took);
+            Add(o.recorded_only[2], took > s.job_wait ? took - s.job_wait : 0);
+        }
+        for (std::uint32_t p = 0; p < Phases; ++p) {
+            const std::uint64_t now = s.slot->phase[p].load(std::memory_order_relaxed);
+            if (now != s.job_phase[p]) Add(o.phase[cls * Phases + p], now - s.job_phase[p]);
+        }
+        for (std::uint32_t b = s.job_bits; b != 0; b &= b - 1) {
+            const std::uint32_t k = std::countr_zero(b);
+            Add(o.bit_jobs[k], 1);
+            Add(o.bit_ticks[k], took);
+        }
+        for (std::uint32_t b = s.emit_bits; b != 0; b &= b - 1) Add(o.emit_jobs[std::countr_zero(b)], 1);
+        for (std::uint32_t b = s.pipe_bits; b != 0; b &= b - 1) Add(o.pipe_jobs[std::countr_zero(b)], 1);
+        for (std::uint64_t b = s.job_sites; b != 0; b &= b - 1) Add(o.scope_jobs[std::countr_zero(b)], 1);
+        Add(o.notes, 4 + Phases);
+    }
+
     std::uint64_t start = 0;
 };
+
+/// FEAT-SGT-079 (ordered1): the calling thread's job did ordered work of this kind. Off, or
+/// outside a recorder's job (the sequencer, game threads, job threads ahead): nothing.
+inline void NoteOrdered(OrderedBit bit) {
+    if (!On()) return;
+    ThreadState& s = t_state;
+    if (!s.in_job) return;
+    const std::uint32_t m = 1u << bit;
+    s.job_bits |= m;
+    s.scope_bits |= m;
+    ++s.events;
+    // In the emit or pipeline phase anywhere on the scope stack (a barrier in a nested scope
+    // during encode counts as emit).
+    const std::uint32_t depth = s.phase_depth < s.phase_stack.size() ? s.phase_depth : std::uint32_t(s.phase_stack.size());
+    for (std::uint32_t i = 0; i < depth; ++i) {
+        const std::uint8_t p = s.phase_stack[i];
+        if (p == PhaseEmit) s.emit_bits |= m;
+        else if (p == PhasePipeline) s.pipe_bits |= m;
+    }
+    Add(s.slot->ord.bit_events[bit], 1);
+    Add(s.slot->ord.notes, 1);
+}
+
+/// FEAT-SGT-079 (ordered1): the job is (also) of this kind.
+inline void NoteJobKind(JobKind kind) {
+    if (!On()) return;
+    ThreadState& s = t_state;
+    if (s.in_job) s.job_kinds |= std::uint8_t(1u << kind);
+}
+
+/// FEAT-SGT-079 (ordered1): a DIAG-SGT-023 site entered in a job (its kind: a draw, dispatch or
+/// fill total names the job's kind).
+inline void NoteSite(std::uint32_t site) {
+    ThreadState& s = t_state;
+    if (!s.in_job || site >= 64) return;
+    s.job_sites |= std::uint64_t{1} << site;
+}
+
+/// FEAT-SGT-079 (ordered1): the ordered bits set between Begin and Finish (nested scopes see
+/// their own; the outer one sees them too).
+struct OrderedWatch {
+    std::uint32_t saved = 0;
+    bool on = false;
+    void Begin() {
+        ThreadState& s = t_state;
+        if (!s.in_job) return;
+        on = true;
+        saved = s.scope_bits;
+        s.scope_bits = 0;
+    }
+    /// The bits set since Begin (0: none, or not in a job).
+    std::uint32_t Finish() {
+        if (!on) return 0;
+        on = false;
+        ThreadState& s = t_state;
+        const std::uint32_t bits = s.scope_bits;
+        s.scope_bits = saved | bits;
+        return bits;
+    }
+};
+
+/// FEAT-SGT-079 (ordered1): a LayersRewritten outcome (0 read only, 1 checked, 2 marked stale).
+inline void NoteLayer(std::uint32_t outcome) {
+    ThreadState& s = t_state;
+    if (!s.slot || outcome >= kLayerOutcomes) return;
+    Add(s.slot->ord.layer[outcome], 1);
+}
+
+/// FEAT-SGT-079 (ordered1): a binding-repeat count.
+inline void NoteRepeat(Repeat what, std::uint64_t n) {
+    Add(t_state.slot->ord.repeat[what], n);
+}
 
 /// The renderer's `mutex` (a recursive mutex: a site that is another lock does not compile),
 /// taken for the scope as std::scoped_lock takes it; timed when on.
@@ -343,6 +535,7 @@ private:
             const std::uint64_t took = got - from;
             if (Slot* me = s.slot) {
                 Add(me->wait[s.in_job][site], took);
+                if (s.in_job) s.job_wait += took; // ordered1: class time net of lock waits
                 if (holder < Kinds) Add(me->waited_behind[holder], took);
                 Add(me->waits, 1);
                 Add(me->clock_reads, 1);
@@ -483,6 +676,10 @@ public:
         slot = t_state.slot;
         if (!slot) return;
         kind = kind_;
+        watch.Begin(); // FEAT-SGT-079 (ordered1)
+        // The stage loops hold the lookups: a lookup is outermost when no other lookup holds it.
+        nests = kind_ != LoopBuffers && kind_ != LoopTextures;
+        if (nests) outer = t_state.look_depth++ == 0;
         if ((++t_state.look_seq[kind_ & 31] & 15) == 0) start = Ticks();
     }
     void Set(Lookup kind_) {
@@ -490,12 +687,29 @@ public:
     }
     ~LookupClock() {
         if (!slot) return;
+        const std::uint64_t took = start != 0 ? Ticks() - start : 0;
         Add(slot->look[kind], 1);
         if (start != 0) {
-            Add(slot->look_ticks[kind], Ticks() - start);
+            Add(slot->look_ticks[kind], took);
             Add(slot->look_sampled[kind], 1);
             Add(slot->clock_reads, 2);
         }
+        // FEAT-SGT-079 (ordered1): did the lookup do ordered work (its own and what it called)?
+        if (nests) --t_state.look_depth;
+        if (const std::uint32_t bits = watch.Finish()) {
+            OrderedCounts& o = slot->ord;
+            const std::uint32_t hard = bits & kOrdHard;
+            const std::uint32_t at = (hard == 0 ? 0 : (hard & ~kOrdRecorded) == 0 ? 1 : 2) * Lookups + kind;
+            Add(o.look_wrote[at], 1);
+            if (start != 0) {
+                Add(o.look_wrote_ticks[at], took);
+                Add(o.look_wrote_sampled[at], 1);
+            }
+            if (outer) {
+                for (std::uint32_t b = bits; b != 0; b &= b - 1) Add(o.look_bit[std::countr_zero(b)], 1);
+            }
+        }
+        Add(slot->ord.notes, 2);
     }
     LookupClock(const LookupClock&) = delete;
     LookupClock& operator=(const LookupClock&) = delete;
@@ -504,6 +718,8 @@ private:
     Slot* slot = nullptr;
     Lookup kind = Lookups;
     std::uint64_t start = 0;
+    OrderedWatch watch{};
+    bool nests = false, outer = false;
 };
 
 /// An outcome, counted only.

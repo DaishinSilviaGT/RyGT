@@ -1255,6 +1255,7 @@ private:
         NoteMapChange(MapPendingRequeued); // FEAT-SGT-079 (SHADGT_RECORDER_B_MAP=1)
         std::scoped_lock lock{mirror_queue_mutex};
         pending_mirrors.emplace_back(range);
+        Native::LockTime::NoteOrdered(Native::LockTime::OrdMirrorQueue); // FEAT-SGT-079 (ordered1)
     }
     template <typename It>
     void QueueMirrors(It first, It last) {
@@ -1382,6 +1383,7 @@ private:
         RecorderCounter& operator++() {
             // FEAT-SGT-079: an atomic add; with two recorders a load and a store lose bumps.
             value.fetch_add(1, std::memory_order_relaxed);
+            Native::LockTime::NoteOrdered(Native::LockTime::OrdGeneration); // FEAT-SGT-079 (ordered1)
             return *this;
         }
     };

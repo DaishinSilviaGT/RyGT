@@ -211,6 +211,7 @@ void NativeRenderer::HitApply() {
         }
     }
     const u64 applied = h.textures.size() + h.mirrors.size();
+    Native::LockTime::NoteOrdered(Native::LockTime::OrdStamp); // FEAT-SGT-079 (ordered1)
     h.textures.clear();
     h.mirrors.clear();
     HitAdd(HitApplies);
@@ -1500,6 +1501,7 @@ void NativeRenderer::BindTextures(const Shader::Info& stage, const AmdGpu::Regs&
                     HitStampTexture(*entry, !storage && !entry->from_cpu && OneOffTrackOn());
                 } else {
                     HitApply();
+                    Native::LockTime::NoteOrdered(Native::LockTime::OrdStamp); // FEAT-SGT-079 (ordered1)
                     entry->last_use.store(frame, std::memory_order_relaxed);
                 }
 #if !defined(NDEBUG)
@@ -2323,6 +2325,7 @@ bool NativeRenderer::StoreLongSet(u64 hash, u64 check, vk::DescriptorSetLayout l
         return false;
     }
     long_sets.entries.Insert(hash, check, u64(VkDescriptorSetLayout(layout)), set);
+    Native::LockTime::NoteOrdered(Native::LockTime::OrdSharedSet); // FEAT-SGT-079 (ordered1)
     if (skip_empty_long_sets_upkeep && long_sets.entries.Size() == LongSetLimit + 1) {
         long_sets_over_limit.store(true, std::memory_order_release);
     }
@@ -2512,6 +2515,72 @@ void NativeRenderer::PushBindings(const Pipeline& pipeline, vk::PipelineBindPoin
     PushBindingsWith(pipeline, bind_point, b, s, s.cmd, TakeBindInputs(s, b));
 }
 
+namespace {
+// FEAT-SGT-079 (ordered1, SHADGT_RECORDER_B_LOCKTIME=1; counting only): each set's resolved slots
+// (buffer, offset, range / sampler, view, layout, from the set's descriptor key) against the same
+// set of the previous push on this recorder thread, graphics and compute apart.
+struct RepeatPush {
+    bool on = false, timed = false, all_same = true;
+    u32 sets = 0;
+    u64 ticks = 0;
+    ~RepeatPush() {
+        if (!on) return;
+        namespace L = Native::LockTime;
+        if (sets != 0) {
+            L::NoteRepeat(L::RepPushAll, 1);
+            if (all_same) L::NoteRepeat(L::RepPushSame, 1);
+        }
+        if (timed) {
+            L::NoteRepeat(L::RepTimed, 1);
+            L::NoteRepeat(L::RepTicks, ticks);
+        }
+    }
+};
+thread_local std::array<std::array<std::vector<u64>, Shader::Backend::MaxDescriptorSets>, 2> t_repeat_last;
+template <typename Key, typename Writes>
+void RepeatSet(RepeatPush& rp, bool compute, u32 index, const Key& key, const Writes& writes) {
+    namespace L = Native::LockTime;
+    const u64 from = rp.timed ? L::Ticks() : 0;
+    if (index >= t_repeat_last[0].size()) return;
+    auto& last = t_repeat_last[compute][index];
+    ++rp.sets;
+    if (!key.cacheable) {
+        L::NoteRepeat(L::RepSetNoKey, 1);
+        rp.all_same = false;
+        last.clear();
+    } else {
+        const auto& w = key.words;
+        // Word 0 is the set layout: a set of another layout compares as all different.
+        const bool comparable = last.size() == w.size() && !w.empty() && last[0] == w[0];
+        u64 buf_same = 0, buf_all = 0, img_same = 0, img_all = 0;
+        size_t next = 1;
+        for (const auto& write : writes) {
+            next += 4;
+            for (u32 n = 0; n < write.descriptorCount && next + 2 < w.size(); ++n, next += 3) {
+                const bool same = comparable && w[next] == last[next] && w[next + 1] == last[next + 1] &&
+                                  w[next + 2] == last[next + 2];
+                if (write.pBufferInfo) {
+                    ++buf_all;
+                    buf_same += same;
+                } else {
+                    ++img_all;
+                    img_same += same;
+                }
+            }
+        }
+        const bool set_same = comparable && std::equal(w.begin(), w.end(), last.begin());
+        L::NoteRepeat(L::RepBufSame, buf_same);
+        L::NoteRepeat(L::RepBufAll, buf_all);
+        L::NoteRepeat(L::RepImgSame, img_same);
+        L::NoteRepeat(L::RepImgAll, img_all);
+        L::NoteRepeat(L::RepSetAll, 1);
+        if (set_same) L::NoteRepeat(L::RepSetSame, 1);
+        else rp.all_same = false;
+        last.assign(w.begin(), w.end());
+    }
+    if (from != 0) rp.ticks += L::Ticks() - from;
+}
+} // namespace
 void NativeRenderer::PushBindingsWith(const Pipeline& pipeline, vk::PipelineBindPoint bind_point,
                                       DrawBindings& b, Stream& s, const CmdBuf& cmdbuf,
                                       const BindInputs& inputs) {
@@ -2608,6 +2677,11 @@ void NativeRenderer::PushBindingsWith(const Pipeline& pipeline, vk::PipelineBind
     const unsigned alloc_kind = pipeline.IsCompute() ? 1 : 0;
     u32 alloc_misses = 0;
     if (alloc_diag && descriptor_alloc_owner != this) { descriptor_alloc_metrics = {}; std::fill_n(descriptor_bind_sets, 2, 0); std::fill_n(descriptor_bind_runs, 2, 0); std::fill_n(descriptor_bind_multi, 2, 0); descriptor_alloc_owner = this; }
+    RepeatPush repeat_push; // FEAT-SGT-079 (ordered1)
+    if (Native::LockTime::On() && Native::LockTime::t_state.in_job) {
+        repeat_push.on = true;
+        repeat_push.timed = (++Native::LockTime::t_state.repeat_seq & 63) == 0;
+    }
     try { for (u32 index = 0; index < by_set.size(); ++index) {
         auto& writes = by_set[index];
         if (writes.empty()) {
@@ -2628,6 +2702,7 @@ void NativeRenderer::PushBindingsWith(const Pipeline& pipeline, vk::PipelineBind
         const auto& key = prepared_key.words;
         const bool cacheable = prepared_key.cacheable;
         std::span<const u64> descriptor_key{key.data(), key.size()};
+        if (repeat_push.on) RepeatSet(repeat_push, bind_point == vk::PipelineBindPoint::eCompute, index, prepared_key, writes); // FEAT-SGT-079 (ordered1)
         const u32 dynamic_buffers = pipeline.DynamicBuffers(index);
         u64 key_check = 0; // PERF-GTS-376: the other half of a dynamic set's 128-bit hash
         if (dynamic_buffers != 0) {

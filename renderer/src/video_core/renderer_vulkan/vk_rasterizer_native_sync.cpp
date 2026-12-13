@@ -377,6 +377,7 @@ void NativeRenderer::WrittenSubresources(const Native::ImageEntry* entry, u64 at
         written->info.props.is_volume && written->rewrite_bytes < written->info.guest_size &&
         written->rewrite_clock < version) {
         written->rewrite = Native::ImageEntry::Rewrite::None;
+        Native::LockTime::NoteOrdered(Native::LockTime::OrdPicture); // FEAT-SGT-079 (ordered1)
         // FIX-SGT-072 (review): a remembered fill put back for that retry ends with it. Nothing
         // was recorded for it, so no GPU work is left to wait for.
         if (auto claim = registry->ClaimRememberedFill(*written); claim.receipt) {

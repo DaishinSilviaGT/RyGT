@@ -769,6 +769,7 @@ void NativeRenderer::Draw(bool is_indexed, u32 index_offset, const IndirectDraw*
 void NativeRenderer::RecordDraw(bool is_indexed, u32 index_offset, const IndirectDraw* indirect,
                                 bool world_hud, bool& use_game_taa) {
     Native::OrderedTiming::Scope ordered_timing{Native::OrderedTiming::DrawTotal}; // DIAG-SGT-023
+    Native::LockTime::NoteJobKind(Native::LockTime::JobDraw); // FEAT-SGT-079 (ordered1)
     YieldToMappingChanges(); // PERF-GTS-368
     Native::LockTime::Lock lock{mutex, Native::LockTime::SiteDraw}; // FEAT-SGT-079 (LOCKTIME)
     EnsureAheadArena(); // PERF-GTS-377
@@ -1276,6 +1277,7 @@ void NativeRenderer::RecordDraw(bool is_indexed, u32 index_offset, const Indirec
                 made->needs_upload.store(false, std::memory_order_relaxed);
                 made->force_upload.store(false, std::memory_order_relaxed);
                 made->rewrite = Native::ImageEntry::Rewrite::Clear;
+                Native::LockTime::NoteOrdered(Native::LockTime::OrdPicture); // FEAT-SGT-079 (ordered1)
                 made->rewrite_pattern = {0, 0};
                 made->rewrite_bytes = made->info.guest_size;
                 fresh_cleared = true; // FIX-SGT-307

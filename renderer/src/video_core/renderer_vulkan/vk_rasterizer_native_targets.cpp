@@ -95,6 +95,7 @@ void NativeRenderer::ResolveUiDisplay(VAddr address, bool keep) {
                 address);
         }
     }
+    Native::LockTime::NoteOrdered(Native::LockTime::OrdStamp); // FEAT-SGT-079 (ordered1)
     entry->last_use.store(frame, std::memory_order_relaxed);
 }
 
@@ -337,6 +338,7 @@ bool NativeRenderer::TargetsFromMemo(const AmdGpu::Regs& regs, const GraphicsPip
         if (!entry) {
             continue;
         }
+        Native::LockTime::NoteOrdered(Native::LockTime::OrdStamp); // FEAT-SGT-079 (ordered1)
         entry->last_use.store(frame, std::memory_order_relaxed);
         ApplyRewrite(*entry); // NAT-120
         auto& attachment = out.state.color_attachments[cb];
@@ -347,6 +349,7 @@ bool NativeRenderer::TargetsFromMemo(const AmdGpu::Regs& regs, const GraphicsPip
         attachment.is_clear = is_clear;
     }
     if (auto* entry = const_cast<Native::ImageEntry*>(out.depth)) {
+        Native::LockTime::NoteOrdered(Native::LockTime::OrdStamp); // FEAT-SGT-079 (ordered1)
         entry->last_use.store(frame, std::memory_order_relaxed);
         ApplyRewrite(*entry); // NAT-120
         SyncDepthTwin(*entry); // FIX-212

@@ -128,6 +128,7 @@ void NativeRenderer::SeqBind(const Native::ImageEntry& entry, const AmdGpu::Imag
                              bool storage, u64 program, bool stamp_sampled) {
     if (stamp_sampled && !storage && !entry.from_cpu && OneOffTrackOn()) {
         // DIAG-GT7-008, PERF-GT7-023: a picture the GPU drew, sampled.
+        Native::LockTime::NoteOrdered(Native::LockTime::OrdStamp); // FEAT-SGT-079 (ordered1)
         const_cast<Native::ImageEntry&>(entry).sampled_frame.store(frame,
                                                                    std::memory_order_relaxed);
     }
@@ -1117,6 +1118,7 @@ bool NativeRenderer::KeepsOn() {
 
 std::map<VAddr, NativeRenderer::Mirror>::iterator NativeRenderer::MirrorErase(
     std::map<VAddr, Mirror>::iterator it) {
+    Native::LockTime::NoteOrdered(Native::LockTime::OrdMirror); // FEAT-SGT-079 (ordered1)
     if (!KeepsOn()) [[likely]] {
         return mirrors.erase(it);
     }

@@ -266,6 +266,7 @@ public:
     explicit Scope(Site site) {
         if (Native::LockTime::On()) { // FEAT-SGT-079 (SHADGT_RECORDER_B_LOCKTIME)
             Native::LockTime::PhaseEnter(kLockPhase[site]);
+            Native::LockTime::NoteSite(site); // ordered1: the sites a job entered
             phased = true;
         }
         if (!Enabled()) {
@@ -327,6 +328,7 @@ public:
     explicit Scope(Site site) noexcept {
         if (Native::LockTime::On()) {
             Native::LockTime::PhaseEnter(kLockPhase[site]);
+            Native::LockTime::NoteSite(site); // ordered1: the sites a job entered
             phased = true;
         }
     }

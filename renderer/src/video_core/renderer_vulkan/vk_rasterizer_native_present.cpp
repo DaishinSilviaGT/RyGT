@@ -1594,6 +1594,187 @@ const Native::ImageEntry* NativeRenderer::CropDisplay(const Native::ImageEntry& 
     return crop;
 }
 
+// FEAT-SGT-079 (ordered1, SHADGT_RECORDER_B_LOCKTIME=1): what the recorders' jobs did, by class
+// (no ordered work, commuting writes only, hard ordered work) and kind, per recorder and summed,
+// with the bits, the lookups that did ordered work, the layer checks, the binding repeats and the
+// counting's own cost. `prime`: only take the starting values.
+static void ReportOrderedWork(u32 slots, double per, double ticks_per_ns, double op_ns, bool prime) {
+    namespace L = Native::LockTime;
+    constexpr u32 R = L::kJobRows, K = L::kOrdClasses, B = L::OrdBits, P = L::Phases, Lk = L::Lookups;
+    constexpr u32 oJobs = 0, oTicks = oJobs + R * K, oNet = oTicks + R * K, oPhase = oNet + R * K,
+                  oBitJobs = oPhase + K * P, oBitTicks = oBitJobs + B, oBitEvents = oBitTicks + B,
+                  oEmit = oBitEvents + B, oPipe = oEmit + B, oLookBit = oPipe + B, oScope = oLookBit + B,
+                  oWrote = oScope + 64, oWroteTicks = oWrote + 3 * Lk, oWroteSampled = oWroteTicks + 3 * Lk,
+                  oLook = oWroteSampled + 3 * Lk, oLookTicks = oLook + Lk, oLookSampled = oLookTicks + Lk,
+                  oLayer = oLookSampled + Lk, oRepeat = oLayer + L::kLayerOutcomes, oRecorded = oRepeat + L::Repeats,
+                  oNotes = oRecorded + 3,
+                  oAllJobs = oNotes + 1, oInJob = oAllJobs + 1, N = oInJob + 1;
+    using Row = std::array<u64, N>;
+    static std::array<Row, L::kSlots> seen{};
+    const auto flat = [](const L::Slot& s) {
+        Row v{};
+        u32 i = 0;
+        const auto put = [&](const auto& arr) {
+            for (const auto& c : arr) v[i++] = c.load(std::memory_order_relaxed);
+        };
+        const L::OrderedCounts& o = s.ord;
+        put(o.jobs), put(o.ticks), put(o.net), put(o.phase), put(o.bit_jobs), put(o.bit_ticks);
+        put(o.bit_events), put(o.emit_jobs), put(o.pipe_jobs), put(o.look_bit), put(o.scope_jobs);
+        put(o.look_wrote), put(o.look_wrote_ticks), put(o.look_wrote_sampled);
+        put(s.look), put(s.look_ticks), put(s.look_sampled), put(o.layer), put(o.repeat), put(o.recorded_only);
+        v[i++] = o.notes.load(std::memory_order_relaxed);
+        v[i++] = s.jobs.load(std::memory_order_relaxed);
+        v[i++] = s.t[L::InJob].load(std::memory_order_relaxed);
+        return v;
+    };
+    if (prime) {
+        for (u32 i = 0; i < slots; ++i) seen[i] = flat(L::g_slots[i]);
+        return;
+    }
+    const auto ms = [&](double ticks) { return ticks / ticks_per_ns / 1e6 / per; };
+    const auto fr = [&](u64 n) { return double(n) / per; };
+    static constexpr std::array<const char*, R> rows{"draw", "dispatch direct", "dispatch indirect",
+                                                     "fill/copy/write", "other", "mixed"};
+    static constexpr std::array<const char*, B> bits{
+        "region", "mirror", "buffer generation", "registry", "view", "pipeline", "sampler",
+        "pending writes/mirrors", "write-back", "picture state", "copy/fill/clear", "barrier",
+        "global barrier", "page take", "[c] stamps", "[c] sampler line", "[c] shared set", "[c] layer check",
+        "[c] mirror queued"};
+    static constexpr std::array<const char*, P> phases{"map", "picture", "pipeline", "binding", "emit",
+                                                       "writeback", "stages", "vertices", "pass", "prepared"};
+    static constexpr std::array<const char*, Lk> looks{
+        "buffer memo hit", "buffer not memo-eligible", "buffer memo no entry", "buffer memo stale",
+        "GuestBuffer memo fresh", "GuestBuffer memo stale", "GuestBuffer no memo", "texture empty",
+        "texture not memo-eligible", "texture memo miss", "texture hit quiet", "texture hit with work",
+        "BindBuffers calls", "BindTextures calls", "buffer route memo hit", "GuestBuffer from shader buffers"};
+    Row sum{};
+    bool any = false;
+    const auto line = [&](const Row& d, const std::string& who) {
+        u64 jobs = 0, ticks = 0, net = 0;
+        std::array<u64, K> cj{}, ct{}, cn{};
+        std::string by_kind;
+        for (u32 r = 0; r < R; ++r) {
+            u64 rj = 0;
+            for (u32 c = 0; c < K; ++c) {
+                const u32 at = r * K + c;
+                cj[c] += d[oJobs + at], ct[c] += d[oTicks + at], cn[c] += d[oNet + at];
+                rj += d[oJobs + at];
+            }
+            if (rj == 0) continue;
+            by_kind += fmt::format("; {} {:.1f} = {:.1f}/{:.1f}/{:.1f} ({:.3f}/{:.3f}/{:.3f} ms)", rows[r], fr(rj),
+                                   fr(d[oJobs + r * K]), fr(d[oJobs + r * K + 1]), fr(d[oJobs + r * K + 2]),
+                                   ms(double(d[oTicks + r * K])), ms(double(d[oTicks + r * K + 1])),
+                                   ms(double(d[oTicks + r * K + 2])));
+        }
+        for (u32 c = 0; c < K; ++c) jobs += cj[c], ticks += ct[c], net += cn[c];
+        LOG_WARNING(Render_Vulkan,
+                    "FEAT-SGT-079 ordered1 jobs, {} (a frame): {:.1f} jobs = no ordered work {:.1f} ({:.3f} ms, "
+                    "net of lock/stop waits {:.3f}) + commuting writes only {:.1f} ({:.3f}, net {:.3f}) + hard "
+                    "ordered work {:.1f} ({:.3f}, net {:.3f}; of them recorded GPU work only, copies and "
+                    "barriers, {:.1f} ({:.3f}, net {:.3f})) | by kind, none/commuting/hard{} | sums: jobs "
+                    "{:.1f} against LOCKTIME's {:.1f}, in-job ms {:.3f} against {:.3f}",
+                    who, fr(jobs), fr(cj[0]), ms(double(ct[0])), ms(double(cn[0])), fr(cj[1]), ms(double(ct[1])),
+                    ms(double(cn[1])), fr(cj[2]), ms(double(ct[2])), ms(double(cn[2])), fr(d[oRecorded]),
+                    ms(double(d[oRecorded + 1])), ms(double(d[oRecorded + 2])), by_kind, fr(jobs),
+                    fr(d[oAllJobs]), ms(double(ticks)), ms(double(d[oInJob])));
+    };
+    for (u32 i = 0; i < slots; ++i) {
+        const auto cur = flat(L::g_slots[i]);
+        Row d{};
+        for (u32 k = 0; k < N; ++k) d[k] = cur[k] - seen[i][k];
+        seen[i] = cur;
+        if (L::g_slots[i].kind.load(std::memory_order_relaxed) != L::KindRecorder || d[oAllJobs] == 0) continue;
+        const u8 owner = L::g_slots[i].owner.load(std::memory_order_relaxed);
+        line(d, fmt::format("recorder owner {} slot {}", owner, i));
+        for (u32 k = 0; k < N; ++k) sum[k] += d[k];
+        any = true;
+    }
+    if (!any) return;
+    line(sum, "all recorders");
+    const auto& d = sum;
+    std::string by_bit, emit, pipe, look_bits;
+    for (u32 b = 0; b < B; ++b) {
+        if (d[oBitJobs + b] != 0 || d[oBitEvents + b] != 0) {
+            by_bit += fmt::format("{}{} {:.1f} jobs ({:.3f} ms), {:.1f} events", by_bit.empty() ? "" : "; ", bits[b],
+                                  fr(d[oBitJobs + b]), ms(double(d[oBitTicks + b])), fr(d[oBitEvents + b]));
+        }
+        if (d[oEmit + b] != 0) emit += fmt::format("{}{} {:.1f}", emit.empty() ? "" : ", ", bits[b], fr(d[oEmit + b]));
+        if (d[oPipe + b] != 0) pipe += fmt::format("{}{} {:.1f}", pipe.empty() ? "" : ", ", bits[b], fr(d[oPipe + b]));
+        if (d[oLookBit + b] != 0) {
+            look_bits += fmt::format("{}{} {:.1f}", look_bits.empty() ? "" : ", ", bits[b], fr(d[oLookBit + b]));
+        }
+    }
+    LOG_WARNING(Render_Vulkan,
+                "FEAT-SGT-079 ordered1 kinds, all recorders (a frame; [c] commutes; ms of the jobs with it): {} | "
+                "set in the emit phase, jobs: {} | set in the pipeline phase, jobs: {}",
+                by_bit, emit.empty() ? "none" : emit, pipe.empty() ? "none" : pipe);
+    std::string ph;
+    static constexpr std::array<const char*, K> classes{"none", "commuting", "hard"};
+    for (u32 c = 0; c < K; ++c) {
+        ph += fmt::format("{}{}:", c ? " | " : "", classes[c]);
+        for (u32 p = 0; p < P; ++p) ph += fmt::format(" {} {:.3f}", phases[p], ms(double(d[oPhase + c * P + p])));
+    }
+    LOG_WARNING(Render_Vulkan,
+                "FEAT-SGT-079 ordered1 lock-hold phases by job class, all recorders (ms a frame; inside `mutex` "
+                "only, a proxy for the ordered part of a job, not an exact split): {}",
+                ph);
+    std::string lk;
+    for (u32 k = 0; k < L::kTimedLookups && k < looks.size(); ++k) {
+        const u64 n = d[oLook + k];
+        if (n == 0) continue;
+        // By class: commuting writes only, recorded GPU work only, a book or picture change.
+        u64 w_all = 0, wt_all = 0, ws_all = 0;
+        std::string parts;
+        static constexpr std::array<const char*, 3> wrote{"commuting only", "copies/barriers only",
+                                                          "book or picture change"};
+        for (u32 c = 0; c < 3; ++c) {
+            const u64 w = d[oWrote + c * Lk + k], wt = d[oWroteTicks + c * Lk + k], ws = d[oWroteSampled + c * Lk + k];
+            w_all += w, wt_all += wt, ws_all += ws;
+            parts += fmt::format(", {} {:.1f} ({:.3f} ms)", wrote[c], fr(w),
+                                 ws ? ms(double(wt) * double(w) / double(ws)) : 0.0);
+        }
+        const u64 ls = d[oLookSampled + k];
+        const u64 quiet = n > w_all ? n - w_all : 0;
+        const u64 quiet_ticks = d[oLookTicks + k] > wt_all ? d[oLookTicks + k] - wt_all : 0;
+        const u64 quiet_sampled = ls > ws_all ? ls - ws_all : 0;
+        lk += fmt::format("{}{} {:.1f}: changed nothing {:.1f} ({:.3f} ms){}", lk.empty() ? "" : "; ", looks[k],
+                          fr(n), fr(quiet),
+                          quiet_sampled ? ms(double(quiet_ticks) * double(quiet) / double(quiet_sampled)) : 0.0,
+                          parts);
+    }
+    LOG_WARNING(Render_Vulkan,
+                "FEAT-SGT-079 ordered1 lookups, all recorders (a frame; ms inclusive, from the one in 16 timed): "
+                "{} | outermost lookups that did ordered work, by kind: {}",
+                lk, look_bits.empty() ? "none" : look_bits);
+    std::string sites;
+    for (u32 s = 0; s < Native::OrderedTiming::SiteCount; ++s) {
+        if (d[oScope + s] == 0) continue;
+        sites += fmt::format("{}{} {:.1f}", sites.empty() ? "" : ", ", Native::OrderedTiming::kName[s],
+                             fr(d[oScope + s]));
+    }
+    const auto& rp = d;
+    const auto pct = [](u64 a, u64 b) { return b ? 100.0 * double(a) / double(b) : 0.0; };
+    const double repeat_ms = rp[oRepeat + L::RepTimed]
+                                 ? ms(double(rp[oRepeat + L::RepTicks]) * double(rp[oRepeat + L::RepPushAll]) /
+                                      double(rp[oRepeat + L::RepTimed]))
+                                 : 0.0;
+    LOG_WARNING(Render_Vulkan,
+                "FEAT-SGT-079 ordered1 checks, all recorders (a frame): layer checks read only {:.1f}, checked "
+                "(frame mark or post) {:.1f}, marked stale {:.1f} | binding repeats against the previous push on "
+                "the same recorder: buffer slots {:.1f} of {:.1f} ({:.1f}%), image slots {:.1f} of {:.1f} "
+                "({:.1f}%), sets {:.1f} of {:.1f} ({:.1f}%), sets with no key {:.1f}, pushes with every set the "
+                "same {:.1f} of {:.1f} ({:.1f}%) | jobs that entered each DIAG-SGT-023 site: {} | counting: "
+                "{:.1f} notes {:.4f} ms + repeat compares {:.4f} ms a frame",
+                fr(d[oLayer]), fr(d[oLayer + 1]), fr(d[oLayer + 2]), fr(rp[oRepeat + L::RepBufSame]),
+                fr(rp[oRepeat + L::RepBufAll]), pct(rp[oRepeat + L::RepBufSame], rp[oRepeat + L::RepBufAll]),
+                fr(rp[oRepeat + L::RepImgSame]), fr(rp[oRepeat + L::RepImgAll]),
+                pct(rp[oRepeat + L::RepImgSame], rp[oRepeat + L::RepImgAll]), fr(rp[oRepeat + L::RepSetSame]),
+                fr(rp[oRepeat + L::RepSetAll]), pct(rp[oRepeat + L::RepSetSame], rp[oRepeat + L::RepSetAll]),
+                fr(rp[oRepeat + L::RepSetNoKey]), fr(rp[oRepeat + L::RepPushSame]), fr(rp[oRepeat + L::RepPushAll]),
+                pct(rp[oRepeat + L::RepPushSame], rp[oRepeat + L::RepPushAll]), sites.empty() ? "none" : sites,
+                fr(d[oNotes]), double(d[oNotes]) * op_ns / 1e6 / per, repeat_ms);
+}
+
 // FEAT-SGT-079 (SHADGT_RECORDER_B_LOCKTIME=1): the 10 s lines of lock_time.h, one per thread with a
 // slot (recorders, the sequencer) and a summary, written by the thread that counts the frame
 // (under `mutex`, once in 10 s). Per-frame means in ms; nothing is reset, each line is the change
@@ -1680,6 +1861,7 @@ static void ReportLockTime() {
         seen_shared = flat_shared();
         since_jobs_overlap = L::g_jobs.total.load(std::memory_order_relaxed);
         since_wait_overlap = L::g_waiting.total.load(std::memory_order_relaxed);
+        ReportOrderedWork(slots, 1.0, 1.0, op_ns, true); // FEAT-SGT-079 (ordered1)
         LOG_WARNING(Render_Vulkan,
                     "FEAT-SGT-079 lock time on (SHADGT_RECORDER_B_LOCKTIME=1): a clock read costs {:.1f} ns, an "
                     "atomic add {:.1f} ns (uncontended); lines every 10 s",
@@ -1806,6 +1988,7 @@ static void ReportLockTime() {
                         owner == 0xff ? std::string{} : fmt::format("owner {}", owner), i, looks);
         }
     }
+    ReportOrderedWork(slots, per, ticks_per_ns, op_ns, false); // FEAT-SGT-079 (ordered1)
     const auto cur_shared = flat_shared();
     std::array<u64, 3 * L::Kinds + L::Kinds * L::Kinds> ds{};
     for (u32 k = 0; k < ds.size(); ++k) ds[k] = cur_shared[k] - seen_shared[k];

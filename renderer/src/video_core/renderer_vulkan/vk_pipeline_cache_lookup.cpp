@@ -334,6 +334,7 @@ const GraphicsPipeline* PipelineCache::PipelineForCurrentKey(const DrawIndirectP
     }
     const auto [it, is_new] = graphics_pipelines.try_emplace(S().graphics_key);
     if (is_new) {
+        Native::LockTime::NoteOrdered(Native::LockTime::OrdPipeline); // FEAT-SGT-079 (ordered1)
         const auto pipeline_hash = std::hash<GraphicsPipelineKey>{}(S().graphics_key);
         // An async draw retries an empty map slot until its existing build completes.
         // Do not repeat new-key diagnostics (or megabytes of logs) for those polls.
@@ -763,6 +764,7 @@ const ComputePipeline* PipelineCache::GetComputePipeline(bool select_ahead) {
     }
     const auto [it, is_new] = compute_pipelines.try_emplace(compute_key);
     if (is_new) {
+        Native::LockTime::NoteOrdered(Native::LockTime::OrdPipeline); // FEAT-SGT-079 (ordered1)
         std::optional<Common::GuestClock::CompilePause> hold; // FIX-044, while it is waited for
         const auto pipeline_hash = std::hash<ComputePipelineKey>{}(compute_key);
         if (pending == pending_computes.end()) {

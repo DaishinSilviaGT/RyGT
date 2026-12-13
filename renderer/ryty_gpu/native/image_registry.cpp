@@ -418,6 +418,7 @@ ImageEntry* ImageRegistry::Find(const VideoCore::ImageInfo& info, bool render_ta
                     // Make later texture lookups resolve to the larger picture.
                     if (exact) MarkReused(*exact);
                 }
+                Native::LockTime::NoteOrdered(Native::LockTime::OrdStamp); // FEAT-SGT-079 (ordered1)
                 largest->last_use.store(frame, std::memory_order_relaxed);
                 return largest;
             }
@@ -427,6 +428,7 @@ ImageEntry* ImageRegistry::Find(const VideoCore::ImageInfo& info, bool render_ta
 #ifndef NDEBUG
             ++stats.hits;
 #endif
+            Native::LockTime::NoteOrdered(Native::LockTime::OrdStamp); // FEAT-SGT-079 (ordered1)
             exact->last_use.store(frame, std::memory_order_relaxed);
             return exact;
         }
@@ -482,6 +484,7 @@ ImageEntry* ImageRegistry::Find(const VideoCore::ImageInfo& info, bool render_ta
 #ifndef NDEBUG
                 ++stats.hits;
 #endif
+                Native::LockTime::NoteOrdered(Native::LockTime::OrdStamp); // FEAT-SGT-079 (ordered1)
                 depth->last_use.store(frame, std::memory_order_relaxed);
                 return depth;
             }
@@ -519,6 +522,7 @@ ImageEntry* ImageRegistry::Find(const VideoCore::ImageInfo& info, bool render_ta
 #ifndef NDEBUG
                 ++stats.hits;
 #endif
+                Native::LockTime::NoteOrdered(Native::LockTime::OrdStamp); // FEAT-SGT-079 (ordered1)
                 layered->last_use.store(frame, std::memory_order_relaxed);
                 return layered;
             }
@@ -549,6 +553,7 @@ ImageEntry* ImageRegistry::Find(const VideoCore::ImageInfo& info, bool render_ta
 #ifndef NDEBUG
             ++stats.hits;
 #endif
+            Native::LockTime::NoteOrdered(Native::LockTime::OrdStamp); // FEAT-SGT-079 (ordered1)
             exact->last_use.store(frame, std::memory_order_relaxed);
             return exact;
         }
@@ -589,6 +594,7 @@ ImageEntry* ImageRegistry::Find(const VideoCore::ImageInfo& info, bool render_ta
                 ++stats.reused_larger;
 #endif
                 best->last_use.store(frame, std::memory_order_relaxed);
+                Native::LockTime::NoteOrdered(Native::LockTime::OrdStamp); // FEAT-SGT-079 (ordered1)
                 return best;
             }
         }
@@ -596,6 +602,7 @@ ImageEntry* ImageRegistry::Find(const VideoCore::ImageInfo& info, bool render_ta
     if (!create) {
         return nullptr; // OPT-010
     }
+    Native::LockTime::NoteOrdered(Native::LockTime::OrdRegistry); // FEAT-SGT-079 (ordered1)
     auto entry = std::make_unique<ImageEntry>();
     entry->info = info;
     entry->from_cpu = !render_target;
@@ -627,6 +634,7 @@ ImageEntry* ImageRegistry::Find(const VideoCore::ImageInfo& info, bool render_ta
         }
         return nullptr;
     }
+    Native::LockTime::NoteOrdered(Native::LockTime::OrdStamp); // FEAT-SGT-079 (ordered1)
     entry->last_use.store(frame, std::memory_order_relaxed);
     ImageEntry* result;
     bool remembered = false;
@@ -655,6 +663,7 @@ ImageEntry* ImageRegistry::Find(const VideoCore::ImageInfo& info, bool render_ta
         if (render_target && info.num_samples == 1 && remember_fills) {
             if (auto fill = recent_fills.Find(info.guest_address, info.guest_size, frame)) {
                 result->rewrite = ImageEntry::Rewrite::Clear;
+                Native::LockTime::NoteOrdered(Native::LockTime::OrdPicture); // FEAT-SGT-079 (ordered1)
                 result->rewrite_pattern = fill->pattern;
                 result->rewrite_bytes = info.guest_size;
                 result->rewrite_clock = fill->clock;
@@ -782,6 +791,7 @@ ImageEntry* ImageRegistry::Find(const VideoCore::ImageInfo& info, bool render_ta
         // (remembered above, under recent_fills_mutex).
         if (!remembered && zero_new && info.num_samples == 1) {
             result->rewrite = ImageEntry::Rewrite::Clear;
+            Native::LockTime::NoteOrdered(Native::LockTime::OrdPicture); // FEAT-SGT-079 (ordered1)
             result->rewrite_pattern = {0, 0};
             result->rewrite_bytes = info.guest_size;
         } else if (!remembered && info.num_samples == 1) {
@@ -801,6 +811,7 @@ ImageEntry* ImageRegistry::Find(const VideoCore::ImageInfo& info, bool render_ta
 }
 
 void ImageRegistry::NoteChanges(std::span<const std::pair<VAddr, VAddr>> ranges, u8 kind) {
+    Native::LockTime::NoteOrdered(Native::LockTime::OrdRegistry); // FEAT-SGT-079 (ordered1)
     std::scoped_lock lock{changes_mutex};
     const u64 next = generation.load(std::memory_order_relaxed) + 1;
     for (const auto& [begin, end] : ranges) {
@@ -1080,6 +1091,7 @@ bool ImageRegistry::RewrittenSmall(ImageEntry& entry) {
         return false;
     }
     entry.rewrite_seen = rewritten;
+    Native::LockTime::NoteOrdered(Native::LockTime::OrdPicture); // FEAT-SGT-079 (ordered1)
     {
         std::scoped_lock lock{entry.sources_mutex};
         if (!entry.sources.empty()) {
@@ -1566,6 +1578,7 @@ u32 ImageRegistry::RetireTaken(std::vector<std::unique_ptr<ImageEntry>>& taken,
             std::erase(other->dependents, entry.get());
         }
     }
+    if (!taken.empty()) Native::LockTime::NoteOrdered(Native::LockTime::OrdRegistry); // FEAT-SGT-079 (ordered1): pictures retired
     for (const auto& entry : taken) {
         on_evict(*entry);
     }
@@ -1581,6 +1594,7 @@ u32 ImageRegistry::RetireTaken(std::vector<std::unique_ptr<ImageEntry>>& taken,
 }
 
 void ImageRegistry::MarkStale(ImageEntry& entry, Stale why) {
+    Native::LockTime::NoteOrdered(Native::LockTime::OrdPicture); // FEAT-SGT-079 (ordered1)
 #ifndef NDEBUG
     ++stats.stale[static_cast<u32>(why)];
 #endif
@@ -1842,11 +1856,20 @@ bool ImageRegistry::LayersRewritten(ImageEntry& entry, u64 frame) {
     const u64 size = entry.info.guest_size;
     const u32 layers = entry.info.resources.layers;
     auto& shared = *entry.layer_hash;
+    // FEAT-SGT-079 (ordered1): the check's outcome (read only, checked, marked stale), counted.
+    std::uint32_t layer_outcome = 0;
+    struct LayerNote {
+        std::uint32_t& outcome;
+        ~LayerNote() {
+            if (Native::LockTime::On()) Native::LockTime::NoteLayer(outcome);
+        }
+    } layer_note{layer_outcome};
     if (!samples || !entry.from_cpu || layers < 16 || size <= (4ull << 20) ||
         size % layers != 0 || entry.gpu_backing_written.load(std::memory_order_acquire) ||
         !memory_clamp) return false;
     // PERF-GTS-452: a change the background check found since the last look.
     if (shared.changed.exchange(false, std::memory_order_acq_rel)) {
+        layer_outcome = 2; // FEAT-SGT-079 (ordered1)
         MarkStale(entry, Stale::CpuWrite);
         return true;
     }
@@ -1859,9 +1882,14 @@ bool ImageRegistry::LayersRewritten(ImageEntry& entry, u64 frame) {
     };
     if (!LayerHashAsyncEnabled()) {
         shared.checked_frame.store(frame, std::memory_order_relaxed);
+        layer_outcome = 1; // FEAT-SGT-079 (ordered1)
+        Native::LockTime::NoteOrdered(Native::LockTime::OrdPictureCheck); // FEAT-SGT-079 (ordered1)
         std::scoped_lock lock{shared.mutex};
         const bool changed = shared.state.Changed(layers, layer_size, frame, hash, samples, whole);
-        if (changed) MarkStale(entry, Stale::CpuWrite);
+        if (changed) {
+            layer_outcome = 2; // FEAT-SGT-079 (ordered1)
+            MarkStale(entry, Stale::CpuWrite);
+        }
         return changed;
     }
     // At most one check in flight per texture; the recorder only posts it. Found changes are
@@ -1869,6 +1897,8 @@ bool ImageRegistry::LayersRewritten(ImageEntry& entry, u64 frame) {
     // already take several frames to cover an array).
     if (shared.busy.exchange(true, std::memory_order_acq_rel)) return false;
     shared.checked_frame.store(frame, std::memory_order_relaxed);
+    layer_outcome = 1; // FEAT-SGT-079 (ordered1)
+    Native::LockTime::NoteOrdered(Native::LockTime::OrdPictureCheck); // FEAT-SGT-079 (ordered1)
     const u64 generation = shared.generation.load(std::memory_order_acquire);
     std::shared_ptr<LayerHashShared> keep = entry.layer_hash;
     const bool posted = LayerHashWorker::Get().Post([keep, layers, layer_size, frame, samples,
@@ -1968,6 +1998,7 @@ void ImageRegistry::GpuWrote(VAddr address, u64 size, const std::array<u32, 2>* 
             if (pattern && address <= entry.info.guest_address &&
                 address + size >= entry.info.guest_address + entry.info.guest_size) {
                 entry.rewrite = ImageEntry::Rewrite::Clear;
+                Native::LockTime::NoteOrdered(Native::LockTime::OrdPicture); // FEAT-SGT-079 (ordered1)
                 entry.rewrite_pattern = *pattern;
                 entry.rewrite_bytes = entry.info.guest_size;
                 entry.rewrite_clock = clock;
@@ -2089,6 +2120,7 @@ void ImageRegistry::GpuWrote(VAddr address, u64 size, const std::array<u32, 2>* 
             ++stats.targets_rewritten;
 #endif
             entry.rewrite = ImageEntry::Rewrite::Clear;
+            Native::LockTime::NoteOrdered(Native::LockTime::OrdPicture); // FEAT-SGT-079 (ordered1)
             entry.rewrite_pattern = *pattern;
             entry.rewrite_bytes =
                 covered ? entry.info.guest_size : std::min<u64>(size, entry.info.guest_size);
@@ -2099,6 +2131,7 @@ void ImageRegistry::GpuWrote(VAddr address, u64 size, const std::array<u32, 2>* 
             ++stats.targets_rewritten;
 #endif
             entry.rewrite = ImageEntry::Rewrite::Upload;
+            Native::LockTime::NoteOrdered(Native::LockTime::OrdPicture); // FEAT-SGT-079 (ordered1)
             entry.rewrite_bytes = entry.info.guest_size;
             entry.rewrite_clock = clock;
 #ifndef NDEBUG
@@ -2519,6 +2552,7 @@ bool ImageRegistry::TakeTicket(ImageEntry& entry, std::vector<std::unique_ptr<Rh
         std::scoped_lock layer_lock{shared.mutex};
         shared.state.ClearUpload();
         shared.generation.fetch_add(1, std::memory_order_acq_rel); // PERF-GTS-452
+        Native::LockTime::NoteOrdered(Native::LockTime::OrdPicture); // FEAT-SGT-079 (ordered1)
         shared.changed.store(false, std::memory_order_release);
     }
     ++entry.total_uploads;
@@ -2941,12 +2975,14 @@ u32 ImageRegistry::RecordUploads(Rhi::CommandList& list, std::span<ImageEntry* c
                                     Core::HashGuestBytes(info.guest_address + at, bytes);
                 }, LayerWholeHashEnabled());
             shared.generation.fetch_add(1, std::memory_order_acq_rel); // PERF-GTS-452
+            Native::LockTime::NoteOrdered(Native::LockTime::OrdPicture); // FEAT-SGT-079 (ordered1)
             shared.changed.store(false, std::memory_order_release);
         } else {
             auto& shared = *entry->layer_hash;
             std::scoped_lock layer_lock{shared.mutex};
             shared.state.ClearUpload();
             shared.generation.fetch_add(1, std::memory_order_acq_rel); // PERF-GTS-452
+            Native::LockTime::NoteOrdered(Native::LockTime::OrdPicture); // FEAT-SGT-079 (ordered1)
             shared.changed.store(false, std::memory_order_release);
         }
 #ifndef NDEBUG

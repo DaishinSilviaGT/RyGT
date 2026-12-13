@@ -2492,6 +2492,7 @@ void NativeRenderer::GlobalBarrierWith(std::span<const vk::ImageMemoryBarrier2> 
     Stream& s = Ctx().stream;
     EndRendering(0, where);
     ++s.resource_recording_serial;
+    Native::LockTime::NoteOrdered(Native::LockTime::OrdGlobalBarrier); // FEAT-SGT-079 (ordered1)
     // PERF-SGT-447: nothing recorded into this list's ring since its last full barrier: that one
     // already ordered everything before it against everything after, so this would only make the
     // GPU stop once more (in GT7 races ~30 a frame: a dispatch's barrier straight before a region
