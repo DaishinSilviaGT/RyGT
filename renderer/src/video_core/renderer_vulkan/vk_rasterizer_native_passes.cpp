@@ -806,6 +806,7 @@ void NativeRenderer::ReportHandOver() {
                     if (Gate() != 0) ReportGate(); // FEAT-SGT-079
                     if (ahead_books) ReportAhead(); // FEAT-SGT-079
                 }
+                if (map_count) ReportMap(); // FEAT-SGT-079 (SHADGT_RECORDER_B_MAP=1)
             }
             locks_reported = now;
         }

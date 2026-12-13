@@ -374,6 +374,10 @@ void DrawPipe::NoteAheadStart(u32 me, u64 number) noexcept {
         return; // only the run's first such job
     }
     last_run = run;
+    t_ahead_run = run; // FEAT-SGT-079 (SHADGT_RECORDER_B_MAP): the same sample, kept for the run
+    for (u32 o = 0; o < jobs_done.size(); ++o) {
+        t_ahead_done[o] = OwnerJobsDone(o);
+    }
     u64 remaining = 0;
     for (u32 o = 0; o < jobs_done.size(); ++o) {
         if (o != me) {

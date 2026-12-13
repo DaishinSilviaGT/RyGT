@@ -536,6 +536,10 @@ NativeRenderer::NativeRenderer(Rasterizer& rasterizer)
         auto* direct = r.buffer_cache.GetDirectMemory();
         const VAddr address = entry.info.guest_address;
         const u64 size = entry.info.guest_size;
+        // FEAT-SGT-079 (SHADGT_RECORDER_B_MAP=1): map reads from here are the upload's (shape).
+        MapScope map_route{map_count, MapSetRoute, MapViaUpload};
+        MapScope map_use{map_count, MapSetUse, MapShape};
+        MapReadStructure(address, address + size);
         const auto cpu_source = [&]() {
             Native::ImageRegistry::UploadSource staged;
             if (size == 0 || size > 64_MB) return staged;

@@ -38,12 +38,14 @@ void NativeRenderer::StampJob(Stream& s) {
         if (MergeFollowOn()) { // this thread's list is open: its mark stays where it is
             AmdGpu::DrawPipe::SetOwnerListOpen(ContextIndex() != 0, true);
         }
+        if (map_count) MapListCheck(s, true, number); // FEAT-SGT-079 (SHADGT_RECORDER_B_MAP=1)
         s.job_first = s.job_last = number;
         s.chunk_first = s.chunk_last = chunk;
     } else if (number != 0) {
         if (number != s.job_last && gate_mode.load(std::memory_order_relaxed) != 0) {
             GateSpan(s, number); // FEAT-SGT-079
         }
+        if (map_count && number != s.job_last) MapListCheck(s, false, number); // FEAT-SGT-079
         if (s.job_first == 0) {
             s.job_first = number;
             s.chunk_first = chunk;

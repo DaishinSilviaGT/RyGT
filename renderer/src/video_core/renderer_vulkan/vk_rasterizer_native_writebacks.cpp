@@ -155,6 +155,7 @@ void NativeRenderer::WritebacksBefore(DrawBindings& b) {
             const Region& region = it->second;
             const VAddr from = std::max(address, region.begin), to = std::min(end, region.end);
             if (from >= to) continue;
+            if (map_count) MapReadPages(MapCpuPages, from, to, MapShape); // FEAT-SGT-079
             if (NativeInplaceWritebackEnabled() && std::ranges::any_of(NativeInplaceRanges(),
                     [&](const auto& range) { return from < range.second && range.first < to; })) {
                 needs_region_writeback = true;
@@ -247,6 +248,9 @@ void NativeRenderer::FlushWritebacks() {
     if (!Ctx().stream.list) {
         return;
     }
+    // FEAT-SGT-079 (SHADGT_RECORDER_B_MAP=1): map reads from here are the flush's (shape).
+    MapScope map_route{map_count, MapSetRoute, MapViaFlush};
+    MapScope map_use{map_count, MapSetUse, MapShape};
     // FEAT-SGT-079 (SHADGT_RECORDER_B_GATE2): this context's own queue joins the shared one here;
     // pictures drawn by a later job stay queued (put back when this returns).
     std::vector<Native::ImageEntry*> held;
@@ -622,6 +626,10 @@ void NativeRenderer::FlushWritebacks() {
                             Native::Rhi::ScopeCompute | Native::Rhi::ScopeHost);
             // Only pixels were copied: do not mark guest padding as downloaded.
             const u64 texel_bytes = entry->info.num_bits / 8;
+            // FEAT-SGT-079 (SHADGT_RECORDER_B_MAP=1): the marks, handed on with no lock held.
+            std::vector<VAddr> map_region_pages, map_mirror_pages;
+            std::vector<std::array<VAddr, 3>> map_marks;
+            MapReadStructure(address, address + size);
             try {
               std::scoped_lock books{write_books_mutex}; // FEAT-SGT-079: before region_dirty_mutex
               {
@@ -638,6 +646,10 @@ void NativeRenderer::FlushWritebacks() {
                             diag_region_marks[3].fetch_add(1, std::memory_order_relaxed); // DIAG-GTS-411
                             Native::AddPageDownloadRange(downloaded_ranges[page], std::max(begin, page),
                                                          std::min(end, page + 4096));
+                            if (map_count) { // FEAT-SGT-079
+                                map_region_pages.push_back(page);
+                                map_marks.push_back({page, std::max(begin, page), std::min(end, page + 4096)});
+                            }
                         }
                     }
                 }
@@ -648,13 +660,21 @@ void NativeRenderer::FlushWritebacks() {
                     for (auto it = FirstMirror(from); it != mirrors.end() && it->second.begin < to; ++it) {
                         Mirror& mirror = it->second;
                         for (VAddr page = Common::AlignDown(std::max(from, mirror.begin), 4096);
-                             page < std::min(to, mirror.end); page += 4096) mirror.dirty_pages.push_back(page);
+                             page < std::min(to, mirror.end); page += 4096) {
+                            mirror.dirty_pages.push_back(page);
+                            if (map_count) map_mirror_pages.push_back(page); // FEAT-SGT-079
+                        }
                         mirror.dirty_any.Set(!mirror.dirty_pages.empty()); // FEAT-SGT-079
                     }
                 }
             } catch (...) {
                 // The command stream is already mutated and cannot safely be resumed.
                 std::terminate();
+            }
+            if (map_count) { // FEAT-SGT-079 (SHADGT_RECORDER_B_MAP=1)
+                MapDownloadsSet(std::move(map_marks));
+                MapPagesSet(MapRegionDirty, std::move(map_region_pages));
+                MapPagesSet(MapMirrorDirty, std::move(map_mirror_pages));
             }
             NATIVE_DIAGNOSTIC(++stats.writebacks);
             if (s5) s5_copied.push_back(S5Id(entry)); // FEAT-SGT-079 (S5)
@@ -700,6 +720,9 @@ void NativeRenderer::FlushWritebacks() {
             s.cmd.pipelineBarrier2(vk::DependencyInfo{.memoryBarrierCount = 1, .pMemoryBarriers = &copied});
         }
         const size_t tilings_before = batch.tilings.size();
+        // FEAT-SGT-079 (SHADGT_RECORDER_B_MAP=1): the marks, handed on with no lock held.
+        std::vector<VAddr> map_region_pages, map_mirror_pages;
+        std::vector<std::array<VAddr, 3>> map_marks;
         if (registry->RecordDownload(*s.list, *entry, *plan.out, plan.offset,
                                      use_batch ? &batch : nullptr)) {
             // PERF-SGT-179: re-tiled in the batch's scratch buffer: its bytes are there too.
@@ -727,6 +750,7 @@ void NativeRenderer::FlushWritebacks() {
                 }
                 if (copy_each) flush_deferred();
             }
+            MapReadStructure(address, address + size); // FEAT-SGT-079 (SHADGT_RECORDER_B_MAP=1)
             // NAT-146: regions over the picture's memory copy it in before their next use.
             std::scoped_lock books{write_books_mutex}; // FEAT-SGT-079: before region_dirty_mutex
             if (RegionOver(address, size)) {
@@ -741,6 +765,10 @@ void NativeRenderer::FlushWritebacks() {
                         diag_region_marks[4].fetch_add(1, std::memory_order_relaxed); // DIAG-GTS-411
                         Native::AddPageDownloadRange(downloaded_ranges[page], std::max(from, page),
                                                      std::min(to, page + 4096));
+                        if (map_count) { // FEAT-SGT-079
+                            map_region_pages.push_back(page);
+                            map_marks.push_back({page, std::max(from, page), std::min(to, page + 4096)});
+                        }
                     }
                 }
             }
@@ -751,11 +779,17 @@ void NativeRenderer::FlushWritebacks() {
                 for (VAddr page = Common::AlignDown(std::max<VAddr>(address, mirror.begin), 4096);
                      page < std::min<VAddr>(address + size, mirror.end); page += 4096) {
                     mirror.dirty_pages.push_back(page);
+                    if (map_count) map_mirror_pages.push_back(page); // FEAT-SGT-079
                 }
                 mirror.dirty_any.Set(!mirror.dirty_pages.empty()); // FEAT-SGT-079
             }
         } else {
             UNREACHABLE_MSG("native image download recording failed");
+        }
+        if (map_count) { // FEAT-SGT-079 (SHADGT_RECORDER_B_MAP=1): the books' lock is released
+            MapDownloadsSet(std::move(map_marks));
+            MapPagesSet(MapRegionDirty, std::move(map_region_pages));
+            MapPagesSet(MapMirrorDirty, std::move(map_mirror_pages));
         }
         s.keep.push_back(std::move(plan.out));
         for (auto& part : plan.imports) s.imported_view_leases.push_back(std::move(part.lease));

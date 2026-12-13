@@ -341,6 +341,9 @@ bool NativeRenderer::FillImage(Native::ImageEntry& entry, u32 lo, u32 hi, u32 ro
 
 void NativeRenderer::ApplyRewrite(Native::ImageEntry& entry) {
     Native::OrderedTiming::Scope ordered_timing{Native::OrderedTiming::ApplyRewrite}; // DIAG-SGT-023
+    // FEAT-SGT-079 (SHADGT_RECORDER_B_MAP=1): its map reads are counted, by route.
+    MapScope map_pic{map_count, MapSetPic, MapPicRewrite};
+    MapScope map_route{map_count, MapSetRoute, MapDirect};
     registry->QueueUploadForUse(entry);
     using Rewrite = Native::ImageEntry::Rewrite;
     if (entry.rewrite == Rewrite::None && !entry.stencil_clear_pending) {

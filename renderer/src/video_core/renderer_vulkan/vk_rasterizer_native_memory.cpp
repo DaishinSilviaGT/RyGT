@@ -339,6 +339,7 @@ u32 NativeRenderer::DropRegionsOver(VAddr address, u64 size, u32 mirror_reason) 
     // GPU is done with them), and the mirrors over it. With `mutex` held. Returns how many.
     TurnStop turn_stop{*this, 3}; // FEAT-SGT-079: before any lock
     u32 dropped = 0;
+    std::vector<std::pair<VAddr, VAddr>> map_dropped; // FEAT-SGT-079 (SHADGT_RECORDER_B_MAP=1)
     {
         std::unique_lock map_lock{buffer_map_mutex}; // OPT-010
         for (auto it = regions.begin(); it != regions.end();) {
@@ -346,6 +347,7 @@ u32 NativeRenderer::DropRegionsOver(VAddr address, u64 size, u32 mirror_reason) 
                 buffer_log.Note(it->second.begin, it->second.end);
                 retired_watch_ranges.emplace_back(it->second.begin, it->second.end);
                 ChunkGateChange(it->second.begin, it->second.end); // FEAT-SGT-079
+                if (map_count) map_dropped.emplace_back(it->second.begin, it->second.end);
                 NoteHistory(it->second.begin, it->second.end - it->second.begin, 11,
                             0); // DIAG-187 (diagnosis)
                 NoteOwnedMapChange(); // PERF-GT7-133
@@ -356,6 +358,12 @@ u32 NativeRenderer::DropRegionsOver(VAddr address, u64 size, u32 mirror_reason) 
             }
         }
         if (dropped != 0) RebuildRegionIndex(); // PERF-SGT-046
+    }
+    for (const auto& [from, to] : map_dropped) { // FEAT-SGT-079: its page books go with it
+        NoteMapChange(MapRegionDropped, from, to);
+        MapRangeCleared(MapRegionDirty, from, to);
+        MapRangeCleared(MapCpuPages, from, to);
+        MapRangeCleared(MapGpuPages, from, to);
     }
     const size_t mirrors_before = mirrors.size();
     DropMirrors(address, size, mirror_reason); // NAT-150
@@ -374,6 +382,7 @@ u32 NativeRenderer::DropRegionsOver(VAddr address, u64 size, u32 mirror_reason) 
         Native::EraseKeysIn(fault_chunks, Common::AlignDown(address, 64_KB), end, 64_KB);
         Native::EraseKeysIn(downloaded_ranges, first_page, end, 4096);
     }
+    if (map_count) MapRangeCleared(MapDownloads, Common::AlignDown(address, 4096), address + size); // FEAT-SGT-079
     return dropped;
 }
 
@@ -415,6 +424,7 @@ void NativeRenderer::OnNewMapping(VAddr address, u64 size) {
     // Notification follows a successful guest mapping. Old aliases imported in the
     // unmap/map gap stay leased until the GPU completes their actual submission.
     if (auto* direct = r.buffer_cache.GetDirectMemory()) direct->OnUnmap(address, size);
+    std::vector<VAddr> map_remapped; // FEAT-SGT-079 (SHADGT_RECORDER_B_MAP=1)
     {
         std::scoped_lock books{write_books_mutex}; // FEAT-SGT-079: before region_dirty_mutex
         std::scoped_lock dirty_lock{region_dirty_mutex};
@@ -423,6 +433,7 @@ void NativeRenderer::OnNewMapping(VAddr address, u64 size) {
             diag_region_marks[2].fetch_add((range.end - range.first) / 4096,
                                            std::memory_order_relaxed); // DIAG-GTS-411
             for (VAddr page = range.first; page < range.end; page += 4096) {
+                if (map_count) map_remapped.push_back(page);
                 region.dirty_pages.push_back(page);
                 region.cpu_pages->erase(page);
                 region.gpu_pages->erase(page);
@@ -435,6 +446,12 @@ void NativeRenderer::OnNewMapping(VAddr address, u64 size) {
             region.dirty_any.Set(!region.dirty_pages.empty()); // FEAT-SGT-079
         }
         remapped_pages.merge(prepared_pages);
+    }
+    if (map_count && !map_remapped.empty()) { // FEAT-SGT-079: dirty again, their G marks gone
+        MapPagesCleared(MapCpuPages, std::vector<VAddr>(map_remapped));
+        MapPagesCleared(MapGpuPages, std::vector<VAddr>(map_remapped));
+        MapPagesCleared(MapDownloads, std::vector<VAddr>(map_remapped));
+        MapPagesSet(MapRegionDirty, std::move(map_remapped));
     }
     DropMirrors(address, size, MirrorUnmapDrop);
     ++buffer_generation;

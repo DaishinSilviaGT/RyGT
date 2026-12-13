@@ -223,6 +223,7 @@ std::optional<std::pair<vk::Buffer, u64>> NativeRenderer::GuestBuffer(VAddr addr
         return std::nullopt;
     }
     ChunkGateBind(address, size); // FEAT-SGT-079
+    MapReadStructure(address, address + size); // FEAT-SGT-079 (SHADGT_RECORDER_B_MAP=1)
     if (write) {
         SnapshotLease::MarkUnsafe(address, size, 16);
         NoteGpuWrite(frame, address, size); // PERF-SGT-247

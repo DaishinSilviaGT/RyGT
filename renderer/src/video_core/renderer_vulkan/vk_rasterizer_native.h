@@ -367,6 +367,9 @@ private:
         /// that recorded into this list (0: begun outside a job).
         u64 job_first = 0, job_last = 0;
         u64 chunk_first = 0, chunk_last = 0; ///< those jobs' chunk numbers
+        /// FEAT-SGT-079 (SHADGT_RECORDER_B_MAP=1): what this list was already counted for (bits
+        /// of MapListCheck).
+        u8 map_list = 0;
         /// FEAT-SGT-079 (S6): the device's image count at this list's last init point.
         u64 s6_made_seen = 0;
         /// FEAT-SGT-079 (S7): the upload tickets this list has a point of.
@@ -1209,11 +1212,13 @@ private:
     std::unordered_map<VAddr, MirrorCandidate> mirror_candidates; ///< by page of the range start
     std::vector<std::pair<VAddr, VAddr>> pending_mirrors;          ///< made at a list's start
     void QueueMirror(const std::pair<VAddr, VAddr>& range) {
+        NoteMapChange(MapPendingRequeued); // FEAT-SGT-079 (SHADGT_RECORDER_B_MAP=1)
         std::scoped_lock lock{mirror_queue_mutex};
         pending_mirrors.emplace_back(range);
     }
     template <typename It>
     void QueueMirrors(It first, It last) {
+        NoteMapChange(MapPendingRequeued, 0, 0, u64(std::distance(first, last))); // FEAT-SGT-079
         std::scoped_lock lock{mirror_queue_mutex};
         pending_mirrors.insert(pending_mirrors.end(), first, last);
     }
@@ -3143,6 +3148,120 @@ private:
     void AheadNote(u32 site);
     void AheadWorkStart(bool display);
     void ReportAhead();
+    /// FEAT-SGT-079 (SHADGT_RECORDER_B_MAP=1, counting only; two 10 s lines with
+    /// SHADGT_RECORDER_B_LOCKS=1): the region map's books as the region map design's first slice
+    /// counts them: changes by kind and thread, page works, the reads that running ahead would
+    /// have met before another owner's lower job wrote the entry (and those writes), the page
+    /// tickets the sequencer would place from its own shadow of the page books, lists that hold
+    /// more than one owner's run, and the map reads of source copies and picture rewrites. What
+    /// it keeps is read by its counts only; with the switch off every hook is one test of
+    /// `map_count`.
+    static bool MapCountWanted();
+    const bool map_count = MapCountWanted();
+    struct MapBooks;
+    struct MapEvent;
+    static MapBooks& Map();
+    /// Structure changes (the S log's kinds) and the pending-mirror queue's.
+    enum MapChange : u8 {
+        MapRegionMade,       ///< a region over no other
+        MapRegionGrown,      ///< a region that took in one region
+        MapRegionMerged,     ///< a region that took in two or more
+        MapRegionTakenIn,    ///< a region taken into a new one (counted, not logged)
+        MapRegionDropped,    ///< unmap, per-frame drops
+        MapMirrorMade,
+        MapMirrorDropped,    ///< DropMirrors (written in place, unmapped, a region made over it)
+        MapMirrorDroppedCpu, ///< found CPU-written in the write sort
+        MapMirrorEvicted,    ///< cold, over the budget
+        MapMirrorReplaced,   ///< taken in by a new mirror
+        MapPendingQueued,    ///< a range queued for a mirror by a bind
+        MapPendingRequeued,  ///< a range queued again by the list start that took it
+        MapPendingTaken,     ///< ranges a list start took (before joining)
+        MapChanges
+    };
+    /// The page books: P (dirty pages of regions and of mirrors) and G (cpu_pages, gpu_pages,
+    /// downloaded_ranges); then the two structure books, for the read counts.
+    enum MapBook : u8 {
+        MapRegionDirty, MapMirrorDirty, MapCpuPages, MapGpuPages, MapDownloads, MapPageBooks,
+        MapRegions = MapPageBooks, MapMirrors, MapBooksAll
+    };
+    /// What a read is for (the design's split): a value, the shape of what is recorded (a
+    /// region make apart, the case a copy cannot repair), books only.
+    enum MapUse : u8 { MapValue, MapShape, MapMake, MapBooksOnly };
+    enum MapPic : u8 { MapPicNone, MapPicRewrite, MapPicSources };
+    enum MapRoute : u8 { MapDirect, MapViaUpload, MapViaFlush };
+    static u8 MapSetUse(u8 use);
+    static u8 MapSetPic(u8 pic);
+    static u8 MapSetRoute(u8 route);
+    /// Sets a per-thread mark for a scope (nothing when off).
+    struct MapScope {
+        MapScope(bool on, u8 (*setter)(u8), u8 value) : set{on ? setter : nullptr} {
+            if (set) prev = set(value);
+        }
+        ~MapScope() {
+            if (set) set(prev);
+        }
+        MapScope(const MapScope&) = delete;
+        MapScope& operator=(const MapScope&) = delete;
+        u8 (*set)(u8);
+        u8 prev = 0;
+    };
+    /// A page take (RefreshRegion, RefreshMirror): what the recorder took and decided, for the
+    /// sequencer's shadow (the ticket's order-free facts ride along, the G books do not).
+    struct MapTakeNote {
+        enum Fact : u8 { Remapped = 1, CpuWhole = 2, OpenedAhead = 4, Before = 8, Changed = 16 };
+        enum Flag : u8 { ForceWhole = 1, CompareAll = 2, Writeback = 4, ReuseDownload = 8 };
+        u64 take_seq = 0, consume_seq = 0, decide_seq = 0;
+        VAddr begin = 0, end = 0, limit = 0; ///< the range taken, the region's end
+        u64 frame = 0;
+        bool mirror = false;
+        u8 flags = 0;
+        std::vector<VAddr> pages;
+        std::vector<u8> facts, kinds, live_kinds; ///< per page; kinds: as recorded
+    };
+    /// The copy kind regions.cpp's refresh records for a page (1 whole CPU copy of a remapped
+    /// page, 2 imported whole, 3 downloads only, 4 whole snapshot, 5 changed runs; +8 its
+    /// downloads copied, +16 the snapshot copy left out for a whole-page download).
+    static u8 MapCopyKind(u8 facts, u8 flags, bool was_recent, bool gpu_wrote,
+                          const std::vector<std::pair<VAddr, VAddr>>& downloads, u64 page,
+                          u64 page_bytes);
+    struct MapWorkClock {
+        NativeRenderer* n = nullptr;
+        bool mirror = false, rendering = false;
+        u64 pages = 0, bytes = 0;
+        std::chrono::steady_clock::time_point start{};
+        ~MapWorkClock() {
+            if (n) n->MapPageWorkDone(*this);
+        }
+    };
+    void MapPageWorkDone(const MapWorkClock& clock);
+    void MapStartWork(MapWorkClock& clock, bool mirror, u64 pages);
+    void NoteMapChange(MapChange change, VAddr begin = 0, VAddr end = 0, u64 count = 1) {
+        if (map_count) [[unlikely]] MapChangeSlow(change, begin, end, count);
+    }
+    void MapChangeSlow(MapChange change, VAddr begin, VAddr end, u64 count);
+    /// Page marks set or cleared: counted, stamped with the writing job, and the shadow's event.
+    void MapPagesSet(MapBook book, std::vector<VAddr>&& pages);
+    void MapPagesCleared(MapBook book, std::vector<VAddr>&& pages);
+    void MapRangeCleared(MapBook book, VAddr begin, VAddr end);
+    void MapDownloadsSet(std::vector<std::array<VAddr, 3>>&& marks);
+    void MapStampPage(MapBook book, VAddr page, bool changed);
+    void MapCountMarks(MapBook book, bool set, u64 pages);
+    u64 MapSeq();
+    void MapTakeDone(std::unique_ptr<MapTakeNote> note);
+    void MapEmit(std::shared_ptr<MapEvent> event);
+    /// Reads, checked for jobs that could start ahead.
+    void MapReadStructure(VAddr begin, VAddr end) {
+        if (map_count) [[unlikely]] MapReadStructureSlow(begin, end);
+    }
+    void MapReadStructureSlow(VAddr begin, VAddr end);
+    void MapReadPages(MapBook book, VAddr begin, VAddr end, u8 use);
+    /// A lookup of the region or mirror map (source copies and rewrites are counted).
+    void MapLookup() {
+        if (map_count) [[unlikely]] MapLookupSlow();
+    }
+    void MapLookupSlow();
+    void MapListCheck(Stream& s, bool opened, u64 number);
+    void ReportMap();
     void GateNoteOwn(GateSite site, bool differs, u64 acted);
     void GateSpan(const Stream& s, u64 number);
     void GateWorkStart();

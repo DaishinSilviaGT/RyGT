@@ -95,6 +95,11 @@ void NativeRenderer::VerifyMirrors() {
                     }
                     mirror.dirty_any.Set(true);
                 }
+                if (map_count) { // FEAT-SGT-079 (SHADGT_RECORDER_B_MAP=1)
+                    std::vector<VAddr> map_pages;
+                    for (VAddr page = from; page < from + size; page += 4096) map_pages.push_back(page);
+                    MapPagesSet(MapMirrorDirty, std::move(map_pages));
+                }
                 mirror.hashes[g] = 0;
                 continue;
             }

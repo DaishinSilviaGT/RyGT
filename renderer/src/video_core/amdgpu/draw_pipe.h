@@ -210,6 +210,15 @@ public:
     static bool AheadBooksOn();
     /// FEAT-SGT-079 (recorder thread `me`, before its turn for job `number`): what it could overlap.
     static void NoteAheadStart(u32 me, u64 number) noexcept;
+    /// FEAT-SGT-079 (SHADGT_RECORDER_B_MAP): an owner's jobs done when the calling recorder thread
+    /// sampled run `run` at its start (NoteAheadStart, before the turn); false: no such sample.
+    static bool AheadRunDone(u64 run, u32 owner, u64& done) noexcept {
+        if (t_ahead_run != run || owner >= t_ahead_done.size()) {
+            return false;
+        }
+        done = t_ahead_done[owner];
+        return true;
+    }
     /// FEAT-SGT-079: how many jobs of an owner (0 the first, 1 the second) the command thread
     /// queued before job `number`. Noted by the command thread with the job.
     static u64 OwnerJobsBefore(u32 owner, u64 number) noexcept {
@@ -483,6 +492,9 @@ private:
     static inline std::unique_ptr<std::atomic<u64>[]> job_before;
     static inline std::unique_ptr<std::atomic<u64>[]> job_ahead; // FEAT-SGT-079
     static inline std::array<std::atomic<u64>, 2> jobs_done{};
+    // FEAT-SGT-079 (SHADGT_RECORDER_B_MAP): the recorder thread's sample at its last run's start.
+    static inline thread_local u64 t_ahead_run = ~u64{0};
+    static inline thread_local std::array<u64, std::tuple_size_v<decltype(jobs_done)>> t_ahead_done{};
     // FEAT-SGT-079 (command thread): each owner's jobs queued so far, and at the last anchor.
     std::array<u64, std::tuple_size_v<decltype(jobs_done)>> push_owner_jobs{}, push_at_anchor{};
     u64 push_anchor_kind = 0;

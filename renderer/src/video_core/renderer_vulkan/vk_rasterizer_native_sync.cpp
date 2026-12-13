@@ -515,6 +515,9 @@ void NativeRenderer::RefreshSources(Native::ImageEntry& texture) {
 
 void NativeRenderer::CheckAndRefreshSources(Native::ImageEntry& texture) {
     Native::OrderedTiming::Scope ordered_timing{Native::OrderedTiming::RefreshSources}; // DIAG-SGT-023
+    // FEAT-SGT-079 (SHADGT_RECORDER_B_MAP=1): its map reads are counted, by route.
+    MapScope map_pic{map_count, MapSetPic, MapPicSources};
+    MapScope map_route{map_count, MapSetRoute, MapDirect};
     // NAT-111: only when one of its targets was drawn since the last time.
     const bool traced = Rasterizer::Traced(texture.info.guest_address, texture.info.guest_size);
     if (!texture.sources_dirty.exchange(false, std::memory_order_relaxed)) {

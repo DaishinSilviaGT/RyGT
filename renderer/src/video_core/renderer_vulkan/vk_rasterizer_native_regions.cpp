@@ -23,6 +23,7 @@ void NativeRenderer::RebuildRegionIndex() {
 }
 
 NativeRenderer::Region* NativeRenderer::RegionOver(VAddr address, u64 size) {
+    MapLookup(); // FEAT-SGT-079 (SHADGT_RECORDER_B_MAP=1)
     const size_t i = size_t(std::upper_bound(region_begins.begin(), region_begins.end(), address) -
                             region_begins.begin());
     if (i != 0 && address < region_ends[i - 1]) {
@@ -54,6 +55,10 @@ NativeRenderer::Region* NativeRenderer::MakeRegion(VAddr address, u64 size, bool
     VAddr begin = Common::AlignDown(address, 4096);
     VAddr end = Common::AlignUp(address + size, 4096);
     ChunkGateChange(begin, end); // FEAT-SGT-079: a range made
+    if (map_count) { // FEAT-SGT-079 (SHADGT_RECORDER_B_MAP=1): a make reads the map over its range
+        MapScope use{true, MapSetUse, MapMake};
+        MapReadStructure(begin, end);
+    }
     std::vector<Region> merged;
     static_assert(std::is_nothrow_move_constructible_v<Region>);
     Region region;
@@ -117,6 +122,7 @@ NativeRenderer::Region* NativeRenderer::MakeRegion(VAddr address, u64 size, bool
         }, [&](Region&& old) {
                 retired_watch_ranges.emplace_back(old.begin, old.end);
                 ChunkGateChange(old.begin, old.end); // FEAT-SGT-079
+                NoteMapChange(MapRegionTakenIn); // FEAT-SGT-079 (SHADGT_RECORDER_B_MAP=1)
                 merged.push_back(std::move(old));
                 ++regions_taken_in;
         }, RegionGrowSlack());
@@ -224,6 +230,9 @@ NativeRenderer::Region* NativeRenderer::MakeRegion(VAddr address, u64 size, bool
     NoteOwnedMapChange(); // PERF-GT7-133
     auto [it, inserted] = regions.emplace(begin, std::move(region));
     RebuildRegionIndex(); // PERF-SGT-046
+    // FEAT-SGT-079 (SHADGT_RECORDER_B_MAP=1): its page books are carried over by page (no event).
+    NoteMapChange(merged.empty() ? MapRegionMade : merged.size() == 1 ? MapRegionGrown : MapRegionMerged,
+                  begin, end);
     return &it->second;
 }
 
@@ -257,6 +266,19 @@ void NativeRenderer::SortRegionWrites() {
         stack_retirements.swap(pending_stack_retirements);
     }
     for (const auto& [begin, end] : stack_retirements) DropMirrors(begin, end - begin);
+    // FEAT-SGT-079 (SHADGT_RECORDER_B_MAP=1): the pages filed, counted and handed to the shadow
+    // with no lock held (before a mirror drop here, and at the end).
+    std::vector<VAddr> map_region_pages, map_mirror_pages;
+    const auto map_flush = [&] {
+        MapPagesSet(MapRegionDirty, std::move(map_region_pages));
+        MapPagesSet(MapMirrorDirty, std::move(map_mirror_pages));
+        map_region_pages.clear();
+        map_mirror_pages.clear();
+    };
+    if (map_count) { // a filing reads the structure for its books only
+        MapScope use{true, MapSetUse, MapBooksOnly};
+        for (const auto& [begin, end] : writes) MapReadStructure(begin, end);
+    }
     // FEAT-SGT-079: the books are filed under their lock. A mirror found CPU-written is dropped
     // with it released (the stop is asked with no lock held) and looked up again by its start.
     std::unique_lock books{write_books_mutex};
@@ -271,6 +293,7 @@ void NativeRenderer::SortRegionWrites() {
                 for (VAddr page = std::max(begin, region.begin); page < std::min(end, region.end);
                      page += 4096) {
                     region.dirty_pages.push_back(page);
+                    if (map_count) map_region_pages.push_back(page); // FEAT-SGT-079
                 }
                 diag_region_marks[5].fetch_add(
                     (std::min(end, region.end) - std::max(begin, region.begin) + 4095) / 4096,
@@ -340,6 +363,7 @@ void NativeRenderer::SortRegionWrites() {
             if (dynamic) {
                 const VAddr key = it->first, mirror_end = mirror.end;
                 books.unlock(); // FEAT-SGT-079: no stop is asked under it
+                if (map_count) map_flush(); // FEAT-SGT-079: the pages filed so far go first
                 if (!turn_stop) turn_stop.emplace(*this, 1); // FEAT-SGT-079: before any lock
                 if (const auto found = mirrors.find(key);
                     found != mirrors.end() && found->second.end == mirror_end) {
@@ -347,6 +371,10 @@ void NativeRenderer::SortRegionWrites() {
                     if(mirror_diag)NoteMirrorDiagnostic(MirrorCpuDrop,begin,end,dropped.begin,dropped.end,unmap_generation.load(),blocked_granule,blocked_age);
                     mirror_bytes -= dropped.end - dropped.begin;
                     ChunkGateChange(dropped.begin, dropped.end); // FEAT-SGT-079
+                    if (map_count) { // FEAT-SGT-079 (SHADGT_RECORDER_B_MAP=1)
+                        NoteMapChange(MapMirrorDroppedCpu, dropped.begin, dropped.end);
+                        MapRangeCleared(MapMirrorDirty, dropped.begin, dropped.end);
+                    }
                     NATIVE_DIAGNOSTIC(++stats.mirrors_dropped);
                     ++buffer_generation; // OPT-003
                     buffer_log.Note(dropped.begin, dropped.end, true); // OPT-010
@@ -362,6 +390,7 @@ void NativeRenderer::SortRegionWrites() {
             }
             for (VAddr page = from; page < to; page += 4096) {
                 mirror.dirty_pages.push_back(page);
+                if (map_count) map_mirror_pages.push_back(page); // FEAT-SGT-079
             }
             mirror.dirty_any.Set(!mirror.dirty_pages.empty()); // FEAT-SGT-079
             ++it;
@@ -371,12 +400,14 @@ void NativeRenderer::SortRegionWrites() {
         mirror_writes.clear();
     }
     books.unlock();
+    if (map_count) map_flush(); // FEAT-SGT-079 (SHADGT_RECORDER_B_MAP=1)
     if (StopRuleOn() && !turn_stop && stack_retirements.empty()) {
         stop_sort_skipped.fetch_add(1, std::memory_order_relaxed); // FEAT-SGT-079
     }
 }
 
 std::map<VAddr, NativeRenderer::Region>::iterator NativeRenderer::FirstRegion(VAddr begin) {
+    MapLookup(); // FEAT-SGT-079 (SHADGT_RECORDER_B_MAP=1)
     auto it = regions.upper_bound(begin);
     if (it != regions.begin() && std::prev(it)->second.end > begin) {
         --it;
@@ -385,6 +416,7 @@ std::map<VAddr, NativeRenderer::Region>::iterator NativeRenderer::FirstRegion(VA
 }
 
 std::map<VAddr, NativeRenderer::Mirror>::iterator NativeRenderer::FirstMirror(VAddr begin) {
+    MapLookup(); // FEAT-SGT-079 (SHADGT_RECORDER_B_MAP=1)
     auto it = mirrors.upper_bound(begin);
     if (it != mirrors.begin() && std::prev(it)->second.end > begin) {
         --it;
@@ -409,6 +441,7 @@ void NativeRenderer::RebuildMirrorIndex() {
 }
 
 NativeRenderer::Mirror* NativeRenderer::MirrorHolding(VAddr address, u64 size) {
+    MapLookup(); // FEAT-SGT-079 (SHADGT_RECORDER_B_MAP=1)
     const size_t i = size_t(std::upper_bound(mirror_begins.begin(), mirror_begins.end(), address) -
                             mirror_begins.begin());
     if (i == 0) {
@@ -476,6 +509,7 @@ std::optional<std::pair<vk::Buffer, u64>> NativeRenderer::MirrorBuffer(VAddr add
     Native::OrderedTiming::Scope ordered_timing{Native::OrderedTiming::MirrorBuffer}; // DIAG-SGT-023
     g_mirror_miss = 0;
     ChunkGateBind(address, size); // FEAT-SGT-079
+    MapReadStructure(address, address + size); // FEAT-SGT-079 (SHADGT_RECORDER_B_MAP=1)
     static const bool enabled = [] {
         const char* env = std::getenv("SHADGT_NATIVE_MIRRORS");
         return !(env && env[0] == '0');
@@ -563,6 +597,7 @@ std::optional<std::pair<vk::Buffer, u64>> NativeRenderer::MirrorBuffer(VAddr add
         pending_mirrors.emplace_back(begin, candidate_end);
         mirror_candidates.erase(begin);
     }
+    NoteMapChange(MapPendingQueued); // FEAT-SGT-079 (SHADGT_RECORDER_B_MAP=1)
     if(mirror_diag)NoteMirrorDiagnostic(MirrorCandidateQueued,address,address+size,begin,candidate_end,unmap_generation.load());
     g_mirror_miss = 6;
     return std::nullopt;
@@ -586,6 +621,7 @@ bool NativeRenderer::RefreshMirror(Mirror& mirror) {
     { Native::CpuStackRegistry::Lease lease{Native::CpuStacks()};
       if (!lease.Allowed(mirror.begin, mirror.end)) return false; }
     if (!mirror.dirty_any.Any()) { // FEAT-SGT-079: the per-bind test, with no lock
+        if (map_count) MapReadPages(MapMirrorDirty, mirror.begin, mirror.end, MapValue); // FEAT-SGT-079
         return true;
     }
     // PERF-SGT-062: with a list open (no Begin() that could make or drop mirrors), the pages are
@@ -612,9 +648,31 @@ bool NativeRenderer::RefreshMirror(Mirror& mirror) {
         mirror.dirty_any.Set(false);
     }
     if (pages.empty()) {
+        if (map_count) MapReadPages(MapMirrorDirty, mirror_begin, mirror_end, MapValue); // FEAT-SGT-079
         return true; // FEAT-SGT-079: copied by the other recorder meanwhile
     }
     GateNote(GateSite::MirrorPages); // FEAT-SGT-079
+    // FEAT-SGT-079 (SHADGT_RECORDER_B_MAP=1): the take, counted and noted for the shadow.
+    MapWorkClock map_clock;
+    if (map_count) {
+        MapReadPages(MapMirrorDirty, mirror_begin, mirror_end, MapShape);
+        auto note = std::make_unique<MapTakeNote>();
+        note->mirror = true;
+        note->begin = mirror_begin;
+        note->end = note->limit = mirror_end;
+        note->frame = frame;
+        note->pages = pages;
+        std::ranges::sort(note->pages);
+        note->pages.erase(std::unique(note->pages.begin(), note->pages.end()), note->pages.end());
+        for (const VAddr page : note->pages) {
+            MapStampPage(MapMirrorDirty, page, true);
+            if (page < mirror_end) map_clock.bytes += std::min<u64>(4096, mirror_end - page);
+        }
+        MapCountMarks(MapMirrorDirty, false, note->pages.size());
+        MapStartWork(map_clock, true, note->pages.size());
+        note->take_seq = note->consume_seq = note->decide_seq = MapSeq();
+        MapTakeDone(std::move(note));
+    }
     GlobalBarrier();
     const bool copied = CopiedMirrors(); // PERF-SGT-265
     const vk::Buffer dst{Handle<VkBuffer_T>(mirror.buffer->NativeHandle())};
@@ -658,6 +716,7 @@ bool NativeRenderer::RefreshMirror(Mirror& mirror) {
                 mirror.dirty_pages.insert(mirror.dirty_pages.end(), pages.begin(), pages.end());
                 mirror.dirty_any.Set(!mirror.dirty_pages.empty());
             }
+            if (map_count) MapPagesSet(MapMirrorDirty, std::vector<VAddr>(pages)); // FEAT-SGT-079
             s.buffers_written = true;
             return false;
         }
@@ -718,6 +777,28 @@ void NativeRenderer::MakePendingMirrors() {
         pending.swap(pending_mirrors);
     }
     if (!pending.empty()) GateNote(GateSite::Mirrors); // FEAT-SGT-079
+    // FEAT-SGT-079 (SHADGT_RECORDER_B_MAP=1): the map changes made below are handed to the
+    // counts and the shadow after the loop, with no lock held, in the order they were made.
+    MapScope map_use{map_count, MapSetUse, MapShape};
+    struct MapMade {
+        MapChange change;
+        VAddr begin, end;
+        bool unfilled;
+    };
+    std::vector<MapMade> map_made;
+    if (map_count) NoteMapChange(MapPendingTaken, 0, 0, pending.size());
+    SCOPE_EXIT {
+        for (const MapMade& m : map_made) {
+            NoteMapChange(m.change, m.begin, m.end);
+            if (m.change != MapMirrorMade) {
+                MapRangeCleared(MapMirrorDirty, m.begin, m.end);
+            } else if (m.unfilled) {
+                std::vector<VAddr> pages;
+                for (VAddr page = m.begin; page < m.end; page += 4096) pages.push_back(page);
+                MapPagesSet(MapMirrorDirty, std::move(pages));
+            }
+        }
+    };
     std::ranges::sort(pending);
     std::vector<std::pair<VAddr, VAddr>> ranges; // overlapping or touching ranges joined
     for (const auto& [begin, end] : pending) {
@@ -764,6 +845,7 @@ void NativeRenderer::MakePendingMirrors() {
         }();
         bool region_block=false,gap_block=false;
         u64 blocked_granule=~u64{0},blocked_age=~u64{0};
+        MapReadStructure(begin, end); // FEAT-SGT-079 (SHADGT_RECORDER_B_MAP=1)
         if (!direct || (region_block=bool(RegionOver(begin, end - begin))) ||
             IsDynamic(begin,end,mirror_diag?&blocked_granule:nullptr,mirror_diag?&blocked_age:nullptr) ||
             (region_gap != 0 && (gap_block=bool(RegionOver(begin > region_gap ? begin - region_gap : 0,
@@ -905,6 +987,7 @@ void NativeRenderer::MakePendingMirrors() {
                     !(it->second.begin < end && it->second.end > begin)) {
                     mirror_bytes -= it->second.end - it->second.begin;
                     ChunkGateChange(it->second.begin, it->second.end); // FEAT-SGT-079
+                    if (map_count) map_made.push_back({MapMirrorEvicted, it->second.begin, it->second.end, false});
                     NATIVE_DIAGNOSTIC(++stats.mirrors_evicted);
                     ++buffer_generation;
                     buffer_log.Note(it->second.begin, it->second.end, true);
@@ -1006,6 +1089,7 @@ void NativeRenderer::MakePendingMirrors() {
         {
             for (auto it = FirstMirror(begin); it != mirrors.end() && it->second.begin < end;) {
                 mirror_bytes -= it->second.end - it->second.begin;
+                if (map_count) map_made.push_back({MapMirrorReplaced, it->second.begin, it->second.end, false}); // FEAT-SGT-079
                 retired_watch_ranges.emplace_back(it->second.begin, it->second.end);
                 NoteOwnedMapChange(); // PERF-GT7-133
                 it = mirrors.erase(it); // freed once the GPU is done with it
@@ -1042,6 +1126,7 @@ void NativeRenderer::MakePendingMirrors() {
                                       .dirty_any = unfilled_any,
                                       .used_frame = frame});
         RebuildMirrorIndex(); // PERF-SGT-046
+        if (map_count) map_made.push_back({MapMirrorMade, begin, end, unfilled_any}); // FEAT-SGT-079
         copied = true;
     }
     if (copied) {
@@ -1066,6 +1151,10 @@ void NativeRenderer::DropMirrors(VAddr address, u64 size, u32 diagnostic_reason)
             NoteMirrorDiagnostic(diagnostic_reason,address,address+size,it->second.begin,it->second.end,unmap_generation.load());
         mirror_bytes -= it->second.end - it->second.begin;
         ChunkGateChange(it->second.begin, it->second.end); // FEAT-SGT-079
+        if (map_count) { // FEAT-SGT-079 (SHADGT_RECORDER_B_MAP=1): no lock held here
+            NoteMapChange(MapMirrorDropped, it->second.begin, it->second.end);
+            MapRangeCleared(MapMirrorDirty, it->second.begin, it->second.end);
+        }
         ++buffer_generation; // OPT-003
         buffer_log.Note(it->second.begin, it->second.end, true); // OPT-010
         retired_watch_ranges.emplace_back(it->second.begin, it->second.end);
@@ -1101,6 +1190,7 @@ bool NativeRenderer::PrepareRegionWritebackRange(WritebackPlan& plan,
                 Region& region = it->second;
                 const VAddr from = std::max(address, region.begin), to = std::min(end, region.end);
                 if (from >= to) continue;
+                if (map_count) MapReadPages(MapCpuPages, from, to, MapShape); // FEAT-SGT-079
                 if (to - from > 4_MB) {
                     for (const auto [page, recent_frame] : *region.cpu_pages) {
                         if (page < to && page + 4096 > from && frame >= recent_frame &&
@@ -1279,12 +1369,18 @@ void NativeRenderer::ValidateRegionPlan(const WritebackPlan& plan) {
 void NativeRenderer::ApplyRegionWritebackFallback(WritebackPlan& plan) {
     Native::OrderedTiming::Scope ordered_timing{Native::OrderedTiming::RegionPlan}; // DIAG-SGT-023
     if (!plan.forget_pages.empty()) {
-        std::scoped_lock lock{region_dirty_mutex};
-        Native::ForgetWritebackPages(plan.forget_pages, [&](const auto& entry) {
-            const auto [base, page] = entry;
-            if (auto found = regions.find(base); found != regions.end()) found->second.cpu_pages->erase(page);
-            cpu_recent_pages.erase(page);
-        });
+        std::vector<VAddr> map_forgot; // FEAT-SGT-079 (SHADGT_RECORDER_B_MAP=1)
+        {
+            std::scoped_lock lock{region_dirty_mutex};
+            Native::ForgetWritebackPages(plan.forget_pages, [&](const auto& entry) {
+                const auto [base, page] = entry;
+                if (auto found = regions.find(base); found != regions.end()) {
+                    if (found->second.cpu_pages->erase(page) != 0 && map_count) map_forgot.push_back(page);
+                }
+                cpu_recent_pages.erase(page);
+            });
+        }
+        if (map_count) MapPagesCleared(MapCpuPages, std::move(map_forgot));
     }
     if (plan.skipped_listed) {
         static std::atomic<u32> skipped{};
@@ -1300,11 +1396,16 @@ void NativeRenderer::RecordRegionWriteback(const std::shared_ptr<WritebackPlan>&
     Stream& s = Begin();
     RetainRegionPlan(owner);
     GlobalBarrier();
+    std::vector<VAddr> map_marked; // FEAT-SGT-079 (SHADGT_RECORDER_B_MAP=1)
     for (auto& mark : plan.marks) {
         auto found = regions.find(mark.region_begin);
         if (found == regions.end()) UNREACHABLE_MSG("native writeback region changed after preflight");
-        found->second.gpu_pages->insert(std::move(mark.node));
+        const VAddr map_page = map_count && !mark.node.empty() ? mark.node.value() : 0;
+        if (found->second.gpu_pages->insert(std::move(mark.node)).inserted && map_count) {
+            map_marked.push_back(map_page);
+        }
     }
+    if (map_count) MapPagesSet(MapGpuPages, std::move(map_marked));
     static const bool combine_pages = [] {
         const char* env = std::getenv("SHADGT_COMBINE_WRITEBACK_PAGES"); // PERF-SGT-226
         return !(env && env[0] == '0' && env[1] == '\0');
@@ -1545,6 +1646,7 @@ void NativeRenderer::RefreshRegion(Region& region, VAddr address, u64 size) {
         return;
     }
     if (!region.dirty_any.Any() || size == 0) { // FEAT-SGT-079: the per-bind test, with no lock
+        if (map_count && size != 0) MapReadPages(MapRegionDirty, address, address + size, MapValue); // FEAT-SGT-079
         return;
     }
     if (QueueCommit(CommitKind::RefreshRegion, &region, address, size)) {
@@ -1577,6 +1679,7 @@ void NativeRenderer::RefreshRegion(Region& region, VAddr address, u64 size) {
         return first != last;
     };
     if (!pages_in_range(false)) {
+        if (map_count) MapReadPages(MapRegionDirty, begin, end, MapValue); // FEAT-SGT-079
         return;
     }
     TurnStop turn_stop{*this, 7};
@@ -1584,9 +1687,30 @@ void NativeRenderer::RefreshRegion(Region& region, VAddr address, u64 size) {
         return; // FEAT-SGT-079: freed or replaced while this one gave "go" or waited
     }
     if (!pages_in_range(true)) {
+        if (map_count) MapReadPages(MapRegionDirty, begin, end, MapValue); // FEAT-SGT-079
         return;
     }
     GateNote(GateSite::RegionPages); // FEAT-SGT-079
+    // FEAT-SGT-079 (SHADGT_RECORDER_B_MAP=1): the take, counted, and noted for the sequencer's
+    // shadow with the order-free facts of each page and the copy kind recorded.
+    std::unique_ptr<MapTakeNote> map_take;
+    MapWorkClock map_clock;
+    if (map_count) {
+        MapReadPages(MapRegionDirty, begin, end, MapShape);
+        map_take = std::make_unique<MapTakeNote>();
+        map_take->take_seq = MapSeq();
+        map_take->begin = begin;
+        map_take->end = end;
+        map_take->limit = region.end;
+        map_take->frame = frame;
+        map_take->pages = pages;
+        for (const VAddr page : pages) {
+            MapStampPage(MapRegionDirty, page, true);
+            map_clock.bytes += std::min<u64>(4096, region.end - page);
+        }
+        MapCountMarks(MapRegionDirty, false, pages.size());
+        MapStartWork(map_clock, false, pages.size());
+    }
 #if !defined(NDEBUG)
     const auto refresh_start = std::chrono::steady_clock::now();
     struct Timed {
@@ -1731,6 +1855,10 @@ void NativeRenderer::RefreshRegion(Region& region, VAddr address, u64 size) {
     std::vector<std::unique_ptr<std::array<u8, 4096>>> snapshots(pages.size());
     std::vector<bool> opened_ahead(pages.size());
     std::vector<std::vector<std::pair<VAddr, VAddr>>> downloads(pages.size());
+    if (map_take) { // FEAT-SGT-079 (SHADGT_RECORDER_B_MAP=1): the downloads read and consumed here
+        map_take->consume_seq = MapSeq();
+        for (const VAddr page : pages) MapReadPages(MapDownloads, page, page + 1, MapShape);
+    }
     {
         std::scoped_lock lock{region_dirty_mutex};
         for (size_t i = 0; i < pages.size(); ++i) {
@@ -1767,6 +1895,15 @@ void NativeRenderer::RefreshRegion(Region& region, VAddr address, u64 size) {
         dirty.erase(first, std::lower_bound(first, sorted_end, end));
         region.dirty_any.Set(!dirty.empty());
         if (dedup_download_pages) region.recent_downloads = {};
+    }
+    if (map_take) { // FEAT-SGT-079 (SHADGT_RECORDER_B_MAP=1)
+        u64 consumed = 0;
+        for (size_t i = 0; i < pages.size(); ++i) {
+            if (downloads[i].empty()) continue;
+            MapStampPage(MapDownloads, pages[i], true);
+            ++consumed;
+        }
+        MapCountMarks(MapDownloads, false, consumed);
     }
     // PERF-104 (port of shadgt7's switch): consecutive pages are watched again in one call.
     // SHADGT_NATIVE_REFRESH_BATCH=0: each page on its own (diagnosis).
@@ -1831,10 +1968,20 @@ void NativeRenderer::RefreshRegion(Region& region, VAddr address, u64 size) {
     // page (checked above), so no other page's copy touches it: all pages' CPU copies go first,
     // then one barrier, then all downloads.
     std::vector<size_t> download_pages;
+    if (map_take) { // FEAT-SGT-079 (SHADGT_RECORDER_B_MAP=1): the copy kinds are decided below
+        map_take->decide_seq = MapSeq();
+        map_take->facts.resize(pages.size());
+        map_take->kinds.resize(pages.size());
+        map_take->live_kinds.resize(pages.size());
+    }
     for (size_t i = 0; i < pages.size(); ++i) {
         const VAddr page = pages[i];
         if (page < region.begin || page >= region.end) {
             continue;
+        }
+        if (map_take) { // FEAT-SGT-079: the G books read for this page's copy kind
+            MapReadPages(MapCpuPages, page, page + 1, MapShape);
+            MapReadPages(MapGpuPages, page, page + 1, MapShape);
         }
         const auto recent = region.cpu_pages->find(page);
         const bool was_recent = recent != region.cpu_pages->end() && frame >= recent->second &&
@@ -1850,20 +1997,45 @@ void NativeRenderer::RefreshRegion(Region& region, VAddr address, u64 size) {
         }();
         const u64 page_bytes = std::min<u64>(4096, region.end - page);
         const auto& before = snapshots[i];
-        if (!refresh[i].remapped && !opened_ahead[i] && (downloads[i].empty() || before))
+        // FEAT-SGT-079 (SHADGT_RECORDER_B_MAP=1): the page's order-free facts, the kind the model
+        // gives on the live books, and (map_kind) the kind each branch below records.
+        const auto map_kind = [&](u8 base) {
+            if (!map_take) return;
+            map_take->kinds[i] = u8(base | (base != 1 && !downloads[i].empty() && !refresh[i].cpu_whole ? 8 : 0) |
+                                    (base != 1 && refresh[i].download_only ? 16 : 0));
+        };
+        if (map_take) {
+            using N = MapTakeNote;
+            if (gpu_wrote) MapStampPage(MapGpuPages, page, true);
+            MapCountMarks(MapGpuPages, false, gpu_wrote ? 1 : 0);
+            map_take->flags = u8((force_whole ? N::ForceWhole : 0) | (compare_all ? N::CompareAll : 0) |
+                                 (NativeRegionWritebackEnabled() ? N::Writeback : 0) |
+                                 (reuse_full_download ? N::ReuseDownload : 0));
+            map_take->facts[i] = u8((refresh[i].remapped ? N::Remapped : 0) | (refresh[i].cpu_whole ? N::CpuWhole : 0) |
+                                    (opened_ahead[i] ? N::OpenedAhead : 0) | (before ? N::Before : 0));
+            map_take->live_kinds[i] = MapCopyKind(map_take->facts[i], map_take->flags, was_recent, gpu_wrote,
+                                                  downloads[i], page, page_bytes);
+        }
+        if (!refresh[i].remapped && !opened_ahead[i] && (downloads[i].empty() || before)) {
             (*region.cpu_pages)[page] = frame;
+            if (map_take) { // FEAT-SGT-079
+                MapStampPage(MapCpuPages, page, !was_recent);
+                MapCountMarks(MapCpuPages, true, 1);
+            }
+        }
         const auto copy_downloads = [&] {
             if (downloads[i].empty() || refresh[i].cpu_whole) return; // FIX-SGT-254: none planned
             download_pages.push_back(i); // PERF-SGT-446: copied after the loop
         };
-        if (refresh[i].remapped && refresh[i].cpu_whole) { copy_snapshot(i, page, page_bytes); continue; }
-        if (refresh[i].remapped) { copy_imported(page, refresh[i].whole); copy_downloads(); continue; }
-        if (opened_ahead[i] && !was_recent && !before) { copy_downloads(); continue; }
+        if (refresh[i].remapped && refresh[i].cpu_whole) { copy_snapshot(i, page, page_bytes); map_kind(1); continue; }
+        if (refresh[i].remapped) { copy_imported(page, refresh[i].whole); copy_downloads(); map_kind(2); continue; }
+        if (opened_ahead[i] && !was_recent && !before) { copy_downloads(); map_kind(3); continue; }
         const u8* now = cpu_copy.get() + i * 4096; // PERF-GTS-390: not the upload memory
         if (force_whole || !before || (NativeRegionWritebackEnabled() && !opened_ahead[i] &&
                                       (!was_recent || (!gpu_wrote && !compare_all)))) {
             copy_snapshot(i, page, page_bytes);
             copy_downloads();
+            map_kind(4);
             continue;
         }
         // The runs of 16-byte pieces the CPU changed (gaps under 64 bytes joined).
@@ -1905,6 +2077,12 @@ void NativeRenderer::RefreshRegion(Region& region, VAddr address, u64 size) {
         }
         if (changed) (*region.cpu_pages)[page] = frame;
         copy_downloads();
+        map_kind(5); // FEAT-SGT-079 (SHADGT_RECORDER_B_MAP=1)
+        if (map_take && changed) {
+            map_take->facts[i] |= MapTakeNote::Changed;
+            MapStampPage(MapCpuPages, page, !was_recent);
+            MapCountMarks(MapCpuPages, true, 1);
+        }
         NATIVE_DIAGNOSTIC(++stats.region_partial_pages);
         NATIVE_DIAGNOSTIC(stats.region_partial_bytes += changed);
     }
@@ -1927,6 +2105,7 @@ void NativeRenderer::RefreshRegion(Region& region, VAddr address, u64 size) {
             if (it != region.cpu_pages->end()) cpu_recent_pages[page] = it->second;
         }
     }
+    if (map_take) MapTakeDone(std::move(map_take)); // FEAT-SGT-079 (SHADGT_RECORDER_B_MAP=1)
     s.buffers_written = true;
     NATIVE_DIAGNOSTIC(++stats.region_refreshes);
 #if !defined(NDEBUG)
