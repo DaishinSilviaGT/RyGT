@@ -463,6 +463,31 @@ std::map<VAddr, NativeRenderer::Region>::iterator NativeRenderer::FirstRegion(VA
     return it;
 }
 
+NativeRenderer::RegionCursor NativeRenderer::RegionsFrom(VAddr begin, VAddr end, bool lookup) {
+    RegionCursor cursor;
+    cursor.end = end;
+    cursor.last = regions.end();
+    if (lookup) MapLookup(); // FEAT-SGT-079 (SHADGT_RECORDER_B_MAP=1), as FirstRegion
+    if (region_readers) [[unlikely]] { // FEAT-SGT-079 (S13): a recorder in a job reads its view
+        cursor.from_view = S13Over(begin, end, S13KindWalk, cursor.view);
+        if (cursor.from_view) return cursor;
+    }
+    cursor.it = regions.upper_bound(begin);
+    if (cursor.it != regions.begin() && std::prev(cursor.it)->second.end > begin) --cursor.it;
+    return cursor;
+}
+
+NativeRenderer::Region* NativeRenderer::RegionAt(VAddr begin) {
+    if (region_readers) [[unlikely]] { // FEAT-SGT-079 (S13)
+        RegionList at;
+        if (S13Over(begin, begin + 1, S13KindAt, at)) {
+            return !at.empty() && at.front()->begin == begin ? at.front() : nullptr;
+        }
+    }
+    const auto found = regions.find(begin);
+    return found != regions.end() ? &found->second : nullptr;
+}
+
 std::map<VAddr, NativeRenderer::Mirror>::iterator NativeRenderer::FirstMirror(VAddr begin) {
     MapLookup(); // FEAT-SGT-079 (SHADGT_RECORDER_B_MAP=1)
     auto it = mirrors.upper_bound(begin);
@@ -1270,10 +1295,9 @@ bool NativeRenderer::PrepareRegionWritebackRange(WritebackPlan& plan,
             if (!size) continue;
             if (address > UINT64_MAX - size) return false;
             const VAddr end = address + size;
-            auto it = regions.upper_bound(address);
-            if (it != regions.begin() && std::prev(it)->second.end > address) --it;
-            for (; it != regions.end() && it->second.begin < end; ++it) {
-                Region& region = it->second;
+            // FEAT-SGT-079 (S13): as the walk before (no lookup counted), from the view in a job.
+            for (auto it = RegionsFrom(address, end, false); it.More(); it.Next()) {
+                Region& region = *it;
                 const VAddr from = std::max(address, region.begin), to = std::min(end, region.end);
                 if (from >= to) continue;
                 if (map_count) MapReadPages(MapCpuPages, from, to, MapShape); // FEAT-SGT-079
@@ -1378,9 +1402,9 @@ bool NativeRenderer::PrepareRegionWritebackRange(WritebackPlan& plan,
         Native::ReserveAdditional(Ctx().stream.pooled_snapshots, plan.before.size());
         std::unordered_set<VAddr> pending_nodes;
         for (const auto& part : plan.parts) {
-            auto found = regions.find(part.region_begin);
-            if (found == regions.end() || found->second.buffer.get() != part.region_buffer) return false;
-            auto& gpu_pages = *found->second.gpu_pages;
+            Region* found = RegionAt(part.region_begin); // FEAT-SGT-079 (S13)
+            if (!found || found->buffer.get() != part.region_buffer) return false;
+            auto& gpu_pages = *found->gpu_pages;
             const auto needed = gpu_pages.size() + plan.parts.size();
             if (needed > gpu_pages.bucket_count() * gpu_pages.max_load_factor())
                 gpu_pages.reserve(std::max(needed, gpu_pages.size() * 2 + 8));
@@ -1437,12 +1461,12 @@ void NativeRenderer::RetainRegionPlan(const std::shared_ptr<WritebackPlan>& plan
 bool NativeRenderer::RegionPlanValid(const WritebackPlan& plan) const {
     if (plan.region_generation != regions_taken_in) return false;
     for (const auto& part : plan.parts) {
-        const auto found = regions.find(part.region_begin);
-        if (found == regions.end() || found->second.buffer.get() != part.region_buffer) return false;
+        const Region* found = RegionAt(part.region_begin); // FEAT-SGT-079 (S13)
+        if (!found || found->buffer.get() != part.region_buffer) return false;
     }
     for (const auto [base, page] : plan.forget_pages) {
-        const auto found = regions.find(base);
-        if (found == regions.end() || page < found->second.begin || page >= found->second.end) return false;
+        const Region* found = RegionAt(base); // FEAT-SGT-079 (S13)
+        if (!found || page < found->begin || page >= found->end) return false;
     }
     return true;
 }
@@ -1460,8 +1484,8 @@ void NativeRenderer::ApplyRegionWritebackFallback(WritebackPlan& plan) {
             std::scoped_lock lock{region_dirty_mutex};
             Native::ForgetWritebackPages(plan.forget_pages, [&](const auto& entry) {
                 const auto [base, page] = entry;
-                if (auto found = regions.find(base); found != regions.end()) {
-                    if (found->second.cpu_pages->erase(page) != 0 && map_count) map_forgot.push_back(page);
+                if (Region* found = RegionAt(base)) { // FEAT-SGT-079 (S13)
+                    if (found->cpu_pages->erase(page) != 0 && map_count) map_forgot.push_back(page);
                 }
                 cpu_recent_pages.erase(page);
             });
@@ -1484,10 +1508,10 @@ void NativeRenderer::RecordRegionWriteback(const std::shared_ptr<WritebackPlan>&
     GlobalBarrier();
     std::vector<VAddr> map_marked; // FEAT-SGT-079 (SHADGT_RECORDER_B_MAP=1)
     for (auto& mark : plan.marks) {
-        auto found = regions.find(mark.region_begin);
-        if (found == regions.end()) UNREACHABLE_MSG("native writeback region changed after preflight");
+        Region* found = RegionAt(mark.region_begin); // FEAT-SGT-079 (S13)
+        if (!found) UNREACHABLE_MSG("native writeback region changed after preflight");
         const VAddr map_page = map_count && !mark.node.empty() ? mark.node.value() : 0;
-        if (found->second.gpu_pages->insert(std::move(mark.node)).inserted && map_count) {
+        if (found->gpu_pages->insert(std::move(mark.node)).inserted && map_count) {
             map_marked.push_back(map_page);
         }
     }
@@ -1516,8 +1540,8 @@ void NativeRenderer::RecordRegionWriteback(const std::shared_ptr<WritebackPlan>&
             SnapshotLease::MarkUnsafe(page.page, 4096, 16);
             NoteGpuWrite(frame, page.page, 4096); // PERF-SGT-247
             DropGathers(page.page, 4096);         // FIX-SGT-282
-            auto found = regions.find(page.region_begin);
-            if (found == regions.end() || found->second.buffer.get() != page.region_buffer)
+            Region* found = RegionAt(page.region_begin); // FEAT-SGT-079 (S13)
+            if (!found || found->buffer.get() != page.region_buffer)
                 UNREACHABLE_MSG("native writeback region changed after preflight");
         }
         if (plan.shader) {
@@ -1723,9 +1747,8 @@ void NativeRenderer::RefreshRegion(Region& region, VAddr address, u64 size) {
     const VAddr region_key = region.begin, region_end = region.end;
     const u32 disturbed_before = t_stop_disturbed;
     const auto region_gone = [&] {
-        const auto found = regions.find(region_key);
-        return found == regions.end() || &found->second != &region ||
-               found->second.end != region_end;
+        const Region* found = RegionAt(region_key); // FEAT-SGT-079 (S13)
+        return !found || found != &region || found->end != region_end;
     };
     SortRegionWrites();
     if (t_stop_disturbed != disturbed_before && region_gone()) {

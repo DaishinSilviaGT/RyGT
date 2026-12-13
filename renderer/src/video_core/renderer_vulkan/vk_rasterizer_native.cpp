@@ -773,9 +773,9 @@ NativeRenderer::NativeRenderer(Rasterizer& rasterizer)
                 // The texture can straddle several GPU-written regions and imported guest
                 // memory. Keep guest bytes in the gaps, but use the GPU's current bytes for
                 // every overlap. Reading the whole range from the import loses those writes.
-                for (auto it = FirstRegion(address); // PERF-SGT-031: the regions over it
-                     it != regions.end() && it->second.begin < address + size; ++it) {
-                    Region& region = it->second;
+                for (auto it = RegionsFrom(address, address + size); // PERF-SGT-031, FEAT-SGT-079 (S13)
+                     it.More(); it.Next()) {
+                    Region& region = *it;
                     const VAddr begin = std::max(address, region.begin);
                     const VAddr end = std::min(address + size, region.end);
                     if (begin < end) {
@@ -787,9 +787,9 @@ NativeRenderer::NativeRenderer(Rasterizer& rasterizer)
                                  Native::Rhi::ScopeTransfer,
                              Native::Rhi::ScopeTransfer);
                 trace.Next(8);
-                for (auto it = FirstRegion(address); // PERF-SGT-031
-                     it != regions.end() && it->second.begin < address + size; ++it) {
-                    Region& region = it->second;
+                for (auto it = RegionsFrom(address, address + size); // PERF-SGT-031, FEAT-SGT-079 (S13)
+                     it.More(); it.Next()) {
+                    Region& region = *it;
                     const VAddr begin = std::max(address, region.begin);
                     const VAddr end = std::min(address + size, region.end);
                     if (begin < end) {

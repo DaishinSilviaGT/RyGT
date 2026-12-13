@@ -149,10 +149,9 @@ void NativeRenderer::WritebacksBefore(DrawBindings& b) {
             return;
         }
         const VAddr end = address + size;
-        auto it = regions.upper_bound(address);
-        if (it != regions.begin() && std::prev(it)->second.end > address) --it;
-        for (; it != regions.end() && it->second.begin < end && !needs_region_writeback; ++it) {
-            const Region& region = it->second;
+        // FEAT-SGT-079 (S13): as the walk before (no lookup counted), from the view in a job.
+        for (auto it = RegionsFrom(address, end, false); it.More() && !needs_region_writeback; it.Next()) {
+            const Region& region = *it;
             const VAddr from = std::max(address, region.begin), to = std::min(end, region.end);
             if (from >= to) continue;
             if (map_count) MapReadPages(MapCpuPages, from, to, MapShape); // FEAT-SGT-079
@@ -426,9 +425,10 @@ void NativeRenderer::FlushWritebacks() {
                     plan_hi = std::max(plan_hi, last);
                 }
             }
-            for (auto it = plan_lo < plan_hi ? FirstRegion(plan_lo) : regions.end();
-                 it != regions.end() && it->second.begin < plan_hi; ++it) {
-                Region& region = it->second;
+            // FEAT-SGT-079 (S13): no walk (and no lookup) for an empty plan, as before.
+            for (auto it = plan_lo < plan_hi ? RegionsFrom(plan_lo, plan_hi) : RegionCursor{.it = regions.end(), .last = regions.end()};
+                 it.More(); it.Next()) {
+                Region& region = *it;
                 if (chunked) {
                     const u64 texel_bytes = entry->info.num_bits / 8;
                     for (const auto& copy : plan.linear) for (u32 row = 0; row < copy.height; ++row) {
@@ -643,9 +643,9 @@ void NativeRenderer::FlushWritebacks() {
                 for (const auto& copy : plan.linear) for (u32 row = 0; row < copy.height; ++row) {
                     const VAddr from = address + copy.range_offset + u64(row) * copy.pitch * texel_bytes;
                     const VAddr to = from + u64(copy.width) * texel_bytes;
-                    for (auto it = FirstRegion(from); // PERF-SGT-031: was every region, each row
-                         it != regions.end() && it->second.begin < to; ++it) {
-                        Region& region = it->second;
+                    for (auto it = RegionsFrom(from, to); // PERF-SGT-031, FEAT-SGT-079 (S13)
+                         it.More(); it.Next()) {
+                        Region& region = *it;
                         const VAddr begin = std::max(from, region.begin), end = std::min(to, region.end);
                         for (VAddr page = Common::AlignDown(begin, 4096); begin < end && page < end; page += 4096) {
                             if (churn) { // FEAT-SGT-079 (CHURN): already pending from an earlier mark
@@ -782,9 +782,9 @@ void NativeRenderer::FlushWritebacks() {
             std::scoped_lock books{write_books_mutex}; // FEAT-SGT-079: before region_dirty_mutex
             if (RegionOver(address, size)) {
                 std::scoped_lock lock{region_dirty_mutex};
-                for (auto it = FirstRegion(address); // PERF-SGT-031
-                     it != regions.end() && it->second.begin < address + size; ++it) {
-                    Region& region = it->second;
+                for (auto it = RegionsFrom(address, address + size); // PERF-SGT-031, FEAT-SGT-079 (S13)
+                     it.More(); it.Next()) {
+                    Region& region = *it;
                     const VAddr from = std::max(address, region.begin);
                     const VAddr to = std::min(address + size, region.end);
                     // PERF-GT7-262 (SHADGT_FLUSH_REGION_CURRENT): a page wholly in the picture whose
@@ -2079,10 +2079,17 @@ bool NativeRenderer::HasImageBacking(VAddr address, u64 size) {
     if (!address || !size || address >= MaxGpuAddress || size > MaxGpuAddress - address) {
         return false;
     }
+    bool view_answered = false; // FEAT-SGT-079 (S13)
     {
         std::shared_lock lock{buffer_map_mutex};
-        auto it = regions.upper_bound(address);
-        if (it != regions.begin()) {
+        if (region_readers) [[unlikely]] { // FEAT-SGT-079 (S13): the region holding `address`, from the view
+            if (auto over = RegionsFrom(address, address + 1, false); over.from_view) {
+                if (over.More() && address >= over->begin && size <= over->end - address) return true;
+                view_answered = true;
+            }
+        }
+        auto it = view_answered ? regions.begin() : regions.upper_bound(address);
+        if (!view_answered && it != regions.begin()) {
             const auto& region = std::prev(it)->second;
             if (address >= region.begin && address < region.end &&
                 size <= region.end - address) {

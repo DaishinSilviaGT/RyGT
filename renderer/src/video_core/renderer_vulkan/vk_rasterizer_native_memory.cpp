@@ -66,14 +66,13 @@ void NativeRenderer::FillBuffer(VAddr address, u32 num_bytes, u32 value, bool is
         CmdBuf{s.cmd}.fillBuffer(found->first, found->second, num_bytes, value);
         if (in_place) { // FIX-SGT-042: the regions over it get the value too
             NoteInPlaceDma(address, num_bytes, "fill");
-            for (auto it = FirstRegion(address);
-                 it != regions.end() && it->second.begin < address + num_bytes; ++it) {
-                const VAddr begin = std::max<VAddr>(address, it->second.begin);
-                const VAddr end = std::min<VAddr>(address + num_bytes, it->second.end);
+            for (auto it = RegionsFrom(address, address + num_bytes); it.More(); it.Next()) { // FEAT-SGT-079 (S13)
+                const VAddr begin = std::max<VAddr>(address, it->begin);
+                const VAddr end = std::min<VAddr>(address + num_bytes, it->end);
                 if (begin < end) {
                     CmdBuf{s.cmd}.fillBuffer(
-                        vk::Buffer{Handle<VkBuffer_T>(it->second.buffer->NativeHandle())},
-                        begin - it->second.begin, end - begin, value);
+                        vk::Buffer{Handle<VkBuffer_T>(it->buffer->NativeHandle())},
+                        begin - it->begin, end - begin, value);
                 }
             }
         }
@@ -165,16 +164,15 @@ void NativeRenderer::CopyBuffer(VAddr dst, VAddr src, u32 num_bytes, bool dst_gd
                                                 .size = num_bytes});
         if (in_place) { // FIX-SGT-042: the regions over it get the bytes too, from the same source
             NoteInPlaceDma(dst, num_bytes, src_gds ? "GDS copy" : "copy");
-            for (auto it = FirstRegion(dst);
-                 it != regions.end() && it->second.begin < dst + num_bytes; ++it) {
-                const VAddr begin = std::max<VAddr>(dst, it->second.begin);
-                const VAddr end = std::min<VAddr>(dst + num_bytes, it->second.end);
+            for (auto it = RegionsFrom(dst, dst + num_bytes); it.More(); it.Next()) { // FEAT-SGT-079 (S13)
+                const VAddr begin = std::max<VAddr>(dst, it->begin);
+                const VAddr end = std::min<VAddr>(dst + num_bytes, it->end);
                 if (begin < end) {
                     CmdBuf{s.cmd}.copyBuffer(
                         source->first,
-                        vk::Buffer{Handle<VkBuffer_T>(it->second.buffer->NativeHandle())},
+                        vk::Buffer{Handle<VkBuffer_T>(it->buffer->NativeHandle())},
                         vk::BufferCopy{.srcOffset = source->second + (begin - dst),
-                                       .dstOffset = begin - it->second.begin,
+                                       .dstOffset = begin - it->begin,
                                        .size = end - begin});
                 }
             }
@@ -232,9 +230,9 @@ bool NativeRenderer::InlineWrite(VAddr address, std::span<const u8> data) {
     CmdBuf{s.cmd}.updateBuffer(found->first->Handle(), found->second, data.size(), data.data());
     registry->ForgetFills(address, data.size()); // FIX-GT7-036: the bytes are no longer the fill
     // NAT-146: a region over the range holds what the GPU reads there: it gets the bytes too.
-    for (auto it = FirstRegion(address); // PERF-SGT-031
-         it != regions.end() && it->second.begin < address + data.size(); ++it) {
-        Region& region = it->second;
+    for (auto it = RegionsFrom(address, address + data.size()); // PERF-SGT-031, FEAT-SGT-079 (S13)
+         it.More(); it.Next()) {
+        Region& region = *it;
         const VAddr begin = std::max<VAddr>(address, region.begin);
         const VAddr end = std::min<VAddr>(address + data.size(), region.end);
         if (begin < end) {

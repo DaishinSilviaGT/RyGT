@@ -29,6 +29,7 @@
 #include <mutex>
 #include <optional>
 #include <set>
+#include <boost/container/small_vector.hpp> // FEAT-SGT-079 (S13)
 #include <shared_mutex>
 #include <source_location>
 #include <span>
@@ -114,12 +115,12 @@ class ComputePipeline;
 
 /// FEAT-SGT-079: SHADGT_RECORDER_B_DOWNSTREAM's level (0 off, 1-DownstreamTop). The one parse:
 /// every reader takes the level from here, so a new level cannot be half accepted.
-inline constexpr int DownstreamTop = 12;
+inline constexpr int DownstreamTop = 13;
 inline int DownstreamEnvLevel() {
     const char* env = std::getenv("SHADGT_RECORDER_B_DOWNSTREAM");
-    // FEAT-SGT-079 (S10-S12): "10" to "12" (and no further digit) are levels 10 to 12; the rest
-    // as before (one digit: "13" to "19" stay level 1).
-    if (env && env[0] == '1' && env[1] >= '0' && env[1] <= '2' && !(env[2] >= '0' && env[2] <= '9')) {
+    // FEAT-SGT-079 (S10-S13): "10" to "13" (and no further digit) are levels 10 to 13; the rest
+    // as before (one digit: "14" to "19" stay level 1).
+    if (env && env[0] == '1' && env[1] >= '0' && env[1] <= '3' && !(env[2] >= '0' && env[2] <= '9')) {
         return 10 + (env[1] - '0');
     }
     return env && env[0] >= '1' && env[0] <= '9' ? env[0] - '0' : 0;
@@ -1264,6 +1265,36 @@ private:
     /// PERF-SGT-031: the first region that may overlap memory from `begin` on (regions never
     /// overlap, so the ones over a range follow it in order).
     std::map<VAddr, Region>::iterator FirstRegion(VAddr begin);
+    /// FEAT-SGT-079 (S13): the regions over [begin, end) in order, as FirstRegion and a walk
+    /// while begin < end give them; from this recorder's view at SHADGT_RECORDER_B_DOWNSTREAM=13
+    /// in a job (a copy of its Regions), else the live map (lazily, as before). `lookup`: count it
+    /// as FirstRegion does (SHADGT_RECORDER_B_MAP).
+    using RegionList = boost::container::small_vector<Region*, 8>;
+    struct RegionCursor {
+        std::map<VAddr, Region>::iterator it, last;
+        VAddr end = 0;
+        RegionList view;
+        size_t at = 0;
+        bool from_view = false;
+        bool More() const {
+            return from_view ? at < view.size() : it != last && it->second.begin < end;
+        }
+        void Next() {
+            if (from_view) ++at; else ++it;
+        }
+        Region& operator*() const {
+            return from_view ? *view[at] : it->second;
+        }
+        Region* operator->() const {
+            return &**this;
+        }
+    };
+    RegionCursor RegionsFrom(VAddr begin, VAddr end, bool lookup = true);
+    /// FEAT-SGT-079 (S13): the region that begins at `begin` (regions.find), from the view as above.
+    Region* RegionAt(VAddr begin);
+    const Region* RegionAt(VAddr begin) const {
+        return const_cast<NativeRenderer*>(this)->RegionAt(begin);
+    }
     /// FIX-SGT-042: logs a CP copy or fill written in place under a region (8 lines at most).
     void NoteInPlaceDma(VAddr address, u64 size, const char* what);
     /// The mirror holding all of the range, if any.
@@ -2737,6 +2768,16 @@ private:
     /// freed now (as before) when there is none.
     void S12Retire(std::vector<RegionNode>&& nodes, u32 site);
     void ReportS12();
+    /// FEAT-SGT-079 (SHADGT_RECORDER_B_DOWNSTREAM=13, S13): as S12, and the other region readers
+    /// on a recorder in a job (walks over a range, finds by start) read
+    /// the same view RegionOver does, so one job sees one map (vk_rasterizer_native_map.cpp).
+    bool S13() const {
+        return DownstreamLevel() >= 13 && S12();
+    }
+    enum S13Kind : u8 { S13KindWalk, S13KindAt, S13Kinds };
+    /// The view's regions over [begin, end) (true), or false: read the live map.
+    bool S13Over(VAddr begin, VAddr end, u8 kind, RegionList& out);
+    void ReportS13();
     enum S5Kind : u32 {
         S5UploadDone = 1, S5UploadUse, S5InitDone, S5InitUse, S5WbDeferred, S5WbPulled, S5WbCopied, S5Kinds
     };
@@ -3242,6 +3283,8 @@ private:
     const bool map_count = MapCountWanted() || DownstreamLevel() >= 9;
     /// FEAT-SGT-079 (S11): RegionOver may answer from a recorder's view (checked first there).
     const bool region_view = DownstreamLevel() >= 11;
+    /// FEAT-SGT-079 (S13): the other region readers may read the view (checked first there).
+    const bool region_readers = DownstreamLevel() >= 13;
     struct MapBooks;
     struct MapEvent;
     static MapBooks& Map();

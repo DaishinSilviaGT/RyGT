@@ -151,6 +151,14 @@ bool S11FullCheck() {
     return on;
 }
 constexpr u64 S11Sample = 64;
+/// FEAT-SGT-079 (S13): per reader kind (walk, at): reads from the view, outside a job,
+/// view off, no usable region, checked, differing. Kept here, added to the books every 64.
+enum S13Count : u8 { S13Moved, S13Outside, S13Off, S13Stale, S13Checks, S13Differs, S13Counts };
+struct S13Thread {
+    std::array<std::array<u64, S13Counts>, 2> n{};
+    std::array<u64, 2> events{}; ///< never reset: one read in 64 of each kind is checked
+};
+thread_local S13Thread t_s13;
 /// FEAT-SGT-079 (S12): this thread's last intent that took regions out (seq, job), which the
 /// regions it took out are tied to (S12Retire).
 struct S12Last {
@@ -386,6 +394,14 @@ struct NativeRenderer::MapBooks {
     }
     std::atomic<bool> s11_started{false}; ///< an intent was published at S11
     std::atomic<bool> s11_poisoned{false}; ///< an intent went past the log's cap: views stay off
+    std::array<std::array<Counter, S13Counts>, 2> s13{}; ///< FEAT-SGT-079 (S13)
+    void S13Flush(S13Thread& t) {
+        for (size_t k = 0; k < t.n.size(); ++k) {
+            for (size_t c = 0; c < S13Counts; ++c) {
+                if (t.n[k][c]) Add(s13[k][c], std::exchange(t.n[k][c], 0));
+            }
+        }
+    }
     void S11Flush(S11View& v) {
         if (v.lookups) Add(s11_lookups, std::exchange(v.lookups, 0));
         if (v.outside) Add(s11_outside, std::exchange(v.outside, 0));
@@ -1548,6 +1564,92 @@ bool NativeRenderer::S11Over(VAddr address, u64 size, Region*& found) {
     }
     found = static_cast<Region*>(hit);
     return true;
+}
+
+// FEAT-SGT-079 (SHADGT_RECORDER_B_DOWNSTREAM=13, S13): the other region readers on a recorder in
+// a job (walks over a range: RegionsFrom; finds by start: RegionAt) read the view RegionOver reads, so one job sees one map: a region its view keeps
+// (S12) from every reader, never the successor from one and the kept region from another. Each
+// walk takes a copy of its Regions (a body may rebuild the view). One read in 64 of each kind
+// (every one with SHADGT_RECORDER_B_VIEW_CHECK=1) is compared with the live map (must be 0; a
+// difference turns the view off until its next rebuild); a view that left out a higher job's
+// intent differs by design and is not compared. Outside a job, and with the view off, the live map.
+bool NativeRenderer::S13Over(VAddr begin, VAddr end, u8 kind, RegionList& out) {
+    S13Thread& t = t_s13;
+    const auto count = [&](S13Count c) {
+        ++t.n[kind][c];
+        if ((++t.events[kind] & (S11Sample - 1)) == 0) Map().S13Flush(t);
+    };
+    if (!t_ctx || MapPipe::JobItem() || MapPipe::JobNumber() == 0) {
+        count(S13Outside);
+        return false;
+    }
+    const u64 job = MapPipe::JobNumber();
+    S11View& v = t_s11_view;
+    MapBooks& b = Map();
+    if (v.version != b.s10_version.load(std::memory_order_acquire) ||
+        (v.filtered ? job != v.job : job < v.max_job)) {
+        S11Build(job);
+    }
+    if (v.off) {
+        count(S13Off);
+        return false;
+    }
+    size_t i = size_t(std::upper_bound(v.begins.begin(), v.begins.end(), begin) - v.begins.begin());
+    if (i != 0 && v.ends[i - 1] > begin) --i;
+    out.clear();
+    for (; i < v.begins.size() && v.begins[i] < end; ++i) {
+        if (!v.ptrs[i]) { // no usable region: the live map answers the whole read
+            out.clear();
+            count(S13Stale);
+            return false;
+        }
+        out.push_back(static_cast<Region*>(v.ptrs[i]));
+    }
+    // Any filtered view (a higher job's intent left out) may differ from the live map by design.
+    const bool sample = ((t.events[kind] + 1) & (S11Sample - 1)) == 0;
+    if ((sample || S11FullCheck()) && !v.filtered) {
+        ++t.n[kind][S13Checks];
+        auto it = regions.upper_bound(begin);
+        if (it != regions.begin() && std::prev(it)->second.end > begin) --it;
+        size_t k = 0;
+        bool same = true;
+        for (; same && it != regions.end() && it->second.begin < end; ++it, ++k) {
+            same = k < out.size() && out[k] == &it->second;
+        }
+        if (!same || k != out.size()) {
+            ++t.n[kind][S13Differs];
+            v.off = true; // the live map answers until the next rebuild
+            static std::atomic<u32> logged{};
+            if (logged.fetch_add(1, std::memory_order_relaxed) < 8) { // the first few, a line each
+                LOG_WARNING(Render_Vulkan,
+                            "FEAT-SGT-079 S13: job {}'s view answers a read ({}) over {:#x}-{:#x} "
+                            "with other regions than the live map",
+                            job, kind, begin, end);
+            }
+        }
+    }
+    count(S13Moved);
+    return true;
+}
+
+void NativeRenderer::ReportS13() {
+    MapBooks& b = Map();
+    b.S13Flush(t_s13);
+    std::string kinds;
+    static constexpr std::array<const char*, 2> names{"walks over a range", "finds by start"};
+    for (size_t k = 0; k < names.size(); ++k) {
+        auto& c = b.s13[k];
+        kinds += fmt::format("{}{}: from the view {}, outside a job {}, view off {}, no usable region {} "
+                             "(must be 0 in turn), checked {}, differs {} (must be 0)",
+                             k ? "; " : "", names[k], MapBooks::Take(c[S13Moved]),
+                             MapBooks::Take(c[S13Outside]), MapBooks::Take(c[S13Off]),
+                             MapBooks::Take(c[S13Stale]), MapBooks::Take(c[S13Checks]),
+                             MapBooks::Take(c[S13Differs]));
+    }
+    LOG_WARNING(Render_Vulkan,
+                "FEAT-SGT-079 downstream S13 in 10 s (the other region readers on a recorder in a job "
+                "read its view{}; counts added every 64): {}",
+                S11FullCheck() ? ", every read checked" : ", one in 64 checked", kinds);
 }
 
 void NativeRenderer::S11Build(u64 job) {
