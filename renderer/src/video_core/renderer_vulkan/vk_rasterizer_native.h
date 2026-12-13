@@ -113,7 +113,7 @@ class ComputePipeline;
 
 /// FEAT-SGT-079: SHADGT_RECORDER_B_DOWNSTREAM's level (0 off, 1-DownstreamTop). The one parse:
 /// every reader takes the level from here, so a new level cannot be half accepted.
-inline constexpr int DownstreamTop = 8;
+inline constexpr int DownstreamTop = 9;
 inline int DownstreamEnvLevel() {
     const char* env = std::getenv("SHADGT_RECORDER_B_DOWNSTREAM");
     return env && env[0] >= '1' && env[0] <= '0' + DownstreamTop ? env[0] - '0' : 0;
@@ -2656,6 +2656,11 @@ private:
     /// skipped (no write since a candidate's bytes were read).
     void S8Uses(std::span<const Native::ImageEntry* const> bound);
     void ReportS8();
+    /// FEAT-SGT-079 (SHADGT_RECORDER_B_DOWNSTREAM=9, S9): as S8, and region and mirror page copies
+    /// are placed and recorded by the sequencer from its own page books (vk_rasterizer_native_map.cpp).
+    bool S9() const {
+        return DownstreamLevel() >= 9 && S8();
+    }
     enum S5Kind : u32 {
         S5UploadDone = 1, S5UploadUse, S5InitDone, S5InitUse, S5WbDeferred, S5WbPulled, S5WbCopied, S5Kinds
     };
@@ -3157,7 +3162,8 @@ private:
     /// it keeps is read by its counts only; with the switch off every hook is one test of
     /// `map_count`.
     static bool MapCountWanted();
-    const bool map_count = MapCountWanted();
+    /// FEAT-SGT-079 (SHADGT_RECORDER_B_DOWNSTREAM=9, S9): the books are the sequencer's own there.
+    const bool map_count = MapCountWanted() || DownstreamLevel() >= 9;
     struct MapBooks;
     struct MapEvent;
     static MapBooks& Map();
@@ -3217,6 +3223,31 @@ private:
         u8 flags = 0;
         std::vector<VAddr> pages;
         std::vector<u8> facts, kinds, live_kinds; ///< per page; kinds: as recorded
+        // FEAT-SGT-079 (S9): a page ticket. What the sequencer records the copies from where it
+        // places them (the recorder read the bytes and planned the imports; it records none).
+        struct Copy {
+            vk::Buffer src{};
+            u64 src_offset = 0;
+            VAddr at = 0; ///< the guest address the bytes land on
+            u64 size = 0;
+        };
+        struct PageData {
+            vk::Buffer upload{}; ///< the page's bytes as read (none: download only, or imported)
+            u64 upload_offset = 0;
+            std::vector<Copy> whole; ///< the page imported whole (a remapped page)
+            std::vector<std::pair<VAddr, VAddr>> downloads; ///< as the recorder took them
+            std::vector<std::vector<Copy>> download_copies;
+            std::vector<std::pair<u16, u16>> runs; ///< changed runs (offset, bytes), if known
+            bool runs_known = false;
+        };
+        bool real = false; ///< placed and recorded by the sequencer
+        vk::Buffer dst{};
+        VAddr base = 0; ///< the region's or mirror's first byte
+        u64 bytes_read = 0, recorder_ns = 0;
+        std::vector<PageData> data;
+        std::unique_ptr<u8[]> bytes; ///< the pages' bytes as read, 4096 a page (region)
+        std::vector<std::unique_ptr<std::array<u8, 4096>>> before; ///< FIX-173 snapshots
+        std::vector<Copy> mirror_copies;
     };
     /// The copy kind regions.cpp's refresh records for a page (1 whole CPU copy of a remapped
     /// page, 2 imported whole, 3 downloads only, 4 whole snapshot, 5 changed runs; +8 its
@@ -3248,6 +3279,15 @@ private:
     void MapCountMarks(MapBook book, bool set, u64 pages);
     u64 MapSeq();
     void MapTakeDone(std::unique_ptr<MapTakeNote> note);
+    /// FEAT-SGT-079 (SHADGT_RECORDER_B_DOWNSTREAM=9, S9): page tickets. Whether this thread's list
+    /// is replayed by the sequencer (an owner's ring, a list open); a ticket's slot where the
+    /// recorder recorded the copies; a user that found no page to copy (checked there); copies
+    /// left on the recorder (reason 0: no owner's ring).
+    bool S9Here();
+    void S9Slot(Stream& s, std::unique_ptr<MapTakeNote> note, std::chrono::steady_clock::time_point start);
+    void S9Use(bool mirror, VAddr begin, VAddr end);
+    void S9Left(bool mirror, u32 reason);
+    void ReportS9();
     void MapEmit(std::shared_ptr<MapEvent> event);
     /// Reads, checked for jobs that could start ahead.
     void MapReadStructure(VAddr begin, VAddr end) {

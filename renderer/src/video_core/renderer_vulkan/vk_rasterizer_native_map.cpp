@@ -1,6 +1,7 @@
 // FEAT-SGT-079 (SHADGT_RECORDER_B_MAP=1, counting only): the region map's books, counted for the
 // region map design's first slice. Nothing kept here is read by anything but these counts; with
-// the switch off no hook calls in here.
+// the switch off no hook calls in here. At SHADGT_RECORDER_B_DOWNSTREAM=9 (S9) the page books
+// kept here are the sequencer's own: it places and records region and mirror page copies from them.
 #include "video_core/renderer_vulkan/vk_rasterizer_native_internal.h"
 #include <map>
 #include <set>
@@ -73,7 +74,7 @@ void MapEraseIn(Map& map, VAddr begin, VAddr end) {
 /// recorder's ring has it (a marker), or taken from the queue before the next marker numbered
 /// after it.
 struct NativeRenderer::MapEvent {
-    enum Kind : u8 { Set, Clear, Range, Downloads, Take };
+    enum Kind : u8 { Set, Clear, Range, Downloads, Take, Use }; ///< Use: FEAT-SGT-079 (S9)
     u64 seq = 0;
     u8 kind = 0, book = 0;
     VAddr a = 0, b = 0;
@@ -147,6 +148,24 @@ struct NativeRenderer::MapBooks {
     Counter went_back{}, takes_no_ring{}, kind_pages{}, kind_differs{}, model_differs{}, shadow_ns{};
     std::array<Counter, 2> takes{}, take_pages{}, set_differs{}, would_skip{}, would_add{}, slot_skips{};
     bool logged = false;
+
+    // FEAT-SGT-079 (SHADGT_RECORDER_B_DOWNSTREAM=9, S9): page tickets [region, mirror]. Written by
+    // recorders (tickets, pages, bytes, recorder ns, left on the recorder); placed by the
+    // sequencer: slots run, pages and bytes copied, pages skipped (its book: not due), slots that
+    // copied nothing, pages its book had due in the range but not in the ticket, pages copied
+    // again with no filing between (must be 0), users that found nothing to copy, and of them
+    // those whose range the book had a page due in before them (must be 0).
+    std::array<Counter, 2> s9_tickets{}, s9_ticket_pages{}, s9_ticket_bytes{}, s9_recorder_ns{}, s9_left{};
+    std::array<Counter, 2> s9_slots{}, s9_pages{}, s9_bytes{}, s9_skipped{}, s9_empty{}, s9_missing{};
+    std::array<Counter, 2> s9_twice{}, s9_uses{}, s9_use_early{};
+    /// Region pages: copy kind against the recorder's old choice and the model against the live
+    /// books (both must be 0 in turn), the recorder's choice used where the ticket cannot carry
+    /// the sequencer's (must be 0), runs the sequencer found itself, pages whose downloads it
+    /// copied; sequencer time placing.
+    Counter s9_kind_pages{}, s9_kind_differs{}, s9_model_differs{}, s9_fallback{}, s9_runs_here{};
+    Counter s9_download_pages{}, s9_ns{};
+    /// Sequencer only: pages it copied that were not filed again since [region, mirror].
+    std::array<std::set<VAddr>, 2> placed;
 
     static size_t SlotOf(u64 key) {
         return size_t((key * 0x9E3779B97F4A7C15ull) >> (64 - MapSlotBits));
@@ -339,7 +358,7 @@ struct NativeRenderer::MapBooks {
     }
 
     // The sequencer's side.
-    void Run(const std::shared_ptr<MapEvent>& e) {
+    void Run(const std::shared_ptr<MapEvent>& e, vk::CommandBuffer cmd = {}) {
         const auto from = std::chrono::steady_clock::now();
         std::vector<std::shared_ptr<MapEvent>> due;
         {
@@ -358,10 +377,10 @@ struct NativeRenderer::MapBooks {
         } else {
             last_seq = e->seq;
         }
-        Apply(*e);
+        Apply(*e, cmd);
         Add(shadow_ns, MapNs(from));
     }
-    void Apply(const MapEvent& e) {
+    void Apply(const MapEvent& e, vk::CommandBuffer cmd = {}) {
         switch (e.kind) {
         case MapEvent::Set:
             for (const VAddr page : e.pages) {
@@ -369,22 +388,24 @@ struct NativeRenderer::MapBooks {
                     auto& dirty = e.book == MapRegionDirty ? rdirty : mdirty;
                     const auto [it, fresh] = dirty.try_emplace(page, e.seq, e.seq);
                     if (!fresh) it->second.second = e.seq;
+                    auto& copied = placed[e.book == MapRegionDirty ? 0 : 1]; // FEAT-SGT-079 (S9)
+                    if (!copied.empty()) copied.erase(page);
                 }
                 if (e.book == MapGpuPages) gpu.insert(page);
             }
             break;
         case MapEvent::Clear:
             for (const VAddr page : e.pages) {
-                if (e.book == MapRegionDirty) rdirty.erase(page);
-                if (e.book == MapMirrorDirty) mdirty.erase(page);
+                if (e.book == MapRegionDirty) rdirty.erase(page), placed[0].erase(page);
+                if (e.book == MapMirrorDirty) mdirty.erase(page), placed[1].erase(page);
                 if (e.book == MapCpuPages) cpu.erase(page);
                 if (e.book == MapGpuPages) gpu.erase(page);
                 if (e.book == MapDownloads) dl.erase(page);
             }
             break;
         case MapEvent::Range:
-            if (e.book == MapRegionDirty) MapEraseIn(rdirty, e.a, e.b);
-            if (e.book == MapMirrorDirty) MapEraseIn(mdirty, e.a, e.b);
+            if (e.book == MapRegionDirty) MapEraseIn(rdirty, e.a, e.b), MapEraseIn(placed[0], e.a, e.b);
+            if (e.book == MapMirrorDirty) MapEraseIn(mdirty, e.a, e.b), MapEraseIn(placed[1], e.a, e.b);
             if (e.book == MapCpuPages) MapEraseIn(cpu, e.a, e.b);
             if (e.book == MapGpuPages) MapEraseIn(gpu, e.a, e.b);
             if (e.book == MapDownloads) MapEraseIn(dl, e.a, e.b);
@@ -393,15 +414,31 @@ struct NativeRenderer::MapBooks {
             for (const auto& [page, from, to] : e.marks) dl[page].push_back({e.seq, from, to});
             break;
         case MapEvent::Take:
-            if (e.take) Take(*e.take);
+            if (e.take && e.take->real) {
+                TakeReal(*e.take, cmd); // FEAT-SGT-079 (S9)
+            } else if (e.take) {
+                Take(*e.take);
+            }
             break;
+        case MapEvent::Use: { // FEAT-SGT-079 (S9): a user that found nothing to copy in its range
+            const u32 m = e.book == MapMirrorDirty ? 1 : 0;
+            const auto& dirty = m ? mdirty : rdirty;
+            Add(s9_uses[m]);
+            for (auto it = dirty.lower_bound(e.a); it != dirty.end() && it->first < e.b; ++it) {
+                if (it->second.first < e.seq) { // filed before this user, and not copied
+                    Add(s9_use_early[m]);
+                    break;
+                }
+            }
+            break;
+        }
         default:
             break;
         }
     }
     /// The page set the sequencer would take: pages filed before the recorder's take, in its
     /// range, from its own book; compared with what the recorder took.
-    void TakeSet(const MapTakeNote& t, std::map<VAddr, std::pair<u64, u64>>& dirty) {
+    std::vector<VAddr> TakeSet(const MapTakeNote& t, std::map<VAddr, std::pair<u64, u64>>& dirty) {
         const u32 m = t.mirror ? 1 : 0;
         Add(takes[m]);
         Add(take_pages[m], t.pages.size());
@@ -425,6 +462,7 @@ struct NativeRenderer::MapBooks {
         Add(would_skip[m], skip.size());
         Add(would_add[m], extra.size());
         if (!t.pages.empty() && skip.size() == t.pages.size()) Add(slot_skips[m]);
+        return chosen;
     }
     void Take(const MapTakeNote& t) {
         if (t.mirror) {
@@ -461,6 +499,183 @@ struct NativeRenderer::MapBooks {
             }
             if ((kind & 7) == 5 && (facts & MapTakeNote::Changed)) cpu[page] = t.frame;
         }
+    }
+
+    /// FEAT-SGT-079 (S9): the changed runs of a page against its snapshot, as regions.cpp's
+    /// refresh finds them (16-byte pieces, gaps under 64 bytes joined).
+    static void Runs(const u8* now, const u8* before, u64 page_bytes, std::vector<std::pair<u16, u16>>& out) {
+        constexpr u64 Piece = 16;
+        if (std::memcmp(now, before, page_bytes) == 0) return;
+        u64 run_begin = 0, run_end = 0;
+        bool in_run = false;
+        for (u64 at = 0; at < page_bytes; at += Piece) {
+            const u64 n = std::min(Piece, page_bytes - at);
+            if (std::memcmp(now + at, before + at, n) == 0) continue;
+            if (in_run && at - run_end < 64) {
+                run_end = at + n;
+                continue;
+            }
+            if (in_run) out.emplace_back(u16(run_begin), u16(run_end - run_begin));
+            in_run = true;
+            run_begin = at;
+            run_end = at + n;
+        }
+        if (in_run) out.emplace_back(u16(run_begin), u16(run_end - run_begin));
+    }
+
+    /// FEAT-SGT-079 (S9): a page ticket's slot, met in replay order. The pages the sequencer's
+    /// own dirty book has due for the take are copied here, each by the kind its own cpu_pages,
+    /// gpu_pages and downloaded_ranges books give; the rest are skipped. The recorder's old
+    /// choice is the shadow. Only the ticket and these books are touched.
+    void TakeReal(const MapTakeNote& t, vk::CommandBuffer cmd) {
+        const auto from = std::chrono::steady_clock::now();
+        const u32 m = t.mirror ? 1 : 0;
+        auto& dirty = t.mirror ? mdirty : rdirty;
+        const std::vector<VAddr> chosen = TakeSet(t, dirty);
+        Add(s9_slots[m]);
+        u64 copied_pages = 0, copied_bytes = 0;
+        const auto copy = [&](const MapTakeNote::Copy& c, VAddr lo, VAddr hi) {
+            lo = std::max(lo, c.at);
+            hi = std::min(hi, c.at + c.size);
+            if (lo >= hi || !cmd) return;
+            cmd.copyBuffer(c.src, t.dst,
+                           vk::BufferCopy{.srcOffset = c.src_offset + (lo - c.at),
+                                          .dstOffset = lo - t.base,
+                                          .size = hi - lo});
+            copied_bytes += hi - lo;
+        };
+        const auto note_placed = [&](VAddr page) {
+            if (dirty.contains(page)) return; // filed again after the take: due again, rightly
+            if (placed[m].size() >= (size_t{1} << 20)) placed[m].clear();
+            if (!placed[m].insert(page).second) Add(s9_twice[m]);
+        };
+        {
+            std::vector<VAddr> missing;
+            std::ranges::set_difference(chosen, t.pages, std::back_inserter(missing));
+            Add(s9_missing[m], missing.size());
+        }
+        if (t.mirror) {
+            std::vector<VAddr> due;
+            std::ranges::set_intersection(t.pages, chosen, std::back_inserter(due));
+            Add(s9_skipped[m], t.pages.size() - due.size());
+            if (due.size() == t.pages.size()) {
+                for (const auto& c : t.mirror_copies) copy(c, c.at, c.at + c.size);
+            } else {
+                for (const auto& c : t.mirror_copies) {
+                    for (auto it = std::ranges::lower_bound(due, c.at & ~VAddr{0xfff});
+                         it != due.end() && *it < c.at + c.size; ++it) {
+                        copy(c, *it, *it + 4096);
+                    }
+                }
+            }
+            for (const VAddr page : due) note_placed(page);
+            copied_pages = due.size();
+        } else {
+            std::vector<size_t> download_pages;
+            for (size_t i = 0; i < t.pages.size() && i < t.data.size() && i < t.kinds.size(); ++i) {
+                const VAddr page = t.pages[i];
+                if (!std::ranges::binary_search(chosen, page)) {
+                    Add(s9_skipped[m]);
+                    continue;
+                }
+                const MapTakeNote::PageData& d = t.data[i];
+                std::vector<std::pair<VAddr, VAddr>> downloads;
+                if (const auto it = dl.find(page); it != dl.end()) {
+                    auto& marks_here = it->second;
+                    std::erase_if(marks_here, [&](const auto& mark) {
+                        if (mark[0] >= t.consume_seq) return false; // marked after the recorder took them
+                        Native::AddPageDownloadRange(downloads, mark[1], mark[2]);
+                        return true;
+                    });
+                    if (marks_here.empty()) dl.erase(it);
+                }
+                const auto known = cpu.find(page);
+                const bool was_recent = known != cpu.end() && t.frame >= known->second &&
+                                        t.frame - known->second <= 600;
+                const bool gpu_wrote = gpu.erase(page) != 0;
+                const u64 page_bytes = std::min<u64>(4096, t.limit - page);
+                const u8 facts = t.facts[i];
+                u8 kind = MapCopyKind(facts, t.flags, was_recent, gpu_wrote, downloads, page, page_bytes);
+                Add(s9_kind_pages);
+                Add(kind_pages);
+                if (kind != t.kinds[i]) {
+                    Add(s9_kind_differs);
+                    Add(kind_differs);
+                }
+                if (t.live_kinds[i] != t.kinds[i]) {
+                    Add(s9_model_differs);
+                    Add(model_differs);
+                }
+                // What the ticket carries for this kind; else the recorder's own choice, whose
+                // material it always carries (counted: must be 0).
+                const u8 base = kind & 7;
+                const bool snapshot = (base == 1 || base == 4 || base == 5) && !(kind & 16);
+                bool ok = downloads == d.downloads && (!snapshot || d.upload) &&
+                          (base != 2 || !d.whole.empty());
+                std::vector<std::pair<u16, u16>> found;
+                const std::vector<std::pair<u16, u16>>* runs = &d.runs;
+                if (ok && base == 5 && !d.runs_known) {
+                    if (t.bytes && i < t.before.size() && t.before[i]) {
+                        Runs(t.bytes.get() + i * 4096, t.before[i]->data(), page_bytes, found);
+                        runs = &found;
+                        Add(s9_runs_here);
+                    } else {
+                        ok = false;
+                    }
+                }
+                if (!ok) {
+                    kind = t.kinds[i];
+                    runs = &d.runs;
+                    Add(s9_fallback);
+                }
+                const auto snap = [&](u64 off, u64 len) {
+                    if (kind & 16) return; // the whole page comes from its download
+                    copy({d.upload, d.upload_offset, page, page_bytes}, page + off, page + off + len);
+                };
+                switch (kind & 7) {
+                case 1:
+                case 4:
+                    snap(0, page_bytes);
+                    break;
+                case 2:
+                    for (const auto& c : d.whole) copy(c, c.at, c.at + c.size);
+                    break;
+                case 5:
+                    for (const auto& [off, len] : *runs) snap(off, len);
+                    break;
+                default:
+                    break;
+                }
+                if ((kind & 7) != 1 && (kind & 8)) download_pages.push_back(i);
+                // Its books, as the recorder's refresh keeps cpu_pages.
+                if (!(facts & MapTakeNote::Remapped) && !(facts & MapTakeNote::OpenedAhead) &&
+                    (downloads.empty() || (facts & MapTakeNote::Before))) {
+                    cpu[page] = t.frame;
+                }
+                if ((kind & 7) == 5 && !runs->empty()) cpu[page] = t.frame;
+                note_placed(page);
+                ++copied_pages;
+            }
+            if (!download_pages.empty() && cmd) {
+                // PERF-SGT-446: all CPU copies first, one barrier, then the downloads over them.
+                const vk::MemoryBarrier2 after_cpu_copy{
+                    .srcStageMask = vk::PipelineStageFlagBits2::eTransfer,
+                    .srcAccessMask = vk::AccessFlagBits2::eTransferWrite,
+                    .dstStageMask = vk::PipelineStageFlagBits2::eTransfer,
+                    .dstAccessMask = vk::AccessFlagBits2::eTransferRead | vk::AccessFlagBits2::eTransferWrite};
+                cmd.pipelineBarrier2(vk::DependencyInfo{.memoryBarrierCount = 1, .pMemoryBarriers = &after_cpu_copy});
+                for (const size_t i : download_pages) {
+                    for (const auto& group : t.data[i].download_copies) {
+                        for (const auto& c : group) copy(c, c.at, c.at + c.size);
+                    }
+                }
+                Add(s9_download_pages, download_pages.size());
+            }
+        }
+        if (copied_pages == 0) Add(s9_empty[m]);
+        Add(s9_pages[m], copied_pages);
+        Add(s9_bytes[m], copied_bytes);
+        Add(s9_ns, MapNs(from));
     }
 };
 
@@ -639,6 +854,94 @@ void NativeRenderer::MapTakeDone(std::unique_ptr<MapTakeNote> note) {
     e->seq = note->decide_seq;
     e->take = std::move(note);
     MapEmit(std::move(e));
+}
+
+// FEAT-SGT-079 (SHADGT_RECORDER_B_DOWNSTREAM=9, S9): page tickets. The recorder keeps the
+// order-free work of a page take (the pages it claims from the live list, the re-arm, the bytes
+// read into upload memory, the FIX-173 snapshot and changed runs, the imports planned) and
+// leaves a slot where it recorded the copies; the sequencer, meeting the slot in replay order,
+// copies the pages its own dirty book has due, by the kind its own books give (TakeReal). Its
+// books are the map shadow's, fed by markers in the owners' rings (and events queued by seq).
+bool NativeRenderer::S9Here() {
+    if (!map_count || !t_ctx || !S9()) {
+        return false;
+    }
+    Stream& s = t_ctx->stream;
+    if (&Ctx().stream != &s || !s.list) {
+        return false;
+    }
+    CommandRing* const ring = s.cmd.Ring();
+    return ring && (ring == a_ring.get() || ring == b_ring.get());
+}
+
+void NativeRenderer::S9Slot(Stream& s, std::unique_ptr<MapTakeNote> note,
+                            std::chrono::steady_clock::time_point start) {
+    MapBooks& b = Map();
+    const u32 m = note->mirror ? 1 : 0;
+    note->real = true;
+    note->recorder_ns = MapNs(start);
+    MapBooks::Add(b.s9_tickets[m]);
+    MapBooks::Add(b.s9_ticket_pages[m], note->pages.size());
+    MapBooks::Add(b.s9_ticket_bytes[m], note->bytes_read);
+    MapBooks::Add(b.s9_recorder_ns[m], note->recorder_ns);
+    auto e = std::make_shared<MapEvent>();
+    e->kind = MapEvent::Take;
+    e->seq = note->decide_seq;
+    e->take = std::move(note);
+    MapBooks::Add(b.events_marked);
+    // A command, not a marker: the copies are recorded here (the last full barrier stays where
+    // it is, so a barrier after the slot is not taken as redundant).
+    s.cmd.Run([books = &b, e = std::move(e)](vk::CommandBuffer cmd) { books->Run(e, cmd); });
+}
+
+void NativeRenderer::S9Use(bool mirror, VAddr begin, VAddr end) {
+    if (begin >= end || !S9Here()) {
+        return;
+    }
+    auto e = std::make_shared<MapEvent>();
+    e->kind = MapEvent::Use;
+    e->book = mirror ? MapMirrorDirty : MapRegionDirty;
+    e->a = begin;
+    e->b = end;
+    MapEmit(std::move(e));
+}
+
+void NativeRenderer::S9Left(bool mirror, u32 /*reason*/) {
+    MapBooks::Add(Map().s9_left[mirror ? 1 : 0]);
+}
+
+void NativeRenderer::ReportS9() {
+    MapBooks& b = Map();
+    using B = MapBooks;
+    const auto two = [](B::Counter& region, B::Counter& mirror) {
+        return fmt::format("{}/{}", B::Take(region), B::Take(mirror));
+    };
+    const std::string slots = two(b.s9_slots[0], b.s9_slots[1]);
+    LOG_WARNING(Render_Vulkan,
+                "FEAT-SGT-079 downstream S9 in 10 s (region/mirror): tickets written {} ({} pages, {} "
+                "KiB read, recorder {} us); slots the sequencer ran {}: at the ticket's own slot {}, at an "
+                "earlier slot 0 (none: no user slots at this level), later 0 (a slot places only its own "
+                "ticket), slots that copied nothing {} (must be 0); pages copied {} ({} KiB); page set "
+                "differs (no earlier slot exists at this level, so a skip is a lost copy): ticket pages its "
+                "book had not due {} (must be 0); region pages decided {}: copy kind differs from the recorder's old choice {} "
+                "(must be 0 in turn), the model on the live books differs {} (must be 0), the recorder's "
+                "choice used (the ticket lacked the material for the sequencer's) {} (must be 0), runs "
+                "the sequencer found {}, pages with downloads copied {}; checks: pages its book had due "
+                "but not in the ticket {} (must be 0), users replayed before a page copy they needed "
+                "{} of {} checked (must be 0), copied twice {} (must be 0); works still done by a "
+                "recorder (no owner's ring) {}; render passes no longer broken 0 (the slot stays "
+                "outside the pass); sequencer placing {} us",
+                two(b.s9_tickets[0], b.s9_tickets[1]), two(b.s9_ticket_pages[0], b.s9_ticket_pages[1]),
+                fmt::format("{}/{}", B::Take(b.s9_ticket_bytes[0]) >> 10, B::Take(b.s9_ticket_bytes[1]) >> 10),
+                fmt::format("{}/{}", B::Take(b.s9_recorder_ns[0]) / 1000, B::Take(b.s9_recorder_ns[1]) / 1000),
+                slots, slots, two(b.s9_empty[0], b.s9_empty[1]),
+                two(b.s9_pages[0], b.s9_pages[1]),
+                fmt::format("{}/{}", B::Take(b.s9_bytes[0]) >> 10, B::Take(b.s9_bytes[1]) >> 10),
+                two(b.s9_skipped[0], b.s9_skipped[1]), B::Take(b.s9_kind_pages), B::Take(b.s9_kind_differs),
+                B::Take(b.s9_model_differs), B::Take(b.s9_fallback), B::Take(b.s9_runs_here),
+                B::Take(b.s9_download_pages), two(b.s9_missing[0], b.s9_missing[1]),
+                two(b.s9_use_early[0], b.s9_use_early[1]), two(b.s9_uses[0], b.s9_uses[1]),
+                two(b.s9_twice[0], b.s9_twice[1]), two(b.s9_left[0], b.s9_left[1]), B::Take(b.s9_ns) / 1000);
 }
 
 void NativeRenderer::MapReadStructureSlow(VAddr begin, VAddr end) {

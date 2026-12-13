@@ -649,11 +649,18 @@ bool NativeRenderer::RefreshMirror(Mirror& mirror) {
     }
     if (pages.empty()) {
         if (map_count) MapReadPages(MapMirrorDirty, mirror_begin, mirror_end, MapValue); // FEAT-SGT-079
+        S9Use(true, mirror_begin, mirror_end); // FEAT-SGT-079 (S9): checked against the sequencer's book
         return true; // FEAT-SGT-079: copied by the other recorder meanwhile
     }
     GateNote(GateSite::MirrorPages); // FEAT-SGT-079
     // FEAT-SGT-079 (SHADGT_RECORDER_B_MAP=1): the take, counted and noted for the shadow.
     MapWorkClock map_clock;
+    // FEAT-SGT-079 (SHADGT_RECORDER_B_DOWNSTREAM=9, S9): a page ticket: this recorder claims the
+    // pages, re-arms and reads (or plans the import copies) as before and records no copy; the
+    // sequencer copies at the slot left where the copies end, from its own book.
+    std::unique_ptr<MapTakeNote> s9_note;
+    const bool s9 = map_count && S9Here();
+    if (map_count && !s9 && S9()) S9Left(true, 0); // no owner's ring replays this list
     if (map_count) {
         MapReadPages(MapMirrorDirty, mirror_begin, mirror_end, MapShape);
         auto note = std::make_unique<MapTakeNote>();
@@ -671,11 +678,24 @@ bool NativeRenderer::RefreshMirror(Mirror& mirror) {
         MapCountMarks(MapMirrorDirty, false, note->pages.size());
         MapStartWork(map_clock, true, note->pages.size());
         note->take_seq = note->consume_seq = note->decide_seq = MapSeq();
-        MapTakeDone(std::move(note));
+        if (s9) {
+            s9_note = std::move(note);
+        } else {
+            MapTakeDone(std::move(note));
+        }
     }
     GlobalBarrier();
     const bool copied = CopiedMirrors(); // PERF-SGT-265
     const vk::Buffer dst{Handle<VkBuffer_T>(mirror.buffer->NativeHandle())};
+    const auto s9_publish = [&] { // FEAT-SGT-079 (S9): the slot, with the copies planned so far
+        if (!s9_note) return;
+        s9_note->dst = dst;
+        s9_note->base = mirror.begin;
+        s9_note->bytes_read = map_clock.bytes;
+        // Numbered here: the write-back flush in GlobalBarrier noted pages after the take.
+        s9_note->decide_seq = MapSeq();
+        S9Slot(s, std::move(s9_note), map_clock.start);
+    };
     std::ranges::sort(pages);
     pages.erase(std::unique(pages.begin(), pages.end()), pages.end());
     // PERF-SGT-055: consecutive pages are copied and watched again as one run (one ForEachPart and
@@ -696,6 +716,11 @@ bool NativeRenderer::RefreshMirror(Mirror& mirror) {
             direct->ForEachPart(run_begin, run_end - run_begin,
                                 [&](const VideoCore::Buffer& view, u64 view_offset, u64 offset,
                                     u64 bytes) {
+                                    if (s9_note) { // FEAT-SGT-079 (S9)
+                                        s9_note->mirror_copies.push_back(
+                                            {view.Handle(), view_offset, run_begin + offset, bytes});
+                                        return;
+                                    }
                                     s.cmd.copyBuffer(
                                         view.Handle(), dst,
                                         vk::BufferCopy{.srcOffset = view_offset,
@@ -711,6 +736,7 @@ bool NativeRenderer::RefreshMirror(Mirror& mirror) {
             if (allowed) WatchPages(run_begin, run_end - run_begin);
         }
         if (!allowed) {
+            s9_publish(); // FEAT-SGT-079 (S9): the runs before this one, as they were recorded
             {
                 std::scoped_lock books{write_books_mutex}; // FEAT-SGT-079: not under the lease
                 mirror.dirty_pages.insert(mirror.dirty_pages.end(), pages.begin(), pages.end());
@@ -730,6 +756,11 @@ bool NativeRenderer::RefreshMirror(Mirror& mirror) {
                         data, reinterpret_cast<const void*>(run_begin + offset), bytes)) {
                     r.memory->CopySparseMemory(run_begin + offset, data, bytes);
                 }
+                if (s9_note) { // FEAT-SGT-079 (S9)
+                    s9_note->mirror_copies.push_back({upload, upload_offset, run_begin + offset, bytes});
+                    offset += bytes;
+                    continue;
+                }
                 s.cmd.copyBuffer(upload, dst,
                                  vk::BufferCopy{.srcOffset = upload_offset,
                                                 .dstOffset = run_begin - mirror.begin + offset,
@@ -744,6 +775,7 @@ bool NativeRenderer::RefreshMirror(Mirror& mirror) {
         }
         i = j;
     }
+    s9_publish(); // FEAT-SGT-079 (S9)
     s.buffers_written = true;
     NATIVE_DIAGNOSTIC(stats.mirror_refresh_pages += pages.size());
     return true;
@@ -1680,6 +1712,7 @@ void NativeRenderer::RefreshRegion(Region& region, VAddr address, u64 size) {
     };
     if (!pages_in_range(false)) {
         if (map_count) MapReadPages(MapRegionDirty, begin, end, MapValue); // FEAT-SGT-079
+        S9Use(false, begin, end); // FEAT-SGT-079 (S9): checked against the sequencer's book
         return;
     }
     TurnStop turn_stop{*this, 7};
@@ -1688,6 +1721,7 @@ void NativeRenderer::RefreshRegion(Region& region, VAddr address, u64 size) {
     }
     if (!pages_in_range(true)) {
         if (map_count) MapReadPages(MapRegionDirty, begin, end, MapValue); // FEAT-SGT-079
+        S9Use(false, begin, end); // FEAT-SGT-079 (S9)
         return;
     }
     GateNote(GateSite::RegionPages); // FEAT-SGT-079
@@ -1812,6 +1846,13 @@ void NativeRenderer::RefreshRegion(Region& region, VAddr address, u64 size) {
         }
     }
     Stream& s = Begin();
+    // FEAT-SGT-079 (SHADGT_RECORDER_B_DOWNSTREAM=9, S9): a page ticket. This recorder does the
+    // order-free work as before (claims the pages, re-arms, reads the bytes, finds the runs, plans
+    // the imports, keeps the live books as the shadow) but records no copy: the sequencer copies
+    // at the slot left where the copies were, from its own books (vk_rasterizer_native_map.cpp).
+    const bool s9 = map_take && S9Here();
+    if (map_take && !s9 && S9()) S9Left(false, 0); // no owner's ring replays this list
+    if (s9) map_take->data.resize(pages.size());
     try {
         Native::ReserveAdditional(s.imported_view_leases, lease_count);
         for (size_t i = 0; i < pages.size(); ++i) {
@@ -1834,7 +1875,7 @@ void NativeRenderer::RefreshRegion(Region& region, VAddr address, u64 size) {
     // SHADGT_NATIVE_UPLOAD_VRAM=1 reading it reads video memory back, uncached. 1.75% of the
     // recorder's CPU time in a race at Tokyo was in those calls, from dispatches alone. The
     // bytes compared and uploaded are the same as before.
-    const auto cpu_copy = std::make_unique_for_overwrite<u8[]>(pages.size() * 4096);
+    auto cpu_copy = std::make_unique_for_overwrite<u8[]>(pages.size() * 4096); // S9: into the ticket
     for (size_t i = 0; i < pages.size(); ++i) {
         if (refresh[i].remapped && !refresh[i].cpu_whole) continue;
         const u64 bytes = std::min<u64>(4096, region.end - pages[i]);
@@ -1943,6 +1984,7 @@ void NativeRenderer::RefreshRegion(Region& region, VAddr address, u64 size) {
     // are watched before comparing guest bytes, so writes racing with the comparison still
     // fault and remain pending for the next use.
     const auto copy_imported = [&](VAddr from, const auto& parts) {
+        if (s9) return; // FEAT-SGT-079 (S9): the sequencer copies them
         for (const auto& part : parts)
             s.cmd.copyBuffer(part.buffer, dst,
                 vk::BufferCopy{.srcOffset = part.view_offset,
@@ -1950,6 +1992,10 @@ void NativeRenderer::RefreshRegion(Region& region, VAddr address, u64 size) {
                                .size = part.size});
     };
     const auto copy_snapshot = [&](size_t index, VAddr from, u64 bytes) {
+        if (s9) { // FEAT-SGT-079 (S9): the run, for the ticket (kept for the changed-runs kind)
+            map_take->data[index].runs.emplace_back(u16(from - pages[index]), u16(bytes));
+            return;
+        }
         if (refresh[index].download_only) {
             return;
         }
@@ -2086,7 +2132,7 @@ void NativeRenderer::RefreshRegion(Region& region, VAddr address, u64 size) {
         NATIVE_DIAGNOSTIC(++stats.region_partial_pages);
         NATIVE_DIAGNOSTIC(stats.region_partial_bytes += changed);
     }
-    if (!download_pages.empty()) {
+    if (!download_pages.empty() && !s9) {
         const vk::MemoryBarrier2 after_cpu_copy{
             .srcStageMask = vk::PipelineStageFlagBits2::eTransfer,
             .srcAccessMask = vk::AccessFlagBits2::eTransferWrite,
@@ -2105,7 +2151,33 @@ void NativeRenderer::RefreshRegion(Region& region, VAddr address, u64 size) {
             if (it != region.cpu_pages->end()) cpu_recent_pages[page] = it->second;
         }
     }
-    if (map_take) MapTakeDone(std::move(map_take)); // FEAT-SGT-079 (SHADGT_RECORDER_B_MAP=1)
+    if (s9) { // FEAT-SGT-079 (S9): the ticket: what the sequencer copies from, then the slot
+        map_take->dst = dst;
+        map_take->base = region.begin;
+        map_take->bytes_read = map_clock.bytes;
+        for (size_t i = 0; i < pages.size(); ++i) {
+            auto& d = map_take->data[i];
+            d.upload = refresh[i].upload;
+            d.upload_offset = refresh[i].upload_offset;
+            for (const auto& part : refresh[i].whole) {
+                d.whole.push_back({part.buffer, part.view_offset, pages[i] + part.range_offset, part.size});
+            }
+            d.downloads = downloads[i];
+            for (size_t n = 0; n < refresh[i].download_parts.size() && n < downloads[i].size(); ++n) {
+                auto& group = d.download_copies.emplace_back();
+                for (const auto& part : refresh[i].download_parts[n]) {
+                    group.push_back({part.buffer, part.view_offset, downloads[i][n].first + part.range_offset, part.size});
+                }
+            }
+            d.runs_known = (map_take->kinds[i] & 7) == 5;
+            if (!d.runs_known) d.runs.clear();
+        }
+        map_take->bytes = std::move(cpu_copy);
+        map_take->before = std::move(snapshots);
+        S9Slot(s, std::move(map_take), map_clock.start);
+    } else if (map_take) {
+        MapTakeDone(std::move(map_take)); // FEAT-SGT-079 (SHADGT_RECORDER_B_MAP=1)
+    }
     s.buffers_written = true;
     NATIVE_DIAGNOSTIC(++stats.region_refreshes);
 #if !defined(NDEBUG)
