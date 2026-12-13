@@ -580,8 +580,12 @@ public:
         enum RequestKind : u32 {
             ListEnd = 1,  ///< after each list: the tick its publisher allotted, its commands
             HandOver = 2, ///< after an owner's own list end: bit 0 fed the GPU, bit 1 rotated retires
+            FeedPoint = 3, ///< FEAT-SGT-079 (S4): the main ring's owner ended a long list (ChunkFlushCheck)
             KindCount = 8,
         };
+        /// FEAT-SGT-079 (S4): the owner whose thread records the main ring (it alone records
+        /// commands into the primary between lists, so only after its own list may it be cut).
+        static constexpr u32 MainOwner = 0;
         struct Requests {
             std::unique_ptr<Request[]> table;
             std::atomic<u64> head{0}; ///< written (the owner's thread, under the renderer's order lock)
@@ -631,6 +635,30 @@ public:
             signal = s.signal[at & (StampSize - 1)].load(std::memory_order_relaxed);
             return true;
         }
+        /// FEAT-SGT-079 (SHADGT_RECORDER_B_DOWNSTREAM=4, S4): the GPU feed made here. At the main
+        /// ring's owner's hand-over (or feed point) record, met in the run it was written in, the
+        /// command thread decides from the commands of the lists run since its last submit and
+        /// from what it submitted itself, and submits the primary so far with no tick (a split:
+        /// Scheduler::SplitSubmit). The recorder makes no submit there. Set once, before the
+        /// first run.
+        bool ct_feeds = false;
+        u64 unfed_commands = 0, unfed_oldest_ns = 0;  ///< command thread: since its last submit
+        u64 last_submit_ns = 0, prev_interval_ns = 0; ///< command thread
+        std::atomic<u64> feeds_made{0}, recorder_would{0}, feed_points{0};
+        /// Feeds the rule wanted and not made: arena binds queued and not bound yet; the record
+        /// met in another run than it was written in (the main ring may have moved on).
+        std::atomic<u64> refused_binds{0}, refused_run{0}, not_idle{0}, not_enough{0};
+        /// Waits for work to be fed: the longest (from the oldest unsubmitted list's end record),
+        /// those longer than the interval between the two submits before; work the command
+        /// thread left unsubmitted when it ran out of commands with the GPU idle.
+        std::atomic<u64> unfed_max_ns{0}, unfed_long{0}, stranded{0};
+        /// Checks (0): a work tick handed out on the command thread, two submits handing out
+        /// ticks at once, a submit with no room for the wait on the last split.
+        std::atomic<u64> ct_ticks{0}, two_threads{0}, split_wait_full{0};
+        std::atomic<u64> ct_feed_ns{0};
+        /// Submits by cause: 0 split here, 1 plain flush, 2 with semaphores or a fence (present,
+        /// labels), 3 finish, 4 a wait for a tick not submitted yet.
+        std::array<std::atomic<u64>, 5> submits{};
         std::array<u64, Owners> ct_spliced{}; ///< command thread: commands of each owner's lists, in job order
         std::vector<u64> pending_ticks;  ///< command thread: ticks allotted to the lists run since the last submit
         std::atomic<u64> tick_same{0}, tick_later{0}, tick_earlier{0};
@@ -669,7 +697,13 @@ public:
     void ReplayMerged(MergeFollow& m, u64 run);
     /// FEAT-SGT-079 (S2): the command thread does a request at its place.
     void RunRequest(MergeFollow& m, u32 owner, const MergeFollow::Request& request, u64 list_tail,
-                    u64 run_opened_ns);
+                    u64 run_opened_ns, u64 run);
+    /// FEAT-SGT-079 (S4): before the first run. The command thread's own timeline for its
+    /// splits, and where the arena binds say whether any is queued and the last one's value.
+    void EnableCommandThreadFeeds(MergeFollow& m, const std::atomic<bool>* arena_queued,
+                                  const std::atomic<u64>* arena_value, vk::Semaphore arena_semaphore);
+    /// FEAT-SGT-079 (S4): the GPU has done everything the command thread submitted (any thread).
+    bool SubmittedWorkDone();
     /// FEAT-SGT-079: called before a thread waits for the command thread to catch up: a run of
     /// ordered chunks ends first, or the command thread would go on waiting for the next chunk.
     std::function<void()> before_command_thread_wait;
@@ -760,6 +794,11 @@ private:
     void OpenSession();
     void CloseSession();
     void SubmitSessions(SubmitInfo& info, u64 signal_value);
+    void QueueSessions(SubmitInfo& info, bool texture_manager);
+    /// FEAT-SGT-079 (S4): the command thread submits the sessions so far with no work tick and
+    /// opens a new one. false: not made (counted).
+    bool SplitSubmit(MergeFollow& m);
+    void NoteFed(MergeFollow& m, u64 now_ns);
     vk::CommandBuffer OpenUploadCommandBuffer();
 
     void CommandThread(std::stop_token stoken);
@@ -790,6 +829,14 @@ private:
     std::unique_ptr<CommandRing> ring;
     std::jthread command_thread;
     std::atomic<u64> submitted_tick{};
+    // FEAT-SGT-079 (S4): the command thread's splits (their own timeline), and arena binds.
+    std::unique_ptr<Semaphore> feed_semaphore;
+    std::atomic<u64> feed_last{0};
+    bool feed_wait_due = false; ///< command thread: the next submit waits for the last split
+    const std::atomic<bool>* arena_queued = nullptr;
+    const std::atomic<u64>* arena_value = nullptr;
+    vk::Semaphore arena_semaphore{};
+    std::atomic<u32> submitting{0};
     std::atomic<u64> replayed_commands{};
     std::atomic<u64> replay_busy_ns{};
 #ifndef NDEBUG

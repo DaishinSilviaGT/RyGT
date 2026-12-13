@@ -2543,6 +2543,11 @@ private:
     bool Downstream() const;
     /// 1: slice 1; 2: with the request carrier (S2) and the list-tick shadow (FEAT-SGT-079).
     static int DownstreamLevel();
+    /// FEAT-SGT-079 (SHADGT_RECORDER_B_DOWNSTREAM=4, S4): as S3, and the command thread makes
+    /// the GPU feed (not on Intel: its lists are the scheduler's own command buffer).
+    bool S4() const;
+    bool CommandThreadFeeds(); ///< S4 is in force and this is the main ring's owner's thread
+    void FeedPointAfterSplice(bool long_list);
     /// FEAT-SGT-079 (S2, under order_mutex): a request into `context`'s own queue, after the lists
     /// that context published so far and before its next; `key` the job it goes with.
     void PushRequestLocked(u32 context, u32 kind, const std::array<u64, 3>& words, u64 key);
@@ -2554,6 +2559,9 @@ private:
     static int ThreadOwner();
     RecordContext* OwnContext(u32 owner) {
         return owner == 0 ? &main_record_context : owner == 1 ? b_record_context.get() : nullptr;
+    }
+    const RecordContext* OwnContext(u32 owner) const {
+        return const_cast<NativeRenderer*>(this)->OwnContext(owner);
     }
     /// The calling thread's own list ends and is published (false: HUD lists hold it back).
     bool EndOwnList(u32 place);
@@ -2798,7 +2806,7 @@ private:
     /// FEAT-SGT-079: SHADGT_RECORDER_B_DOWNSTREAM=1 set at all (keeps the off path inline).
     static inline const bool downstream_env = [] {
         const char* env = std::getenv("SHADGT_RECORDER_B_DOWNSTREAM");
-        return env && (env[0] == '1' || env[0] == '2' || env[0] == '3');
+        return env && env[0] >= '1' && env[0] <= '4';
     }();
     RecordContext& Ctx() {
         RecordContext* mine = t_ctx;

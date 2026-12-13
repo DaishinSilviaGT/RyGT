@@ -4235,6 +4235,7 @@ void BufferCache::SubmitPendingArenaBinds(Vulkan::SubmitInfo& info) {
     }
     std::scoped_lock buffer_lock{mutex}; // PERF-067
     if (pending_binds.empty()) {
+        arena_binds_queued.store(false, std::memory_order_release); // FEAT-SGT-079 (S4)
         return;
     }
 
@@ -4276,6 +4277,9 @@ void BufferCache::SubmitPendingArenaBinds(Vulkan::SubmitInfo& info) {
     ASSERT_MSG(submit_result != vk::Result::eErrorDeviceLost, "Device lost during submit");
 
     pending_binds.clear();
+    // FEAT-SGT-079 (S4): bound; the value first, so a reader that sees none queued waits for it.
+    arena_bound_value.store(signal_tick, std::memory_order_relaxed);
+    arena_binds_queued.store(false, std::memory_order_release);
 }
 
 } // namespace VideoCore

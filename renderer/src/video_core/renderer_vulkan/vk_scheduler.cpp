@@ -40,6 +40,17 @@ Scheduler::ListKeyScope::~ListKeyScope() {
     t_list_key = saved;
 }
 
+// FEAT-SGT-079 (S4): the command thread, and why a producer submits (MergeFollow::submits).
+namespace {
+thread_local bool t_command_thread = false;
+thread_local u32 t_submit_cause = 0; // 0: from the submit info
+u64 NowNs() noexcept {
+    return u64(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                   std::chrono::steady_clock::now().time_since_epoch())
+                   .count());
+}
+} // namespace
+
 std::mutex Scheduler::submit_mutex;
 
 #ifndef NDEBUG
@@ -210,7 +221,7 @@ void Scheduler::ReplayOrdered(OrderedChunk* table, u64 mask, u64 from, std::atom
 }
 
 void Scheduler::RunRequest(MergeFollow& m, u32 owner, const MergeFollow::Request& request, u64 list_tail,
-                           u64 run_start_ns) {
+                           u64 run_start_ns, u64 run) {
     using Follow = MergeFollow;
     const u64 now_ns = u64(std::chrono::duration_cast<std::chrono::nanoseconds>(
                                std::chrono::steady_clock::now().time_since_epoch())
@@ -239,12 +250,44 @@ void Scheduler::RunRequest(MergeFollow& m, u32 owner, const MergeFollow::Request
     case Follow::ListEnd:
         m.ct_spliced[owner] += request.words[1];
         m.pending_ticks.push_back(request.words[0]);
+        if (m.ct_feeds && request.words[1] != 0) { // FEAT-SGT-079 (S4): run, not yet submitted
+            m.unfed_commands += request.words[1];
+            if (m.unfed_oldest_ns == 0) m.unfed_oldest_ns = request.written_ns;
+        }
         break;
+    case Follow::FeedPoint:
     case Follow::HandOver:
-        m.handovers.fetch_add(1, std::memory_order_relaxed);
-        if (request.words[0] & 1) m.handover_feeds.fetch_add(1, std::memory_order_relaxed);
-        if (request.words[0] & 2) m.handover_rotations.fetch_add(1, std::memory_order_relaxed);
-        if (back || past) m.handover_moved.fetch_add(1, std::memory_order_relaxed);
+        if (request.kind == Follow::FeedPoint) {
+            m.feed_points.fetch_add(1, std::memory_order_relaxed);
+        } else {
+            m.handovers.fetch_add(1, std::memory_order_relaxed);
+            if (request.words[0] & 1) m.handover_feeds.fetch_add(1, std::memory_order_relaxed);
+            if (request.words[0] & 2) m.handover_rotations.fetch_add(1, std::memory_order_relaxed);
+            if (back || past) m.handover_moved.fetch_add(1, std::memory_order_relaxed);
+        }
+        if ((request.words[0] & 64) != 0) {
+            // FEAT-SGT-079 (S4): the feed is made here. Only after the main ring's owner's list:
+            // its thread ended rendering on the main ring before publishing it, and resets its
+            // own idea of the primary's state after writing this record, so a cut here is as a
+            // submit at its thread's place would be. Only in the run the record was written in
+            // (words[2]: that run + 1): else the main ring's owner recorded more since.
+            // Bit 0: the recorder's old rule would have fed; bit 7: a list long enough to submit
+            // whatever the GPU does (ChunkFlushCheck).
+            if (request.words[0] & 1) m.recorder_would.fetch_add(1, std::memory_order_relaxed);
+            if (owner == Follow::MainOwner && m.unfed_commands != 0) {
+                const bool forced = (request.words[0] & 128) != 0;
+                if (!forced && m.unfed_commands < m.feed_min) {
+                    m.not_enough.fetch_add(1, std::memory_order_relaxed);
+                } else if (!forced && !SubmittedWorkDone()) {
+                    m.not_idle.fetch_add(1, std::memory_order_relaxed);
+                } else if (request.words[2] != run + 1) {
+                    m.refused_run.fetch_add(1, std::memory_order_relaxed);
+                } else {
+                    SplitSubmit(m);
+                }
+            }
+            break;
+        }
         if ((request.words[0] & 32) != 0 && m.feed_min != 0) {
             // FEAT-SGT-079 (S3): the feed decided here, in job order, from the commands each
             // owner's hand-overs carried since the last feed (bit 3: the recorder found as many;
@@ -387,7 +430,7 @@ void Scheduler::ReplayMerged(MergeFollow& m, u64 run) {
                     }
                 }
                 if (run_it) {
-                    RunRequest(m, o, r, tail[o], stop.opened_ns.load(std::memory_order_relaxed));
+                    RunRequest(m, o, r, tail[o], stop.opened_ns.load(std::memory_order_relaxed), run);
                     m.requests[o].tail.store(rq_tail[o] + 1, std::memory_order_release);
                     spins = 0;
                     req_waiting = false;
@@ -612,6 +655,8 @@ void Scheduler::CommandThread(std::stop_token stoken) {
     Common::SetCurrentThreadName("shadGT:VkCommands");
     Common::PreferPerformanceCores(); // PERF-088
     Common::ClaimRendererCore(Common::RendererCore::VulkanCommands); // PERF-SGT-301
+    t_command_thread = true; // FEAT-SGT-079 (S4)
+    u64 stranded_at = 0;
     auto& commands = *ring;
     u64 position = commands.Replayed();
 #ifndef NDEBUG
@@ -640,6 +685,13 @@ void Scheduler::CommandThread(std::stop_token stoken) {
                 window_start = now;
             }
 #endif
+            if (MergeFollow* m = follow_requests; m && m->ct_feeds && m->unfed_commands != 0 &&
+                                                  m->unfed_oldest_ns != stranded_at && SubmittedWorkDone()) {
+                // FEAT-SGT-079 (S4): out of commands with run lists unsubmitted and the GPU idle
+                // (once per such stretch of lists).
+                stranded_at = m->unfed_oldest_ns;
+                m->stranded.fetch_add(1, std::memory_order_relaxed);
+            }
             commands.WaitForWork(position, stoken);
             continue;
         }
@@ -811,7 +863,9 @@ void Scheduler::Finish(std::source_location loc) {
     // When finishing, we need to wait for the submission to have executed on the device.
     const u64 presubmit_tick = CurrentTick();
     SubmitInfo info{};
+    t_submit_cause = 3; // FEAT-SGT-079 (S4, count)
     SubmitExecution(info);
+    t_submit_cause = 0;
     Wait(presubmit_tick, loc);
 }
 
@@ -819,7 +873,9 @@ void Scheduler::Wait(u64 tick, std::source_location loc) {
     if (tick >= work_semaphore.CurrentTick()) {
         // Make sure we are not waiting for the current tick without signalling
         SubmitInfo info{};
+        t_submit_cause = 4; // FEAT-SGT-079 (S4, count)
         Flush(info);
+        t_submit_cause = 0;
     }
     if (work_semaphore.IsFree(tick)) {
         return;
@@ -930,6 +986,22 @@ u64 Scheduler::SubmitExecution(SubmitInfo& info) {
     if (submit_watch) [[unlikely]] {
         submit_watch(); // FEAT-SGT-079 (count only)
     }
+    MergeFollow* const feeds = follow_requests && follow_requests->ct_feeds ? follow_requests : nullptr;
+    if (feeds) [[unlikely]] {
+        // FEAT-SGT-079 (S4, checks and counts): work ticks are handed out by submitting threads
+        // only, one at a time; the command thread's feeds hand out none.
+        if (t_command_thread) feeds->ct_ticks.fetch_add(1, std::memory_order_relaxed);
+        if (submitting.fetch_add(1, std::memory_order_acq_rel) != 0) {
+            feeds->two_threads.fetch_add(1, std::memory_order_relaxed);
+        }
+        const u32 cause = t_submit_cause != 0 ? t_submit_cause
+                          : info.num_wait_semas != 0 || info.num_signal_semas != 0 || info.fence ? 2
+                                                                                                  : 1;
+        feeds->submits[cause].fetch_add(1, std::memory_order_relaxed);
+    }
+    SCOPE_EXIT {
+        if (feeds) submitting.fetch_sub(1, std::memory_order_acq_rel);
+    };
     const u64 signal_value = work_semaphore.NextTick();
     const ScopedSubmitSignal submit_signal_scope{signal_value};
 
@@ -1012,6 +1084,27 @@ void Scheduler::SubmitSessions(SubmitInfo& info, u64 signal_value) {
                     .count()),
             std::memory_order_relaxed);
     }
+    if (MergeFollow* m = follow_requests; m && m->ct_feeds) {
+        // FEAT-SGT-079 (S4): this submit's work ticks also mean the splits before it are done.
+        if (feed_wait_due) {
+            if (info.num_wait_semas < info.wait_semas.size()) {
+                info.AddWait(feed_semaphore->Handle(), feed_last.load(std::memory_order_relaxed));
+            } else {
+                m->split_wait_full.fetch_add(1, std::memory_order_relaxed);
+            }
+            feed_wait_due = false;
+        }
+        NoteFed(*m, NowNs());
+    }
+    QueueSessions(info, true);
+    work_semaphore.Refresh();
+    if (ring) {
+        submitted_tick.store(signal_value, std::memory_order_release);
+        submitted_tick.notify_all();
+    }
+}
+
+void Scheduler::QueueSessions(SubmitInfo& info, bool texture_manager) {
     boost::container::small_vector<vk::CommandBuffer, 4> cmd_buffers;
     for (const auto& session : sessions) {
         if (session.upload) {
@@ -1047,19 +1140,91 @@ void Scheduler::SubmitSessions(SubmitInfo& info, u64 signal_value) {
 
     {
         std::scoped_lock lk{submit_mutex};
-        ImGui::Core::TextureManager::Submit();
+        if (texture_manager) ImGui::Core::TextureManager::Submit();
         auto submit_result = instance.GetGraphicsQueue().submit(submit_info, info.fence);
         if (submit_result == vk::Result::eErrorDeviceLost) {
             instance.LogDeviceFault(); // DIAG-206
         }
         ASSERT_MSG(submit_result != vk::Result::eErrorDeviceLost, "Device lost during submit");
     }
+}
 
-    work_semaphore.Refresh();
-    if (ring) {
-        submitted_tick.store(signal_value, std::memory_order_release);
-        submitted_tick.notify_all();
+void Scheduler::EnableCommandThreadFeeds(MergeFollow& m, const std::atomic<bool>* queued,
+                                         const std::atomic<u64>* value, vk::Semaphore semaphore) {
+    // FEAT-SGT-079 (S4): before the first run (the recorder that records the main ring).
+    if (!feed_semaphore) feed_semaphore = std::make_unique<Semaphore>(instance);
+    arena_queued = queued;
+    arena_value = value;
+    arena_semaphore = semaphore;
+    m.ct_feeds = true;
+}
+
+bool Scheduler::SubmittedWorkDone() {
+    // FEAT-SGT-079 (S4): what the command thread submitted, not the ticks handed out (those of
+    // submits still in the ring are not submitted, so never done: the recorder's old rule read
+    // those). A real submit waits for the splits before it, so its tick covers them.
+    const u64 real = submitted_tick.load(std::memory_order_acquire);
+    if (real != 0 && !IsFree(real)) {
+        return false;
     }
+    const u64 fed = feed_last.load(std::memory_order_acquire);
+    if (fed == 0 || !feed_semaphore || feed_semaphore->IsFree(fed)) {
+        return true;
+    }
+    feed_semaphore->Refresh();
+    return feed_semaphore->IsFree(fed);
+}
+
+void Scheduler::NoteFed(MergeFollow& m, u64 now_ns) {
+    // FEAT-SGT-079 (S4): a submit on this thread carries every list run so far.
+    if (m.unfed_oldest_ns != 0) {
+        const u64 waited = now_ns > m.unfed_oldest_ns ? now_ns - m.unfed_oldest_ns : 0;
+        if (waited > m.unfed_max_ns.load(std::memory_order_relaxed)) {
+            m.unfed_max_ns.store(waited, std::memory_order_relaxed); // this thread only
+        }
+        if (m.prev_interval_ns != 0 && waited > m.prev_interval_ns) {
+            m.unfed_long.fetch_add(1, std::memory_order_relaxed);
+        }
+    }
+    if (m.last_submit_ns != 0) m.prev_interval_ns = now_ns - m.last_submit_ns;
+    m.last_submit_ns = now_ns;
+    m.unfed_commands = 0;
+    m.unfed_oldest_ns = 0;
+}
+
+bool Scheduler::SplitSubmit(MergeFollow& m) {
+    // FEAT-SGT-079 (S4, the command thread, between lists in a run): the primary so far goes to
+    // the queue now, as one more batch in submission order, with no work tick: every tick and
+    // list stamp stays with the real submits, the next of which waits for this one. The
+    // stream of commands is cut, not reordered: barriers recorded later still order against
+    // this work (submission order), barriers not recorded yet stay with the recorder that
+    // holds them, and the upload buffer of the next session runs after this one.
+    // Arena pages bound only at the recorder's next submit may be used by what is cut here:
+    // not while any is queued; else after the last bind.
+    if (arena_queued && arena_queued->load(std::memory_order_acquire)) {
+        m.refused_binds.fetch_add(1, std::memory_order_relaxed);
+        return false;
+    }
+    const u64 from = NowNs();
+    SubmitInfo info{};
+    if (arena_value) {
+        if (const u64 bound = arena_value->load(std::memory_order_acquire); bound != 0) {
+            info.AddWait(arena_semaphore, bound);
+        }
+    }
+    const u64 value = feed_last.load(std::memory_order_relaxed) + 1;
+    info.AddSignal(feed_semaphore->Handle(), value);
+    CloseSession();
+    QueueSessions(info, false); // and forgets them
+    OpenSession();
+    feed_last.store(value, std::memory_order_release);
+    feed_wait_due = true;
+    m.feeds_made.fetch_add(1, std::memory_order_relaxed);
+    m.submits[0].fetch_add(1, std::memory_order_relaxed);
+    const u64 now = NowNs();
+    NoteFed(m, now);
+    m.ct_feed_ns.fetch_add(now - from, std::memory_order_relaxed);
+    return true;
 }
 
 #ifndef NDEBUG

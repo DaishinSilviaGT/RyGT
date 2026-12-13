@@ -175,7 +175,7 @@ bool NativeRenderer::DownstreamWanted() {
                           : SnapshotLease::Requested()             ? "snapshot leases off"
                                                                    : nullptr;
         if (why) {
-            LOG_WARNING(Render_Vulkan, "FEAT-SGT-079: SHADGT_RECORDER_B_DOWNSTREAM (1-3) is off: it needs {}", why);
+            LOG_WARNING(Render_Vulkan, "FEAT-SGT-079: SHADGT_RECORDER_B_DOWNSTREAM (1-4) is off: it needs {}", why);
             return false;
         }
         LOG_WARNING(Render_Vulkan, "FEAT-SGT-079: downstream ordering (test): each recorder records into and "
@@ -189,9 +189,13 @@ bool NativeRenderer::DownstreamWanted() {
 int NativeRenderer::DownstreamLevel() {
     static const int level = [] {
         const char* env = std::getenv("SHADGT_RECORDER_B_DOWNSTREAM");
-        return env && env[0] >= '1' && env[0] <= '3' ? env[0] - '0' : 0; // FEAT-SGT-079: 3 = S3
+        return env && env[0] >= '1' && env[0] <= '4' ? env[0] - '0' : 0; // FEAT-SGT-079: 3 = S3, 4 = S4
     }();
     return level;
+}
+
+bool NativeRenderer::S4() const {
+    return DownstreamLevel() >= 4 && S3() && !r.instance.IsIntel(); // FEAT-SGT-079
 }
 
 void NativeRenderer::PushRequest(u32 kind, const std::array<u64, 3>& words) {
@@ -210,7 +214,7 @@ bool NativeRenderer::Downstream() const {
         return true;
     }
     static const bool logged = [] {
-        LOG_WARNING(Render_Vulkan, "FEAT-SGT-079: SHADGT_RECORDER_B_DOWNSTREAM (1-3) is off: SHADGT_RECORDER_B_QUEUE=1 "
+        LOG_WARNING(Render_Vulkan, "FEAT-SGT-079: SHADGT_RECORDER_B_DOWNSTREAM (1-4) is off: SHADGT_RECORDER_B_QUEUE=1 "
                                    "is not in force");
         return true;
     }();
@@ -331,15 +335,29 @@ bool NativeRenderer::EndOwnList(u32 place) {
     }
     // FEAT-SGT-079 (S3): what one list gives up waits for list marks, not rotations.
     const bool rotate = retires_held && !s3;
+    // FEAT-SGT-079 (S4): the command thread feeds; the rule above is kept as its shadow.
+    const bool ct_feeds = merge_follow.ct_feeds && DownstreamLevel() >= 4;
     if (DownstreamLevel() >= 2) {
         // FEAT-SGT-079 (S2): what this end does, for the command thread to meet in job order after
         // the list; written before the feed's submit closes the run, so it is in the list's run.
         // The feed is still made here (see the design note); with S3 the command thread decides
-        // it again from what these records carry, compared only.
+        // it again from what these records carry, compared only; with S4 it makes it.
         std::scoped_lock lock{order_mutex};
         u64 bits = u64(feed) | (u64(rotate) << 1) | (u64(out_of_place) << 2);
         if (s3) bits |= (u64(enough) << 3) | (u64(idle) << 4) | (u64{1} << 5);
+        if (ct_feeds) bits |= u64{64};
         PushRequestLocked(me, Scheduler::MergeFollow::HandOver, {bits, s3 ? list_commands : 0, 0}, list_last);
+    }
+    if (ct_feeds) {
+        if (me == Scheduler::MergeFollow::MainOwner) {
+            // The command thread may cut the primary right after this record: what this thread
+            // records on the main ring from here sets its state again (as after a submit).
+            r.scheduler.GetDynamicState().Invalidate();
+        }
+        if (feed) { // the shadow's own books, as if it had fed
+            for (u32 o = 0; o < owners; ++o) d.fed_through[o].store(now[o], std::memory_order_relaxed);
+        }
+        feed = false;
     }
     if (feed) {
         GateNote(GateSite::Submit);
@@ -461,6 +479,24 @@ void NativeRenderer::ReportRequests() {
                 take(f.keyed_later), take(f.keyed_earlier), take(f.keyed_timeouts), take(f.recorder_feeds), take(f.ct_would_feed),
                 take(f.feed_threshold_differs), take(f.feed_idle_differs), take(f.ct_request_ns) / 1000,
                 take(f.ct_stamp_ns) / 1000, take(f.req_parked), take(f.req_parked_max_ns) / 1000, in_queue);
+    if (!f.ct_feeds) {
+        return;
+    }
+    // FEAT-SGT-079 (S4): the GPU feed made by the command thread.
+    LOG_WARNING(Render_Vulkan,
+                "FEAT-SGT-079 downstream S4 in 10 s: feeds made by the command thread {} (feed points from "
+                "long lists {}); the recorder's old rule would have fed {}; wanted and not made: arena binds "
+                "queued {}, record met outside its run {}; not made: GPU busy by what it submitted {}, too few "
+                "commands {} | longest wait to be fed {} us, waits longer than the submit interval before {}, "
+                "times it ran out of commands with work unsubmitted and the GPU idle {} | submits: split here "
+                "{}, flushes {}, with semaphores or a fence {}, finishes {}, waits for an unsubmitted tick {} | "
+                "checks (must be 0): work ticks handed out on the command thread {}, two submits at once {}, "
+                "submits with no room to wait for the last split {} | command thread on feeds {} us",
+                take(f.feeds_made), take(f.feed_points), take(f.recorder_would), take(f.refused_binds),
+                take(f.refused_run), take(f.not_idle), take(f.not_enough), take(f.unfed_max_ns) / 1000,
+                take(f.unfed_long), take(f.stranded), take(f.submits[0]), take(f.submits[1]), take(f.submits[2]),
+                take(f.submits[3]), take(f.submits[4]), take(f.ct_ticks), take(f.two_threads),
+                take(f.split_wait_full), take(f.ct_feed_ns) / 1000);
 }
 
 void NativeRenderer::ChunkGateClose(bool next_on) {

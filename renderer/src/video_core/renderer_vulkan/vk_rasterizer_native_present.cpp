@@ -138,8 +138,8 @@ bool NativeRenderer::MarkFree(u64 mark, u64 done) {
 }
 
 bool NativeRenderer::StreamSlot(const Stream& s, u32& owner, u32& slot) const {
-    for (u32 o = 0; o < MarkOwners; ++o) {
-        const RecordContext* c = o == 0 ? &main_record_context : o == 1 ? b_record_context.get() : nullptr;
+    for (u32 o = 0; o < MarkOwners; ++o) { // FEAT-SGT-079: each owner's context by its index
+        const RecordContext* c = OwnContext(o);
         if (!c) continue;
         const Stream* streams[MarkStreams] = {&c->stream, &c->hud_stream, &c->hud_black_stream};
         for (u32 i = 0; i < MarkStreams; ++i) {
@@ -675,6 +675,15 @@ void NativeRenderer::PrepareOrderLocked() {
                                            "use them, list ends for the submit that carried the list; the "
                                            "command thread resolves both from its submits");
             }
+            if (S4() && f.feed_min != 0) {
+                // FEAT-SGT-079 (S4): the command thread makes the GPU feed.
+                r.scheduler.EnableCommandThreadFeeds(f, r.buffer_cache.ArenaBindsQueued(),
+                                                     r.buffer_cache.ArenaBoundValue(),
+                                                     r.buffer_cache.ArenaSemaphore());
+                LOG_WARNING(Render_Vulkan, "FEAT-SGT-079: S4: the command thread feeds the GPU, at the first "
+                                           "owner's hand-overs, from what it submitted itself; no recorder "
+                                           "submits there");
+            }
             // FEAT-SGT-079 (SHADGT_RECORDER_B_FOLLOW=1): set before the first run is recorded.
             if (const char* env = std::getenv("SHADGT_RECORDER_B_FOLLOW"); env && env[0] == '1') {
                 f.strict = true;
@@ -759,6 +768,10 @@ void NativeRenderer::PushRequestLocked(u32 context, u32 kind, const std::array<u
     request.anchor = f.queue[context].head.load(std::memory_order_relaxed);
     request.kind = kind;
     request.words = words;
+    if ((kind == Follow::HandOver || kind == Follow::FeedPoint) && (words[0] & 64) != 0) {
+        // FEAT-SGT-079 (S4): the run it is written in (+ 1; 0: none open), for the command thread.
+        request.words[2] = order_run_open ? merge_run + 1 : 0;
+    }
     request.written_ns = u64(std::chrono::duration_cast<std::chrono::nanoseconds>(
                                  std::chrono::steady_clock::now().time_since_epoch())
                                  .count());

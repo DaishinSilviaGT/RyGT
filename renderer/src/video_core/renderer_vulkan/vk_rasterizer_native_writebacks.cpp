@@ -860,6 +860,10 @@ void NativeRenderer::ChunkFlushCheck() {
             second_flushes_left.fetch_add(1, std::memory_order_relaxed);
             return;
         }
+        if (CommandThreadFeeds()) {
+            FeedPointAfterSplice(true); // FEAT-SGT-079 (S4)
+            return;
+        }
         Splice();
         GateNote(GateSite::Submit); // FEAT-SGT-079
         r.scheduler.Flush();
@@ -884,16 +888,37 @@ void NativeRenderer::ChunkFlushCheck() {
         return;
     }
     const u64 tick = r.scheduler.CurrentTick();
-    if (tick > 1 && r.scheduler.IsFree(tick - 1)) {
+    // FEAT-SGT-079 (S4): feeds hand out no ticks, so "the last tick handed out is done" would
+    // hold almost always: the GPU is idle when what the command thread submitted is done.
+    const bool feeds_downstream = CommandThreadFeeds();
+    if (feeds_downstream ? r.scheduler.SubmittedWorkDone() : tick > 1 && r.scheduler.IsFree(tick - 1)) {
         if (r.liverpool->SecondQueueOn() && SecondOwnerHere()) {
             // FEAT-SGT-079: left to the first owner's next hand-over, by the same rule.
             second_feeds_left.fetch_add(1, std::memory_order_relaxed);
+            return;
+        }
+        if (feeds_downstream) {
+            FeedPointAfterSplice(false);
             return;
         }
         Splice();
         GateNote(GateSite::Submit); // FEAT-SGT-079
         r.scheduler.Flush();
     }
+}
+
+bool NativeRenderer::CommandThreadFeeds() {
+    // FEAT-SGT-079 (S4): only the main ring's owner's thread asks (the second owner submits none).
+    return merge_follow.ct_feeds && DownstreamLevel() >= 4 && ContextIndex() == Scheduler::MergeFollow::MainOwner;
+}
+
+void NativeRenderer::FeedPointAfterSplice(bool long_list) {
+    // FEAT-SGT-079 (S4): the list ends here (its length or an idle GPU) and the command thread,
+    // meeting this record after it, submits it if its own rule says so: no submit here. As at a
+    // hand-over, the main ring's state is set again from here.
+    Splice();
+    PushRequest(Scheduler::MergeFollow::FeedPoint, {u64{64} | (u64(long_list) << 7), 0, 0});
+    r.scheduler.GetDynamicState().Invalidate();
 }
 
 void NativeRenderer::TrimIdleChunks() {
