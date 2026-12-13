@@ -114,11 +114,14 @@ class ComputePipeline;
 
 /// FEAT-SGT-079: SHADGT_RECORDER_B_DOWNSTREAM's level (0 off, 1-DownstreamTop). The one parse:
 /// every reader takes the level from here, so a new level cannot be half accepted.
-inline constexpr int DownstreamTop = 10;
+inline constexpr int DownstreamTop = 11;
 inline int DownstreamEnvLevel() {
     const char* env = std::getenv("SHADGT_RECORDER_B_DOWNSTREAM");
-    // FEAT-SGT-079 (S10): "10" (and no further digit) is level 10; the rest as before (one digit).
-    if (env && env[0] == '1' && env[1] == '0' && !(env[2] >= '0' && env[2] <= '9')) return 10;
+    // FEAT-SGT-079 (S10, S11): "10" and "11" (and no further digit) are levels 10 and 11; the rest
+    // as before (one digit: "12" to "19" stay level 1).
+    if (env && env[0] == '1' && (env[1] == '0' || env[1] == '1') && !(env[2] >= '0' && env[2] <= '9')) {
+        return 10 + (env[1] - '0');
+    }
     return env && env[0] >= '1' && env[0] <= '9' ? env[0] - '0' : 0;
 }
 
@@ -2710,6 +2713,18 @@ private:
     };
     void S10Read(VAddr begin, VAddr end);
     void ReportS10();
+    /// FEAT-SGT-079 (SHADGT_RECORDER_B_DOWNSTREAM=11, S11): as S10, and RegionOver on a recorder
+    /// thread in a job answers from that thread's view (the sequencer's snapshot + the logged
+    /// intents up to its job, with each extent's Region), not from the live index.
+    bool S11() const {
+        return DownstreamLevel() >= 11 && S10();
+    }
+    /// RegionOver from this thread's view (`found`); false: answer from the live index.
+    bool S11Over(VAddr address, u64 size, Region*& found);
+    void S11Build(u64 job);
+    /// The live map changed while S10 was not in force (no intent): every view stays off.
+    void S11Unpublished();
+    void ReportS11();
     enum S5Kind : u32 {
         S5UploadDone = 1, S5UploadUse, S5InitDone, S5InitUse, S5WbDeferred, S5WbPulled, S5WbCopied, S5Kinds
     };
@@ -3213,6 +3228,8 @@ private:
     static bool MapCountWanted();
     /// FEAT-SGT-079 (SHADGT_RECORDER_B_DOWNSTREAM=9, S9): the books are the sequencer's own there.
     const bool map_count = MapCountWanted() || DownstreamLevel() >= 9;
+    /// FEAT-SGT-079 (S11): RegionOver may answer from a recorder's view (checked first there).
+    const bool region_view = DownstreamLevel() >= 11;
     struct MapBooks;
     struct MapEvent;
     static MapBooks& Map();

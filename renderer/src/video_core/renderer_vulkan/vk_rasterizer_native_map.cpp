@@ -81,6 +81,9 @@ struct S10Intent {
     u64 seq = 0, job = 0;
     bool in_ring = false; ///< met as a marker in its owner's ring (else queued, met by seq)
     std::vector<std::pair<VAddr, VAddr>> removed, added;
+    /// FEAT-SGT-079 (S11): the Region of each added extent (carried, never dereferenced here).
+    bool s11 = false;
+    std::vector<void*> added_ptrs;
 };
 using S10Map = std::map<VAddr, VAddr>; ///< region extents by begin
 /// Takes an extent out: exactly (true), or whatever overlaps it (false: the map had other extents).
@@ -123,6 +126,30 @@ struct S10View {
 thread_local S10View t_s10_view;
 /// Intents published on this thread, handed to the sequencer once the index lock is released.
 thread_local std::vector<std::shared_ptr<S10Intent>> t_s10_pending;
+/// FEAT-SGT-079 (SHADGT_RECORDER_B_DOWNSTREAM=11, S11): a recorder thread's view as RegionOver
+/// reads it: flat sorted extents with their Region, rebuilt when the version changes or a lookup
+/// comes from a job below one in the log. A null Region: an extent a left-out (higher job's)
+/// intent took out, answered from the live index instead. Counts kept here, added to the books
+/// every 64 lookups and at each rebuild (no shared atomic per lookup).
+using S11Ptrs = std::map<VAddr, void*>;
+struct S11View {
+    u64 version = ~u64{0}, job = 0, max_job = 0;
+    bool filtered = false, off = false;
+    std::vector<VAddr> begins, ends;
+    std::vector<void*> ptrs;
+    u64 lookups = 0, outside = 0, stale = 0, filtered_lookups = 0, checks = 0, differs = 0, off_lookups = 0;
+};
+thread_local S11View t_s11_view;
+/// SHADGT_RECORDER_B_VIEW_CHECK=1 (with S11): every view lookup is checked against the live
+/// index, not one in 64.
+bool S11FullCheck() {
+    static const bool on = [] {
+        const char* env = std::getenv("SHADGT_RECORDER_B_VIEW_CHECK");
+        return env && env[0] == '1';
+    }();
+    return on;
+}
+constexpr u64 S11Sample = 64;
 } // namespace
 
 /// One change of the page books for the sequencer's shadow: met by the sequencer where a
@@ -248,6 +275,29 @@ struct NativeRenderer::MapBooks {
     Counter s10_removed{}, s10_added{}, s10_applied{}, s10_held_count{}, s10_out_of_order{};
     Counter s10_mismatch{}, s10_fallback{}, s10_reads{}, s10_read_differs{}, s10_wholes{};
     Counter s10_whole_differs{}, s10_log_over{}, s10_recorder_ns{}, s10_ns{}, s10_filtered{};
+    // FEAT-SGT-079 (S11): the Region of each extent in s10_map (sequencer only) and its snapshot
+    // (under s10_mutex, published with s10_snapshot). Counts: view lookups, lookups outside a job
+    // (live index), answered live for an extent a left-out intent took out (must be 0 in turn),
+    // lookups on a view that left out a higher job's intent (must be 0 in turn), sampled checks
+    // against the live index and differing (must be 0), views rebuilt, compared whole (extents
+    // and Regions) / differing (must be 0), left out a higher job's intent (must be 0 in turn),
+    // extents with no Region (must be 0); ns rebuilding views.
+    S11Ptrs s11_ptrs;
+    std::shared_ptr<const S11Ptrs> s11_ptr_snapshot = std::make_shared<const S11Ptrs>();
+    Counter s11_lookups{}, s11_outside{}, s11_stale{}, s11_filtered_lookups{}, s11_checks{};
+    Counter s11_differs{}, s11_builds{}, s11_wholes{}, s11_whole_differs{}, s11_filtered{};
+    Counter s11_no_ptr{}, s11_ns{}, s11_off_lookups{};
+    std::atomic<bool> s11_started{false}; ///< an intent was published at S11
+    std::atomic<bool> s11_poisoned{false}; ///< an intent went past the log's cap: views stay off
+    void S11Flush(S11View& v) {
+        if (v.lookups) Add(s11_lookups, std::exchange(v.lookups, 0));
+        if (v.outside) Add(s11_outside, std::exchange(v.outside, 0));
+        if (v.stale) Add(s11_stale, std::exchange(v.stale, 0));
+        if (v.filtered_lookups) Add(s11_filtered_lookups, std::exchange(v.filtered_lookups, 0));
+        if (v.checks) Add(s11_checks, std::exchange(v.checks, 0));
+        if (v.differs) Add(s11_differs, std::exchange(v.differs, 0));
+        if (v.off_lookups) Add(s11_off_lookups, std::exchange(v.off_lookups, 0));
+    }
 
     /// The extents an intent takes out are all in the sequencer's map.
     bool S10Ready(const S10Intent& in) const {
@@ -302,6 +352,12 @@ struct NativeRenderer::MapBooks {
         for (const auto& [b, e] : in->removed) matched &= S10Remove(s10_map, b, e);
         for (const auto& [b, e] : in->added) matched &= S10Add(s10_map, b, e);
         if (!matched) Add(s10_mismatch);
+        if (in->s11) { // FEAT-SGT-079 (S11): the Regions, as the extents
+            for (const auto& extent : in->removed) s11_ptrs.erase(extent.first);
+            for (size_t i = 0; i < in->added.size() && i < in->added_ptrs.size(); ++i) {
+                s11_ptrs[in->added[i].first] = in->added_ptrs[i];
+            }
+        }
         if (in->job != 0 && in->in_ring && !from_held) { // queued ones are met by seq
             if (in->job < s10_max_job) {
                 Add(s10_out_of_order);
@@ -312,9 +368,11 @@ struct NativeRenderer::MapBooks {
         Add(s10_applied);
         {
             auto snapshot = std::make_shared<const S10Map>(s10_map);
+            auto ptr_snapshot = in->s11 ? std::make_shared<const S11Ptrs>(s11_ptrs) : nullptr;
             std::scoped_lock lock{s10_mutex};
             s10_log.erase(in->seq);
             s10_snapshot = std::move(snapshot);
+            if (ptr_snapshot) s11_ptr_snapshot = std::move(ptr_snapshot); // FEAT-SGT-079 (S11)
             s10_version.fetch_add(1, std::memory_order_release);
         }
         Add(s10_ns, MapNs(from));
@@ -1152,6 +1210,16 @@ void NativeRenderer::S10Rebuilt() {
     const MapWriter w = MapBooks::Writer();
     in->job = w.job;
     in->seq = MapSeq();
+    const bool s11 = S11();
+    if (s11) { // FEAT-SGT-079 (S11): each extent put in, with its Region from the live index
+        in->s11 = true;
+        b.s11_started.store(true, std::memory_order_relaxed);
+        in->added_ptrs.reserve(in->added.size());
+        for (const auto& extent : in->added) {
+            const auto at = std::ranges::lower_bound(region_begins, extent.first) - region_begins.begin();
+            in->added_ptrs.push_back(size_t(at) < region_ptrs.size() ? region_ptrs[size_t(at)] : nullptr);
+        }
+    }
     for (const auto& extent : in->removed) {
         const auto made = b.s10_made_by.find(extent.first);
         if (in->job != 0 && made != b.s10_made_by.end() && made->second > in->job) {
@@ -1168,6 +1236,7 @@ void NativeRenderer::S10Rebuilt() {
         std::scoped_lock lock{b.s10_mutex};
         if (b.s10_log.size() >= (size_t{1} << 16)) {
             MapBooks::Add(b.s10_log_over);
+            b.s11_poisoned.store(true, std::memory_order_relaxed); // FEAT-SGT-079 (S11)
         } else {
             b.s10_log.emplace(in->seq, in);
         }
@@ -1177,6 +1246,10 @@ void NativeRenderer::S10Rebuilt() {
     // room); the view below (rebuilt, so compared whole with the live map) sees it in the log.
     t_s10_pending.push_back(std::move(in));
     MapBooks::Add(b.s10_recorder_ns, MapNs(from));
+    if (s11) { // FEAT-SGT-079 (S11): this thread's view, rebuilt now and compared whole
+        S11Build(t_ctx && !MapPipe::JobItem() ? MapPipe::JobNumber() : 0);
+        return;
+    }
     t_s10_view.version = ~u64{0};
     S10Read(0, 0);
 }
@@ -1201,6 +1274,9 @@ void NativeRenderer::S10Emit() {
 }
 
 void NativeRenderer::S10Read(VAddr begin, VAddr end) {
+    if (region_view) {
+        return; // FEAT-SGT-079 (S11): RegionOver reads the view and checks it (S11Over)
+    }
     const auto from = std::chrono::steady_clock::now();
     MapBooks& b = Map();
     const bool in_job = t_ctx && !MapPipe::JobItem();
@@ -1300,6 +1376,192 @@ void NativeRenderer::ReportS10() {
                 B::Take(b.s10_reads), B::Take(b.s10_read_differs), B::Take(b.s10_wholes),
                 B::Take(b.s10_whole_differs), B::Take(b.s10_filtered), B::Take(b.s10_log_over), log_now, held_now, map_now,
                 B::Take(b.s10_recorder_ns) / 1000, B::Take(b.s10_ns) / 1000);
+}
+
+// FEAT-SGT-079 (SHADGT_RECORDER_B_DOWNSTREAM=11, S11): RegionOver on a recorder thread in a job
+// answers from that thread's view: the sequencer's snapshot (extents and the Region of each) plus
+// the logged intents of jobs up to its own (and those with no job), as flat sorted arrays. Other
+// threads, and the other region readers (FirstRegion walks, regions.find, whole-map walks, the
+// writers), still read the live map. In turn the view and the live index agree: each rebuilt view
+// is compared whole with it (extents and Regions), and one lookup in 64 (every one with
+// SHADGT_RECORDER_B_VIEW_CHECK=1) is checked against it. A view never hands out the Region of an
+// extent the live map took out: one that a left-out (higher job's) intent took out is answered
+// from the live index (counted), so regions are still freed where they are taken out, as before.
+bool NativeRenderer::S11Over(VAddr address, u64 size, Region*& found) {
+    S11View& v = t_s11_view;
+    if (!t_ctx || MapPipe::JobItem() || MapPipe::JobNumber() == 0) {
+        if ((++v.outside & (S11Sample - 1)) == 0) Map().S11Flush(v);
+        return false;
+    }
+    const u64 job = MapPipe::JobNumber();
+    MapBooks& b = Map();
+    if (v.version != b.s10_version.load(std::memory_order_acquire) ||
+        (v.filtered ? job != v.job : job < v.max_job)) {
+        S11Build(job);
+    }
+    if (v.off) {
+        if ((++v.off_lookups & (S11Sample - 1)) == 0) b.S11Flush(v);
+        return false;
+    }
+    const size_t i = size_t(std::upper_bound(v.begins.begin(), v.begins.end(), address) - v.begins.begin());
+    size_t at = v.begins.size();
+    if (i != 0 && address < v.ends[i - 1]) {
+        at = i - 1;
+    } else if (i != v.begins.size() && v.begins[i] < address + size) {
+        at = i;
+    }
+    void* const hit = at != v.begins.size() ? v.ptrs[at] : nullptr;
+    const bool sample = (++v.lookups & (S11Sample - 1)) == 0;
+    if (at != v.begins.size() && !hit) {
+        ++v.stale; // taken out by an intent this view left out: the live index answers
+        if (sample) b.S11Flush(v);
+        return false;
+    }
+    if (v.filtered) ++v.filtered_lookups;
+    if (sample || S11FullCheck()) {
+        ++v.checks;
+        const size_t j = size_t(std::upper_bound(region_begins.begin(), region_begins.end(), address) -
+                                region_begins.begin());
+        Region* live = nullptr;
+        if (j != 0 && address < region_ends[j - 1]) {
+            live = region_ptrs[j - 1];
+        } else if (j != region_begins.size() && region_begins[j] < address + size) {
+            live = region_ptrs[j];
+        }
+        if (live != hit) {
+            ++v.differs;
+            v.off = true; // the live index answers until the next rebuild
+            static std::atomic<u32> logged{};
+            if (logged.fetch_add(1, std::memory_order_relaxed) < 8) { // the first few, a line each
+                LOG_WARNING(Render_Vulkan,
+                            "FEAT-SGT-079 S11: job {}'s view answers a lookup at {:#x}+{:#x} with a "
+                            "different region than the live index",
+                            job, address, size);
+            }
+        }
+        if (sample) b.S11Flush(v);
+    }
+    found = static_cast<Region*>(hit);
+    return true;
+}
+
+void NativeRenderer::S11Build(u64 job) {
+    const auto from = std::chrono::steady_clock::now();
+    MapBooks& b = Map();
+    S11View& v = t_s11_view;
+    b.S11Flush(v);
+    if (!S11()) {
+        v.off = true;
+        v.version = b.s10_version.load(std::memory_order_acquire);
+        return;
+    }
+    std::shared_ptr<const S10Map> snapshot;
+    std::shared_ptr<const S11Ptrs> ptr_snapshot;
+    std::vector<std::shared_ptr<const S10Intent>> log;
+    u64 version = 0;
+    {
+        std::scoped_lock lock{b.s10_mutex};
+        snapshot = b.s10_snapshot;
+        ptr_snapshot = b.s11_ptr_snapshot;
+        version = b.s10_version.load(std::memory_order_relaxed);
+        log.reserve(b.s10_log.size());
+        for (const auto& [seq, in] : b.s10_log) log.push_back(in);
+    }
+    S10Map map = *snapshot;
+    S11Ptrs ptrs = *ptr_snapshot;
+    std::vector<std::pair<VAddr, VAddr>> unseen; // extents a left-out intent took out
+    u64 max_job = 0;
+    bool all = true;
+    for (const auto& in : log) { // by seq: in turn, job order
+        max_job = std::max(max_job, in->job);
+        if (job != 0 && in->job != 0 && in->job > job) {
+            all = false; // a higher job's: not seen from here
+            unseen.insert(unseen.end(), in->removed.begin(), in->removed.end());
+            continue;
+        }
+        for (const auto& [lo, hi] : in->removed) {
+            S10Remove(map, lo, hi);
+            ptrs.erase(lo);
+        }
+        for (size_t i = 0; i < in->added.size(); ++i) {
+            S10Add(map, in->added[i].first, in->added[i].second);
+            ptrs[in->added[i].first] = i < in->added_ptrs.size() ? in->added_ptrs[i] : nullptr;
+        }
+    }
+    v.begins.clear();
+    v.ends.clear();
+    v.ptrs.clear();
+    v.begins.reserve(map.size());
+    v.ends.reserve(map.size());
+    v.ptrs.reserve(map.size());
+    u64 no_ptr = 0;
+    for (const auto& [lo, hi] : map) {
+        const auto p = ptrs.find(lo);
+        void* ptr = p != ptrs.end() ? p->second : nullptr;
+        if (!ptr) ++no_ptr;
+        for (const auto& [ulo, uhi] : unseen) {
+            if (ulo < hi && uhi > lo) ptr = nullptr; // freed when the live map took it out
+        }
+        v.begins.push_back(lo);
+        v.ends.push_back(hi);
+        v.ptrs.push_back(ptr);
+    }
+    v.version = version;
+    v.job = job;
+    v.max_job = max_job;
+    v.filtered = !all;
+    // An intent the log could not keep: the views may miss a change; the live index answers.
+    v.off = b.s11_poisoned.load(std::memory_order_relaxed);
+    MapBooks::Add(b.s11_builds);
+    if (no_ptr) MapBooks::Add(b.s11_no_ptr, no_ptr);
+    if (all) {
+        // Compared whole with the live index (extents and Regions): every lookup until the next
+        // change is covered, not only the sampled ones.
+        MapBooks::Add(b.s11_wholes);
+        bool same = v.begins == region_begins && v.ends == region_ends && v.ptrs.size() == region_ptrs.size();
+        for (size_t i = 0; same && i < v.ptrs.size(); ++i) same = v.ptrs[i] == region_ptrs[i];
+        if (!same) {
+            MapBooks::Add(b.s11_whole_differs);
+            v.off = true; // the live index answers until the next rebuild
+        }
+    } else {
+        MapBooks::Add(b.s11_filtered); // a higher job's intent left out (in turn: must be 0)
+    }
+    MapBooks::Add(b.s11_ns, MapNs(from));
+}
+
+void NativeRenderer::S11Unpublished() {
+    MapBooks& b = Map();
+    if (!b.s11_started.load(std::memory_order_relaxed)) {
+        return; // before the first intent: the first one puts in every extent there is
+    }
+    if (!b.s11_poisoned.exchange(true, std::memory_order_relaxed)) {
+        LOG_WARNING(Render_Vulkan, "FEAT-SGT-079 S11: the region map changed with S10 not in force; "
+                                   "region lookups use the live index from now on");
+    }
+    std::scoped_lock lock{b.s10_mutex};
+    b.s10_version.fetch_add(1, std::memory_order_release);
+}
+
+void NativeRenderer::ReportS11() {
+    MapBooks& b = Map();
+    using B = MapBooks;
+    b.S11Flush(t_s11_view);
+    LOG_WARNING(Render_Vulkan,
+                "FEAT-SGT-079 downstream S11 in 10 s (RegionOver on a recorder in a job reads its "
+                "view; counts added every 64 lookups): view lookups {}, outside a job (live index) {}, "
+                "view off (S11 not in force yet, or after a mismatch or a lost intent: live index) {}; "
+                "answered live for an extent with no usable region (a left-out intent took it out, or "
+                "none was carried) {} (must be 0 in turn), on a "
+                "view that left out a higher job's intent {} (must be 0 in turn); checked against the "
+                "live index {}{}, differs {} (must be 0); views rebuilt {}, compared whole (extents "
+                "and regions) {}, differs {} (must be 0), left out a higher job's intent {} (must be "
+                "0 in turn), extents with no region {} (must be 0); rebuilding {} us",
+                B::Take(b.s11_lookups), B::Take(b.s11_outside), B::Take(b.s11_off_lookups), B::Take(b.s11_stale),
+                B::Take(b.s11_filtered_lookups), B::Take(b.s11_checks),
+                S11FullCheck() ? " (every lookup)" : " (one in 64)", B::Take(b.s11_differs),
+                B::Take(b.s11_builds), B::Take(b.s11_wholes), B::Take(b.s11_whole_differs),
+                B::Take(b.s11_filtered), B::Take(b.s11_no_ptr), B::Take(b.s11_ns) / 1000);
 }
 
 void NativeRenderer::MapReadPages(MapBook book, VAddr begin, VAddr end, u8 use) {

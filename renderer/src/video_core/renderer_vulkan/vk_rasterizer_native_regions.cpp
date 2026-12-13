@@ -20,11 +20,18 @@ void NativeRenderer::RebuildRegionIndex() {
         region_ends.push_back(region.end);
         region_ptrs.push_back(&region);
     }
-    if (S10()) S10Rebuilt(); // FEAT-SGT-079 (S10): the change, as a job-stamped intent
+    if (S10()) {
+        S10Rebuilt(); // FEAT-SGT-079 (S10): the change, as a job-stamped intent
+    } else if (region_view) {
+        S11Unpublished(); // FEAT-SGT-079 (S11): a change with no intent: views stay off
+    }
 }
 
 NativeRenderer::Region* NativeRenderer::RegionOver(VAddr address, u64 size) {
     MapLookup(); // FEAT-SGT-079 (SHADGT_RECORDER_B_MAP=1)
+    if (region_view) [[unlikely]] { // FEAT-SGT-079 (S11): a recorder in a job reads its view
+        if (Region* found; S11Over(address, size, found)) return found;
+    }
     const size_t i = size_t(std::upper_bound(region_begins.begin(), region_begins.end(), address) -
                             region_begins.begin());
     if (i != 0 && address < region_ends[i - 1]) {
