@@ -380,6 +380,7 @@ void NativeRenderer::EvictImages() {
         }
     }
     ChurnFrame(); // FEAT-SGT-079 (SHADGT_RECORDER_B_CHURN=1): a frame counted; the 10 s lines
+    FlushCurrentFrame(); // PERF-GT7-262 (SHADGT_FLUSH_REGION_CURRENT): its checks and 10 s line
     // NAT-108: images not used for two seconds go (GT Sport's scratch pool holds render
     // targets of ever-changing sizes: the UI's blur panels, effects).
     constexpr u64 KeepFrames = 120;

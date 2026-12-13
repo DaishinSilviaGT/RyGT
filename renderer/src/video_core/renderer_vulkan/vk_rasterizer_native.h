@@ -28,6 +28,7 @@
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <set>
 #include <shared_mutex>
 #include <source_location>
 #include <span>
@@ -786,6 +787,10 @@ private:
             u64 bits{};
         };
         std::array<DownloadPageGroup, 4> recent_downloads{};
+        /// PERF-GT7-262 (SHADGT_FLUSH_REGION_CURRENT): some of its pages may be in
+        /// flush_current_pages (a use looks at them even with nothing dirty). Set and cleared
+        /// under region_dirty_mutex; read with no lock.
+        DirtyFlag flush_current_any;
 
         void MarkDownloadPage(VAddr page, bool deduplicate) {
             if (deduplicate) {
@@ -835,6 +840,26 @@ private:
     std::unordered_map<VAddr, DiagRegionRefresh> diag_region_refresh; ///< recorder, by begin
     std::unordered_map<VAddr, u64> fault_chunks; ///< under region_dirty_mutex
     std::unordered_map<VAddr, std::vector<std::pair<VAddr, VAddr>>> downloaded_ranges;
+    /// PERF-GT7-262 (SHADGT_FLUSH_REGION_CURRENT=1; 2 = on and off in turns every 10 s): whole
+    /// region pages a write-back flush copied into the region GPU-side (the picture's region copy
+    /// in the same list covers the page) and so did not mark. The page's mark (dirty page and
+    /// whole-page download) is held here instead (under region_dirty_mutex): a use that takes
+    /// nothing there drops it (the region holds what the take would copy in, from the same
+    /// bytes, and the take would have consumed the download); a take of the page (the CPU wrote
+    /// it since) files the download first, so that take copies what it copies today; a merge
+    /// files the mark on the new region; an unmap or remap drops it with downloaded_ranges.
+    std::set<VAddr> flush_current_pages;
+    static int FlushCurrentMode();
+    static bool FlushCurrentArm(); ///< whether a flush holds the marks now (mode 1, or its arm)
+    static void FlushCurrentCount(u64 held, u64 marked); ///< a flush's pages held and marked
+    /// A use of [begin, end) that takes nothing: the held pages there are dropped (counted).
+    void FlushCurrentUse(Region& region, VAddr begin, VAddr end);
+    /// A take of `pages` (sorted) in [begin, end): their held pages' downloads are filed, the
+    /// other held pages there are dropped. Before the take reads downloaded_ranges.
+    void FlushCurrentFile(Region& region, VAddr begin, VAddr end, std::span<const VAddr> pages);
+    /// MakeRegion: the held pages over the new region become marks on it (`marks` for the map).
+    void FlushCurrentMerge(Region& region, std::vector<std::array<VAddr, 3>>& marks);
+    void FlushCurrentFrame(); ///< per frame: the checks, the arms' frame times, the 10 s line
     void FaultAhead(VAddr begin, VAddr end);
     struct WrittenBefore {
         VAddr address{}, begin{}, end{};

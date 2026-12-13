@@ -253,6 +253,8 @@ void NativeRenderer::FlushWritebacks() {
     MapScope map_route{map_count, MapSetRoute, MapViaFlush};
     MapScope map_use{map_count, MapSetUse, MapShape};
     const bool churn = ChurnOn(); // FEAT-SGT-079 (SHADGT_RECORDER_B_CHURN=1): the flush's marks
+    const bool fc_arm = FlushCurrentArm(); // PERF-GT7-262 (SHADGT_FLUSH_REGION_CURRENT)
+    u64 fc_held = 0, fc_marked = 0;
     // FEAT-SGT-079 (SHADGT_RECORDER_B_GATE2): this context's own queue joins the shared one here;
     // pictures drawn by a later job stay queued (put back when this returns).
     std::vector<Native::ImageEntry*> held;
@@ -739,6 +741,10 @@ void NativeRenderer::FlushWritebacks() {
         std::vector<std::array<VAddr, 3>> map_marks;
         std::vector<VAddr> churn_region, churn_mirror; // FEAT-SGT-079 (SHADGT_RECORDER_B_CHURN=1)
         u64 churn_remarks = 0;
+        // PERF-GT7-262 (SHADGT_FLUSH_REGION_CURRENT): the region copies of this picture (recorded
+        // in this list by flush_deferred, after its download), by destination buffer and bytes.
+        struct FlushCover { vk::Buffer buffer; u64 first, end; };
+        std::vector<FlushCover> fc_cover;
         if (registry->RecordDownload(*s.list, *entry, *plan.out, plan.offset,
                                      use_batch ? &batch : nullptr)) {
             // PERF-SGT-179: re-tiled in the batch's scratch buffer: its bytes are there too.
@@ -757,6 +763,11 @@ void NativeRenderer::FlushWritebacks() {
                 // GTS consumes the downloaded bytes in its native region. They are copied in
                 // once the batch is finished (PERF-GTS-462: for the whole batch at once).
                 try {
+                    if (fc_arm) { // PERF-GT7-262: before the copies are handed on
+                        for (const auto& copy : plan.copies)
+                            fc_cover.push_back({copy.destination, copy.destination_offset,
+                                                copy.destination_offset + copy.size});
+                    }
                     deferred.push_back({vk::Buffer{Handle<VkBuffer_T>(plan.out->NativeHandle())},
                                         std::move(plan.scatter), std::move(plan.copies), in_video,
                                         in_video_delta});
@@ -776,7 +787,24 @@ void NativeRenderer::FlushWritebacks() {
                     Region& region = it->second;
                     const VAddr from = std::max(address, region.begin);
                     const VAddr to = std::min(address + size, region.end);
+                    // PERF-GT7-262 (SHADGT_FLUSH_REGION_CURRENT): a page wholly in the picture whose
+                    // bytes this flush's region copy wrote into this region's buffer is not
+                    // marked: its mark is held (see flush_current_pages). Pages part-covered, and
+                    // pictures with no region copy (chunked, imports refused, skipped), as before.
+                    const vk::Buffer fc_buffer = fc_cover.empty() ? vk::Buffer{}
+                        : vk::Buffer{Handle<VkBuffer_T>(region.buffer->NativeHandle())};
                     for (VAddr page = Common::AlignDown(from, 4096); from < to && page < to; page += 4096) {
+                        if (fc_buffer && page >= from && page + 4096 <= to &&
+                            std::ranges::any_of(fc_cover, [&](const FlushCover& c) {
+                                return c.buffer == fc_buffer && c.first <= page - region.begin &&
+                                       page - region.begin + 4096 <= c.end;
+                            })) {
+                            flush_current_pages.insert(page);
+                            region.flush_current_any.Set(true);
+                            ++fc_held;
+                            continue;
+                        }
+                        if (fc_arm) ++fc_marked;
                         if (churn) { // FEAT-SGT-079 (CHURN): already pending from an earlier mark
                             churn_region.push_back(page);
                             churn_remarks += downloaded_ranges.contains(page) ? 1 : 0;
@@ -820,6 +848,7 @@ void NativeRenderer::FlushWritebacks() {
         s.keep.push_back(std::move(plan.out));
         for (auto& part : plan.imports) s.imported_view_leases.push_back(std::move(part.lease));
     }
+    if (fc_held | fc_marked) FlushCurrentCount(fc_held, fc_marked); // PERF-GT7-262
     flush_deferred(true);
     if (!s5_copied.empty()) { // FEAT-SGT-079 (S5): after the copies, in this list
         S5Mark(s, {.kind = S5WbCopied, .frame = frame, .list = std::move(s5_copied)});
@@ -2078,6 +2107,330 @@ bool NativeRenderer::NothingToRead(const VideoCore::ImageInfo& info) {
     registry->ForEachOverlapping(begin, begin + size,
                                  [&](Native::ImageEntry& other) { drawn |= !other.from_cpu; });
     return !drawn;
+}
+
+// PERF-GT7-262 (SHADGT_FLUSH_REGION_CURRENT, off by default): a write-back flush marked every
+// region page under the picture dirty, with its whole-page download, although the same flush
+// copies the picture's bytes into the region in the same list. The next use took those pages
+// and copied the same bytes in again, from guest memory, behind a barrier that ends the
+// rendering. In GT7's paused Tokyo replay one 8 MB scratch region (0x1026020000) took 296 of the
+// 317 MB copied into regions this way: about 3 takes a frame, all from flush marks, none from the
+// CPU (SHADGT_RECORDER_B_CHURN=1 counts). Separate from PERF-GT7-205, which decides which
+// pictures are written back at all (that region's 512 KB picture is over its 256 KB limit, and
+// not writing it back would leave the region without these bytes).
+// 1: a page wholly under the picture, whose bytes its region copy writes into that region's
+// buffer, is not marked; the mark is held (flush_current_pages). A use that takes nothing there
+// drops it; a take of the page (the CPU wrote it since) files the held download first, so it
+// copies what it copies today; a merge files the mark on the new region; unmaps and remaps drop
+// it. 2: on and off in turns, 10 s each (by the clock), each 10 s line saying which.
+// With SHADGT_RECORDER_B_CHURN=1, some pages dropped at a use are checked: the region's page and
+// guest memory's are copied side by side right there in the list, and compared once the GPU ran
+// them (a mismatch the CPU did not mark since must not happen).
+#ifdef _WIN32
+extern "C" __declspec(dllimport) int __stdcall QueryThreadCycleTime(void*, unsigned long long*);
+extern "C" __declspec(dllimport) void* __stdcall GetCurrentThread();
+#endif
+namespace {
+struct FlushCurrentCounts {
+    std::atomic<u64> held{}, marked{}, filed{}, dropped{}, merged{}, takes_avoided{},
+        ends_avoided{}, compared{}, mismatches{}, cpu_mismatches{}, not_arrived{};
+};
+FlushCurrentCounts g_flush_current;
+struct FlushCurrentProbe {
+    std::unique_ptr<Native::Rhi::Buffer> buffer; ///< region page, guest page, the GPU's marker
+    u64 tick, frame;
+    VAddr page;
+};
+std::mutex g_flush_current_probe_mutex;
+std::vector<FlushCurrentProbe> g_flush_current_probes;
+constexpr u32 FlushCurrentMarker = 0x26202620u; ///< written by the GPU after the two copies
+u64 FlushCurrentWindow(std::chrono::steady_clock::time_point at) {
+    return u64(std::chrono::duration_cast<std::chrono::seconds>(at.time_since_epoch()).count() / 10);
+}
+#ifdef _WIN32
+u64 FlushCurrentThreadCycles() {
+    unsigned long long cycles{};
+    QueryThreadCycleTime(GetCurrentThread(), &cycles);
+    return cycles;
+}
+#else
+u64 FlushCurrentThreadCycles() {
+    return 0;
+}
+#endif
+} // namespace
+
+int NativeRenderer::FlushCurrentMode() {
+    static const int mode = [] {
+        const char* env = std::getenv("SHADGT_FLUSH_REGION_CURRENT");
+        return env && (env[0] == '1' || env[0] == '2') && env[1] == '\0' ? env[0] - '0' : 0;
+    }();
+    return mode;
+}
+
+bool NativeRenderer::FlushCurrentArm() {
+    const int mode = FlushCurrentMode();
+    if (mode != 2) {
+        return mode == 1;
+    }
+    // A pure function of the clock, so both recorders' flushes agree: even windows on.
+    return FlushCurrentWindow(std::chrono::steady_clock::now()) % 2 == 0;
+}
+
+void NativeRenderer::FlushCurrentCount(u64 held, u64 marked) {
+    g_flush_current.held.fetch_add(held, std::memory_order_relaxed);
+    g_flush_current.marked.fetch_add(marked, std::memory_order_relaxed);
+}
+
+void NativeRenderer::FlushCurrentUse(Region& region, VAddr begin, VAddr end) {
+    u64 dropped = 0;
+    VAddr first = 0; // the page the check (CHURN=1) copies: in turns first, last, one between
+    static std::atomic<u64> pick{};
+    {
+        std::scoped_lock lock{region_dirty_mutex};
+        const auto from = flush_current_pages.lower_bound(Common::AlignDown(begin, 4096));
+        const auto to = flush_current_pages.lower_bound(end);
+        dropped = u64(std::distance(from, to));
+        if (dropped != 0 && ChurnOn()) {
+            const u64 turn = pick.fetch_add(1, std::memory_order_relaxed) % 3;
+            const u64 index = turn == 0 ? 0 : turn == 1 ? dropped - 1 : dropped / 2;
+            first = *std::next(from, std::ptrdiff_t(index));
+        }
+        flush_current_pages.erase(from, to);
+        const auto left = flush_current_pages.lower_bound(region.begin);
+        region.flush_current_any.Set(left != flush_current_pages.end() && *left < region.end);
+    }
+    if (dropped == 0) {
+        return;
+    }
+    // The take a flush mark caused here today, and its barrier, which ends the rendering.
+    g_flush_current.dropped.fetch_add(dropped, std::memory_order_relaxed);
+    g_flush_current.takes_avoided.fetch_add(1, std::memory_order_relaxed);
+    if (Ctx().stream.rendering) g_flush_current.ends_avoided.fetch_add(1, std::memory_order_relaxed);
+    if (!ChurnOn()) [[likely]] {
+        return;
+    }
+    // SHADGT_RECORDER_B_CHURN=1: one page dropped, at most 4 a frame and 64 waiting; none while
+    // a bind queues its work (PERF-SGT-062). The check's barrier ends the rendering (the count
+    // above is of the uses, not of this).
+    if (Ctx().commit.queueing) {
+        return;
+    }
+    static u64 probe_frame = ~u64{0};
+    static u32 probes_this_frame = 0;
+    std::scoped_lock probe_lock{g_flush_current_probe_mutex};
+    if (probe_frame != frame) {
+        probe_frame = frame;
+        probes_this_frame = 0;
+    }
+    auto* direct = r.buffer_cache.GetDirectMemory();
+    if (probes_this_frame >= 4 || g_flush_current_probes.size() >= 64 || !direct ||
+        direct->ImportsRefused() || first < region.begin || first + 4096 > region.end ||
+        !direct->EnsureImported(first, 4096)) {
+        return;
+    }
+    auto parts = direct->PlanLeasedParts(first, 4096, 4, 4);
+    if (!parts) {
+        return;
+    }
+    auto buffer = device->CreateBuffer({.size = 8192 + 16,
+                                        .usage = Native::Rhi::BufferUsageStorage |
+                                                 Native::Rhi::BufferUsageTransferDst,
+                                        .memory = Native::Rhi::MemoryKind::Readback,
+                                        .name = "flush current check"});
+    if (!buffer || !buffer->Mapped()) {
+        return;
+    }
+    ++probes_this_frame;
+    const vk::Buffer out{Handle<VkBuffer_T>(buffer->NativeHandle())};
+    Stream& s = Begin();
+    GlobalBarrier(); // what the list did before this use is done
+    s.cmd.copyBuffer(vk::Buffer{Handle<VkBuffer_T>(region.buffer->NativeHandle())}, out,
+                     vk::BufferCopy{.srcOffset = first - region.begin, .dstOffset = 0, .size = 4096});
+    for (auto& part : *parts) {
+        s.cmd.copyBuffer(part.buffer, out,
+                         vk::BufferCopy{.srcOffset = part.view_offset,
+                                        .dstOffset = 4096 + part.range_offset, .size = part.size});
+        s.imported_view_leases.push_back(std::move(part.lease));
+    }
+    GlobalBarrier();
+    s.cmd.fillBuffer(out, 8192, 16, FlushCurrentMarker); // an unrun list leaves no marker
+    GlobalBarrier();
+    g_flush_current_probes.push_back({std::move(buffer), r.scheduler.CurrentTick() + 1, frame, first});
+}
+
+void NativeRenderer::FlushCurrentFile(Region& region, VAddr begin, VAddr end,
+                                      std::span<const VAddr> pages) {
+    std::vector<std::array<VAddr, 3>> marks;
+    u64 filed = 0, dropped = 0;
+    {
+        std::scoped_lock lock{region_dirty_mutex};
+        auto it = flush_current_pages.lower_bound(Common::AlignDown(begin, 4096));
+        if (it == flush_current_pages.end() || *it >= end) {
+            return;
+        }
+        while (it != flush_current_pages.end() && *it < end) {
+            const VAddr page = *it;
+            if (std::ranges::binary_search(pages, page)) {
+                // What the flush's mark would have left: the whole page downloaded.
+                Native::AddPageDownloadRange(downloaded_ranges[page], page, page + 4096);
+                if (map_count) marks.push_back({page, page, page + 4096});
+                ++filed;
+            } else {
+                ++dropped; // not dirty: this take would have taken it, the region holds it
+            }
+            it = flush_current_pages.erase(it);
+        }
+        const auto left = flush_current_pages.lower_bound(region.begin);
+        region.flush_current_any.Set(left != flush_current_pages.end() && *left < region.end);
+    }
+    g_flush_current.filed.fetch_add(filed, std::memory_order_relaxed);
+    g_flush_current.dropped.fetch_add(dropped, std::memory_order_relaxed);
+    if (!marks.empty()) MapDownloadsSet(std::move(marks)); // FEAT-SGT-079: before the take's reads
+}
+
+void NativeRenderer::FlushCurrentMerge(Region& region, std::vector<std::array<VAddr, 3>>& marks) {
+    u64 merged = 0;
+    {
+        std::scoped_lock books{write_books_mutex}; // FEAT-SGT-079: before region_dirty_mutex
+        std::scoped_lock lock{region_dirty_mutex};
+        auto it = flush_current_pages.lower_bound(region.begin);
+        while (it != flush_current_pages.end() && *it < region.end) {
+            const VAddr page = *it;
+            region.MarkDownloadPage(page, false);
+            Native::AddPageDownloadRange(downloaded_ranges[page], page, page + 4096);
+            if (map_count) marks.push_back({page, page, page + 4096});
+            ++merged;
+            it = flush_current_pages.erase(it);
+        }
+    }
+    g_flush_current.merged.fetch_add(merged, std::memory_order_relaxed);
+}
+
+void NativeRenderer::FlushCurrentFrame() {
+    if (FlushCurrentMode() == 0) [[likely]] {
+        return;
+    }
+    // The arms' frames: a frame is counted for the arm it began and ended in, not the first one
+    // after a change. Frame ms is between these calls; recorder cycles are this thread's.
+    struct Arm {
+        std::vector<double> ms;
+        u64 cycles = 0;
+    };
+    static std::mutex mutex;
+    static std::array<Arm, 2> arms;
+    static std::chrono::steady_clock::time_point last{};
+    static u64 last_cycles = 0, last_window = 0;
+    static int last_arm = -1, settled = 0;
+    std::scoped_lock lock{mutex};
+    const auto now = std::chrono::steady_clock::now();
+    const u64 cycles = FlushCurrentThreadCycles();
+    const u64 window = FlushCurrentWindow(now);
+    const int arm = FlushCurrentArm() ? 1 : 0;
+    if (last_arm == arm && settled > 0) {
+        arms[arm].ms.push_back(std::chrono::duration<double, std::milli>(now - last).count());
+        arms[arm].cycles += cycles - last_cycles;
+    }
+    settled = last_arm == arm ? std::min(settled + 1, 2) : 0;
+    last_arm = arm;
+    last = now;
+    last_cycles = cycles;
+    // SHADGT_RECORDER_B_CHURN=1: the checks the GPU ran.
+    if (ChurnOn()) {
+        const u64 done = r.scheduler.GetWorkSemaphore()->KnownGpuTick();
+        std::scoped_lock probe_lock{g_flush_current_probe_mutex};
+        for (auto it = g_flush_current_probes.begin(); it != g_flush_current_probes.end();) {
+            if (it->tick > done) {
+                ++it;
+                continue;
+            }
+            it->buffer->Invalidate();
+            const u8* bytes = it->buffer->Mapped();
+            u32 marker = 0;
+            std::memcpy(&marker, bytes + 8192, 4);
+            if (marker != FlushCurrentMarker) {
+                if (frame - it->frame < 300) {
+                    ++it;
+                    continue;
+                }
+                g_flush_current.not_arrived.fetch_add(1, std::memory_order_relaxed);
+                it = g_flush_current_probes.erase(it);
+                continue;
+            }
+            g_flush_current.compared.fetch_add(1, std::memory_order_relaxed);
+            if (std::memcmp(bytes, bytes + 4096, 4096) != 0) {
+                // A CPU write since the use explains it (the guest copy ran later than the
+                // record): the page is marked again, or was taken since.
+                const VAddr page = it->page;
+                bool cpu = false;
+                {
+                    std::scoped_lock books{write_books_mutex};
+                    std::scoped_lock dirty_lock{region_dirty_mutex};
+                    cpu = page_snapshots.contains(page) || ahead_pages.contains(page) ||
+                          remapped_pages.contains(page) ||
+                          std::ranges::any_of(pending_region_writes, [&](const auto& range) {
+                              return range.first < page + 4096 && page < range.second;
+                          });
+                    if (Region* region = RegionOver(page, 1); region && !cpu) {
+                        cpu = std::ranges::find(region->dirty_pages, page) != region->dirty_pages.end();
+                        const auto at = region->cpu_pages->find(page);
+                        cpu |= at != region->cpu_pages->end() && at->second >= it->frame;
+                    }
+                }
+                auto& count = cpu ? g_flush_current.cpu_mismatches : g_flush_current.mismatches;
+                if (count.fetch_add(1, std::memory_order_relaxed) < 8) {
+                    u64 at = 0;
+                    while (at < 4096 && bytes[at] == bytes[4096 + at]) ++at;
+                    LOG_WARNING(Render_Vulkan,
+                                "PERF-GT7-262: the region's page {:#x} differs from guest memory at "
+                                "a use (frame {}), first at +{:#x}{}",
+                                page, it->frame, at, cpu ? "; the CPU wrote it since" : "");
+                }
+            }
+            it = g_flush_current_probes.erase(it);
+        }
+    }
+    if (last_window == 0) last_window = window;
+    if (window == last_window) {
+        return;
+    }
+    // The window that ended: its arm (mode 2: even windows on), which its counts belong to.
+    const bool ended_on = FlushCurrentMode() == 1 || last_window % 2 == 0;
+    last_window = window;
+    auto& c = g_flush_current;
+    std::string text;
+    for (int a = 1; a >= 0; --a) {
+        auto& ms = arms[a].ms;
+        if (ms.empty()) continue;
+        double total = 0;
+        for (const double v : ms) total += v;
+        std::ranges::sort(ms);
+        text += fmt::format("; arm {}: {} frames, ms a frame mean {:.3f} median {:.3f}, recorder "
+                            "Mcycles a frame {:.2f}",
+                            a ? "on" : "off", ms.size(), total / double(ms.size()),
+                            ms[ms.size() / 2], double(arms[a].cycles) / 1e6 / double(ms.size()));
+        ms.clear();
+        arms[a].cycles = 0;
+    }
+    std::string check;
+    if (ChurnOn()) {
+        check = fmt::format("; check: compared {}, mismatches {} (must be 0), with a CPU write "
+                            "since {}, not arrived {}",
+                            c.compared.exchange(0), c.mismatches.exchange(0),
+                            c.cpu_mismatches.exchange(0), c.not_arrived.exchange(0));
+    }
+    LOG_WARNING(Render_Vulkan,
+                "PERF-GT7-262 (10 s, SHADGT_FLUSH_REGION_CURRENT={}, this window {}): flush pages "
+                "held {}, marked {}; held marks filed at takes {}, dropped at uses {}, filed at "
+                "merges {}; takes avoided {}, rendering ends avoided {}; pages held now {}{}{}",
+                FlushCurrentMode(), ended_on ? "on" : "off", c.held.exchange(0), c.marked.exchange(0),
+                c.filed.exchange(0), c.dropped.exchange(0), c.merged.exchange(0),
+                c.takes_avoided.exchange(0), c.ends_avoided.exchange(0),
+                [&] {
+                    std::scoped_lock dirty_lock{region_dirty_mutex};
+                    return flush_current_pages.size();
+                }(),
+                text, check);
 }
 
 } // namespace Vulkan

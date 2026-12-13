@@ -306,6 +306,7 @@ std::optional<std::pair<vk::Buffer, u64>> NativeRenderer::GuestBuffer(VAddr addr
         const bool fresh =
             mirror_allowed && memo.generation == buffer_generation &&
             (!memo_r || !memo_r->dirty_any.Any()) && // FEAT-SGT-079: no lock
+            (!memo_r || !memo_r->flush_current_any.Any()) && // PERF-GT7-262: held marks there go
             (!memo_m || !memo_m->dirty_any.Any());
         if (fresh) {
             if (memo_r) {

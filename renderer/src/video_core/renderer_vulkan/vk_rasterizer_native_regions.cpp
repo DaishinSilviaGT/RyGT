@@ -211,6 +211,11 @@ NativeRenderer::Region* NativeRenderer::MakeRegion(VAddr address, u64 size, bool
         region.dirty_sorted = false;
         region.dirty_any.Set(!region.dirty_pages.empty());
     }
+    // PERF-GT7-262 (SHADGT_FLUSH_REGION_CURRENT): marks held for old regions over it are filed
+    // on this one (their flush copied into an old buffer, whose copy here it may follow; or the
+    // old region was dropped by an unmap of part of it).
+    std::vector<std::array<VAddr, 3>> fc_marks;
+    if (FlushCurrentMode() != 0) FlushCurrentMerge(region, fc_marks);
     s.buffers_written = true;
     // CPU writes to it from now on are copied in before its next use.
     WatchPages(begin, end - begin);
@@ -233,6 +238,12 @@ NativeRenderer::Region* NativeRenderer::MakeRegion(VAddr address, u64 size, bool
     // FEAT-SGT-079 (SHADGT_RECORDER_B_MAP=1): its page books are carried over by page (no event).
     NoteMapChange(merged.empty() ? MapRegionMade : merged.size() == 1 ? MapRegionGrown : MapRegionMerged,
                   begin, end);
+    if (map_count && !fc_marks.empty()) { // PERF-GT7-262: the marks filed above, as a flush's
+        std::vector<VAddr> fc_pages;
+        for (const auto& mark : fc_marks) fc_pages.push_back(mark[0]);
+        MapDownloadsSet(std::move(fc_marks));
+        MapPagesSet(MapRegionDirty, std::move(fc_pages));
+    }
     return &it->second;
 }
 
@@ -1691,6 +1702,10 @@ void NativeRenderer::RefreshRegion(Region& region, VAddr address, u64 size) {
     }
     if (!region.dirty_any.Any() || size == 0) { // FEAT-SGT-079: the per-bind test, with no lock
         if (map_count && size != 0) MapReadPages(MapRegionDirty, address, address + size, MapValue); // FEAT-SGT-079
+        if (size != 0 && region.flush_current_any.Any()) { // PERF-GT7-262: held marks there go
+            FlushCurrentUse(region, Common::AlignDown(std::max(address, region.begin), 4096),
+                            std::min(region.end, address + size));
+        }
         return;
     }
     if (QueueCommit(CommitKind::RefreshRegion, &region, address, size)) {
@@ -1725,6 +1740,7 @@ void NativeRenderer::RefreshRegion(Region& region, VAddr address, u64 size) {
     if (!pages_in_range(false)) {
         if (map_count) MapReadPages(MapRegionDirty, begin, end, MapValue); // FEAT-SGT-079
         S9Use(false, begin, end); // FEAT-SGT-079 (S9): checked against the sequencer's book
+        if (region.flush_current_any.Any()) FlushCurrentUse(region, begin, end); // PERF-GT7-262
         return;
     }
     TurnStop turn_stop{*this, 7};
@@ -1734,9 +1750,13 @@ void NativeRenderer::RefreshRegion(Region& region, VAddr address, u64 size) {
     if (!pages_in_range(true)) {
         if (map_count) MapReadPages(MapRegionDirty, begin, end, MapValue); // FEAT-SGT-079
         S9Use(false, begin, end); // FEAT-SGT-079 (S9)
+        if (region.flush_current_any.Any()) FlushCurrentUse(region, begin, end); // PERF-GT7-262
         return;
     }
     GateNote(GateSite::RegionPages); // FEAT-SGT-079
+    // PERF-GT7-262 (SHADGT_FLUSH_REGION_CURRENT): the held marks of the pages taken are filed
+    // (their whole-page downloads) before anything below reads downloaded_ranges or the map.
+    if (FlushCurrentMode() != 0) FlushCurrentFile(region, begin, end, pages);
     // FEAT-SGT-079 (SHADGT_RECORDER_B_MAP=1): the take, counted, and noted for the sequencer's
     // shadow with the order-free facts of each page and the copy kind recorded.
     std::unique_ptr<MapTakeNote> map_take;

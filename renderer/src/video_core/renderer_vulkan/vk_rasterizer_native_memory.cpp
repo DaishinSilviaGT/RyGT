@@ -381,6 +381,10 @@ u32 NativeRenderer::DropRegionsOver(VAddr address, u64 size, u32 mirror_reason) 
         Native::EraseKeysIn(remapped_pages, first_page, end, 4096);
         Native::EraseKeysIn(fault_chunks, Common::AlignDown(address, 64_KB), end, 64_KB);
         Native::EraseKeysIn(downloaded_ranges, first_page, end, 4096);
+        if (!flush_current_pages.empty()) { // PERF-GT7-262: held marks go with the downloads
+            flush_current_pages.erase(flush_current_pages.lower_bound(first_page),
+                                      flush_current_pages.lower_bound(end));
+        }
     }
     if (map_count) MapRangeCleared(MapDownloads, Common::AlignDown(address, 4096), address + size); // FEAT-SGT-079
     return dropped;
@@ -441,6 +445,7 @@ void NativeRenderer::OnNewMapping(VAddr address, u64 size) {
                 cpu_recent_pages.erase(page);
                 ahead_pages.erase(page);
                 downloaded_ranges.erase(page);
+                if (!flush_current_pages.empty()) flush_current_pages.erase(page); // PERF-GT7-262
             }
             region.dirty_sorted = false;
             region.dirty_any.Set(!region.dirty_pages.empty()); // FEAT-SGT-079
