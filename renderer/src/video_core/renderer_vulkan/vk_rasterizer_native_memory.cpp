@@ -21,7 +21,7 @@ void NativeRenderer::FillBuffer(VAddr address, u32 num_bytes, u32 value, bool is
         return;
     }
     YieldToMappingChanges(); // PERF-GTS-368
-    std::scoped_lock lock{mutex};
+    Native::LockTime::Lock lock{mutex, Native::LockTime::SiteFill}; // FEAT-SGT-079 (LOCKTIME)
     if (!is_gds) {
         SyncUiRange(address, num_bytes, false);
     }
@@ -109,7 +109,7 @@ void NativeRenderer::CopyBuffer(VAddr dst, VAddr src, u32 num_bytes, bool dst_gd
         return;
     }
     YieldToMappingChanges(); // PERF-GTS-368
-    std::scoped_lock lock{mutex};
+    Native::LockTime::Lock lock{mutex, Native::LockTime::SiteFill}; // FEAT-SGT-079 (LOCKTIME)
     if (!src_gds) {
         SyncUiRange(src, num_bytes, true);
     }
@@ -214,7 +214,7 @@ bool NativeRenderer::InlineWrite(VAddr address, std::span<const u8> data) {
     }
     NoteHistory(address, data.size(), 6, 0); // DIAG-187 (diagnosis)
     YieldToMappingChanges(); // PERF-GTS-368
-    std::scoped_lock lock{mutex};
+    Native::LockTime::Lock lock{mutex, Native::LockTime::SiteFill}; // FEAT-SGT-079 (LOCKTIME)
     SnapshotLease::MarkUnsafe(address, data.size(), 16);
     auto* direct = r.buffer_cache.GetDirectMemory();
     if (!direct || !direct->EnsureImported(address, data.size())) {
@@ -317,7 +317,7 @@ void NativeRenderer::OnUnmap(VAddr address, u64 size) {
     registry->Invalidate(address, size, Native::ImageRegistry::Stale::Unmap);
     trace.Next(3);
     mapping_waiters.fetch_add(1, std::memory_order_acq_rel); // PERF-GTS-368
-    std::scoped_lock lock{mutex};
+    Native::LockTime::Lock lock{mutex, Native::LockTime::SiteMapping}; // FEAT-SGT-079 (LOCKTIME)
     mapping_waiters.fetch_sub(1, std::memory_order_acq_rel);
     VersionSourceScope version_source{*this, VersionSource::Mapping}; // FEAT-SGT-079
     trace.Next(4);
@@ -415,7 +415,7 @@ void NativeRenderer::OnNewMapping(VAddr address, u64 size) {
     Native::OrderedTiming::Scope ordered_timing{Native::OrderedTiming::Mapping}; // DIAG-SGT-023
     if (!size) return;
     mapping_waiters.fetch_add(1, std::memory_order_acq_rel); // PERF-GTS-368
-    std::scoped_lock lock{mutex};
+    Native::LockTime::Lock lock{mutex, Native::LockTime::SiteMapping}; // FEAT-SGT-079 (LOCKTIME)
     mapping_waiters.fetch_sub(1, std::memory_order_acq_rel);
     VersionSourceScope version_source{*this, VersionSource::Mapping}; // FEAT-SGT-079
     CancelLinearDownloads(address, size);

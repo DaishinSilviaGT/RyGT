@@ -708,7 +708,7 @@ void NativeRenderer::CountSecondSubmit() {
 }
 
 void NativeRenderer::MakeSecondContext() {
-    std::scoped_lock lock{mutex};
+    Native::LockTime::Lock lock{mutex, Native::LockTime::SiteOther}; // FEAT-SGT-079 (LOCKTIME)
     if (b_record_context) return;
     const u32 chunk = RecorderBChunk();
     b_record_context = std::make_unique<RecordContext>();
@@ -1217,6 +1217,7 @@ NativeRenderer::TurnWork::TurnWork(NativeRenderer& renderer) : n{renderer}, on{S
         }
         n.turn_in_work[me].store(0);
         n.stop_parks.fetch_add(1, std::memory_order_relaxed);
+        Native::LockTime::WaitScope stop_time{Native::LockTime::StopWait}; // FEAT-SGT-079 (LOCKTIME)
         const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds{2};
         while (n.turn_stop_from[1 - me].load() != 0) {
             if (std::chrono::steady_clock::now() > deadline) {
@@ -1273,6 +1274,7 @@ NativeRenderer::TurnStop::TurnStop(NativeRenderer& renderer, u32 site)
         }
         n.turn_yielded[me].store(1); // "go": this one is before any lock
         bool late = false;
+        Native::LockTime::WaitScope stop_time{Native::LockTime::StopWait}; // FEAT-SGT-079 (LOCKTIME)
         while (n.stop_holder.load() == theirs) {
             if (std::chrono::steady_clock::now() > deadline) {
                 late = true;
@@ -1303,6 +1305,7 @@ NativeRenderer::TurnStop::TurnStop(NativeRenderer& renderer, u32 site)
         disturbed = true;
         ++t_stop_disturbed;
     }
+    Native::LockTime::WaitScope stop_time{Native::LockTime::StopWait}; // FEAT-SGT-079 (LOCKTIME)
     while (!at_rest()) {
         if (std::chrono::steady_clock::now() > deadline) {
             give_up(); // still the holder: cleared at the end as usual
@@ -1540,7 +1543,7 @@ void NativeRenderer::BeginAhead() {
     const bool intel = r.instance.IsIntel(), parallel = ParallelRecordingRequested();
     const bool worker = Scheduler::ThreadRing() != nullptr;
     if (!reuse || intel || parallel || worker) return;
-    std::scoped_lock lock{mutex};
+    Native::LockTime::Lock lock{mutex, Native::LockTime::SiteOther}; // FEAT-SGT-079 (LOCKTIME)
     const bool ring_available = RingEnabled() && r.scheduler.CommandThreadRing() && !Native::GpuCheckpoints::Requested();
     if (Downstream()) downstream_books.closes.fetch_add(1, std::memory_order_relaxed); // FEAT-SGT-079
     CloseOrderedRun(3); // FEAT-SGT-079: the recorder is idle: the command thread stops waiting for chunks

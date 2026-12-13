@@ -53,6 +53,7 @@ bool NativeRenderer::MirrorKind(char kind) {
 
 void NativeRenderer::ResolveVertexBuffers(const GraphicsPipeline& pipeline,
                                           const AmdGpu::Regs& regs, VertexIndexState& v) {
+    Native::LockTime::PhaseScope lock_phase{Native::LockTime::PhaseBindVertices}; // FEAT-SGT-079 (LOCKTIME)
     VertexInputs<vk::VertexInputBindingDivisorDescriptionEXT> divisors;
     VertexInputs<AmdGpu::Buffer> guest_buffers;
     pipeline.GetVertexInputs(v.attributes, v.input_bindings, divisors, guest_buffers,
@@ -430,6 +431,7 @@ void NativeRenderer::CheckMirrorBind(Mirror& mirror, VAddr base, u64 size) {
 
 bool NativeRenderer::ResolveIndices(const AmdGpu::Regs& regs, bool is_indexed, u32 index_offset,
                                     bool quad_triangles, VertexIndexState& v) {
+    Native::LockTime::PhaseScope lock_phase{Native::LockTime::PhaseBindVertices}; // FEAT-SGT-079 (LOCKTIME)
     const bool is_index16 = regs.index_buffer_type.index_type == AmdGpu::IndexType::Index16;
     const u32 index_size = is_index16 ? sizeof(u16) : sizeof(u32);
     v.index_type = is_index16 ? vk::IndexType::eUint16 : vk::IndexType::eUint32;

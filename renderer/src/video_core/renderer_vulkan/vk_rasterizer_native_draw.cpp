@@ -748,6 +748,7 @@ void NativeRenderer::YieldToMappingChanges() {
         return env && env[0] == '1';
     }();
     if (!enabled || mapping_waiters.load(std::memory_order_acquire) == 0) return;
+    Native::LockTime::WaitScope yield_time{Native::LockTime::Yield}; // FEAT-SGT-079 (LOCKTIME)
     const auto until = std::chrono::steady_clock::now() + std::chrono::milliseconds(4);
     while (mapping_waiters.load(std::memory_order_acquire) != 0 &&
            std::chrono::steady_clock::now() < until) {
@@ -769,7 +770,7 @@ void NativeRenderer::RecordDraw(bool is_indexed, u32 index_offset, const Indirec
                                 bool world_hud, bool& use_game_taa) {
     Native::OrderedTiming::Scope ordered_timing{Native::OrderedTiming::DrawTotal}; // DIAG-SGT-023
     YieldToMappingChanges(); // PERF-GTS-368
-    std::scoped_lock lock{mutex};
+    Native::LockTime::Lock lock{mutex, Native::LockTime::SiteDraw}; // FEAT-SGT-079 (LOCKTIME)
     EnsureAheadArena(); // PERF-GTS-377
     struct StreamUnwindGuard {
         NativeRenderer& renderer;
@@ -2127,6 +2128,8 @@ void NativeRenderer::RecordDraw(bool is_indexed, u32 index_offset, const Indirec
     }
     // FEAT-SGT-079 (S15): a recorder in a job skips the work (counted) instead of stopping.
     if (b.region_writeback && region_execute && S15PlanRefused(*b.region_writeback)) return;
+    std::optional<Native::LockTime::PhaseScope> pass_phase; // FEAT-SGT-079 (LOCKTIME)
+    pass_phase.emplace(Native::LockTime::PhaseBindPass);
     const bool sampled_depth = targets.depth &&
         std::ranges::find(b.sampled, targets.depth) != b.sampled.end();
     const auto& db_feedback = targets.state.depth_stencil_attachment;
@@ -2270,6 +2273,7 @@ void NativeRenderer::RecordDraw(bool is_indexed, u32 index_offset, const Indirec
         b.key_layout = nullptr; // cached descriptor keys named the original views
     }
     bool resolve_recorded = Ctx().stream.resource_recording_serial != resolve_serial; // DIAG-SGT-023
+    pass_phase.reset();
     bind_phase.reset();
     // An image sampled while this draw uses it as an attachment is a feedback attachment. Native
     // images normally stay in GENERAL, but that does not make an overlapping attachment

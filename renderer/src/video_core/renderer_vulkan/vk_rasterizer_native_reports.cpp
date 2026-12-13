@@ -347,7 +347,7 @@ void NativeRenderer::SnapProgramMips(std::span<const Shader::Info* const> stages
 
 void NativeRenderer::DumpFrame(const std::filesystem::path& dir) {
 #if !defined(NDEBUG) || defined(SHADGT_DIAGNOSTICS)
-    std::scoped_lock lock{mutex};
+    Native::LockTime::Lock lock{mutex, Native::LockTime::SiteOther}; // FEAT-SGT-079 (LOCKTIME)
     struct Readback {
         const Native::ImageEntry* entry;
         std::unique_ptr<Native::Rhi::Buffer> buffer;

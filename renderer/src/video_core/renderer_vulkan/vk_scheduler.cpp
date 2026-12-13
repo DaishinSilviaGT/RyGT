@@ -20,6 +20,7 @@
 #include "common/nvtx.h"
 #include "video_core/amdgpu/draw_pipe.h"
 #include "video_core/renderer_vulkan/vk_scheduler.h"
+#include "video_core/amdgpu/lock_time.h"
 #include "ryty_gpu/ryty_diag.h"
 #include "parallel_submit_context.h"
 
@@ -338,6 +339,7 @@ void Scheduler::ReplayMerged(MergeFollow& m, u64 run) {
     std::chrono::steady_clock::time_point wait_from{};
     bool req_waiting = false; // FEAT-SGT-079 (S2): a request waits for the other owner's mark
     std::chrono::steady_clock::time_point req_wait_from{};
+    Native::LockTime::FollowClock follow; // FEAT-SGT-079 (LOCKTIME): waits for an owner's list or mark
     for (;;) {
         // FEAT-SGT-079 (late publish test): read before the heads, so a held list published
         // since is in them or shows as a change below.
@@ -426,6 +428,7 @@ void Scheduler::ReplayMerged(MergeFollow& m, u64 run) {
                         }
                         if (u64(std::chrono::duration_cast<std::chrono::nanoseconds>(now - req_wait_from)
                                     .count()) < MergeFollow::FollowWaitNs) {
+                            follow.Wait(); // FEAT-SGT-079 (LOCKTIME)
                             if (++spins < 4096) {
                                 _mm_pause();
                             } else {
@@ -438,6 +441,7 @@ void Scheduler::ReplayMerged(MergeFollow& m, u64 run) {
                     }
                 }
                 if (run_it) {
+                    follow.Done();
                     RunRequest(m, o, r, tail[o], stop.opened_ns.load(std::memory_order_relaxed), run);
                     m.requests[o].tail.store(rq_tail[o] + 1, std::memory_order_release);
                     spins = 0;
@@ -452,10 +456,12 @@ void Scheduler::ReplayMerged(MergeFollow& m, u64 run) {
         }
         if (!a && !b) {
             if (closed && !requests_left) {
+                follow.Done();
                 m.runs_done.store(run + 1, std::memory_order_release);
                 return;
             }
             if (spins == 0) m.waits.fetch_add(1, std::memory_order_relaxed);
+            follow.Wait(); // FEAT-SGT-079 (LOCKTIME)
             if (++spins < 4096) {
                 _mm_pause();
             } else {
@@ -510,6 +516,7 @@ void Scheduler::ReplayMerged(MergeFollow& m, u64 run) {
             if (u64(std::chrono::duration_cast<std::chrono::nanoseconds>(now - wait_from).count()) <
                     MergeFollow::FollowWaitNs ||
                 (late & 1) != 0 || m.late_state.load(std::memory_order_acquire) != late) {
+                follow.Wait(); // FEAT-SGT-079 (LOCKTIME)
                 if (++spins < 4096) {
                     _mm_pause();
                 } else {
@@ -524,6 +531,7 @@ void Scheduler::ReplayMerged(MergeFollow& m, u64 run) {
             Entry* next = a && a->seq == m.consumed ? a : b && b->seq == m.consumed ? b : nullptr;
             if (!next) {
                 // The list next in publish order is not there yet.
+                follow.Wait(); // FEAT-SGT-079 (LOCKTIME)
                 if (++spins < 4096) {
                     _mm_pause();
                 } else {
@@ -550,6 +558,7 @@ void Scheduler::ReplayMerged(MergeFollow& m, u64 run) {
             }
             m.last_job = std::max(m.last_job, chosen->last);
         }
+        follow.Done();
         ReplayChunk(*chosen->ring, chosen->start, chosen->end);
         sessions.back().primary.executeCommands(*chosen->list);
         if (chosen->seq == m.consumed) {
@@ -700,7 +709,10 @@ void Scheduler::CommandThread(std::stop_token stoken) {
                 stranded_at = m->unfed_oldest_ns;
                 m->stranded.fetch_add(1, std::memory_order_relaxed);
             }
-            commands.WaitForWork(position, stoken);
+            {
+                Native::LockTime::SeqScope idle_time{Native::LockTime::SeqIdle}; // FEAT-SGT-079 (LOCKTIME)
+                commands.WaitForWork(position, stoken);
+            }
             continue;
         }
         Common::UpdateCoreOwner(2, true); // PERF-GT7-048
@@ -708,6 +720,7 @@ void Scheduler::CommandThread(std::stop_token stoken) {
         const auto start = std::chrono::steady_clock::now();
 #endif
         u32 since_progress = 0;
+        Native::LockTime::SeqScope busy_time{Native::LockTime::SeqBusy}; // FEAT-SGT-079 (LOCKTIME)
         while (position != end) {
             auto* header = commands.At(position);
             if (header->exec != nullptr) {

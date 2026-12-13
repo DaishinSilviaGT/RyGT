@@ -585,6 +585,7 @@ bool NativeRenderer::ResolveTargets(const AmdGpu::Regs& regs, const GraphicsPipe
 
 void NativeRenderer::BindStagesStable(std::span<const Shader::Info* const> stages,
                                       const AmdGpu::Regs& regs, bool compute, DrawBindings& b) {
+    Native::LockTime::PhaseScope lock_phase{Native::LockTime::PhaseBindStages}; // FEAT-SGT-079 (LOCKTIME)
     DropDuePerFrameRegions(); // FIX-GT7-122: before this work binds anything
     static const bool enabled = [] {
         const char* env = std::getenv("SHADGT_NATIVE_STABLE_BINDINGS");

@@ -620,7 +620,7 @@ bool NativeRenderer::MetaClearDispatch(const Shader::Info& cs) {
 void NativeRenderer::DispatchDirect() {
     Native::OrderedTiming::Scope ordered_timing{Native::OrderedTiming::DispatchTotal}; // DIAG-SGT-023
     YieldToMappingChanges(); // PERF-GTS-368
-    std::scoped_lock lock{mutex};
+    Native::LockTime::Lock lock{mutex, Native::LockTime::SiteDispatch}; // FEAT-SGT-079 (LOCKTIME)
     AmdGpu::RecorderParts::Scope recorder_part{AmdGpu::RecorderParts::Part::Dispatches};
     TurnWork turn_work{*this}; // FEAT-SGT-079
     RecorderBDeal(true, r.liverpool->DrawRegs()); // FEAT-SGT-079
@@ -1114,7 +1114,7 @@ void NativeRenderer::DispatchDirect() {
 void NativeRenderer::DispatchIndirect(VAddr address, u32 offset, u32 size) {
     Native::OrderedTiming::Scope ordered_timing{Native::OrderedTiming::DispatchTotal}; // DIAG-SGT-023
     YieldToMappingChanges(); // PERF-GTS-368
-    std::scoped_lock lock{mutex};
+    Native::LockTime::Lock lock{mutex, Native::LockTime::SiteDispatch}; // FEAT-SGT-079 (LOCKTIME)
 #if !defined(NDEBUG)
     SceneTrace::CpuScope scene_trace{r.FrameDumpCollecting(),frame,"dispatch-indirect"};
 #endif

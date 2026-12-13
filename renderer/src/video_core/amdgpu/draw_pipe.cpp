@@ -18,6 +18,7 @@
 #include "common/native_thread_priority.h"
 #include "video_core/buffer_cache/direct_memory.h"
 #include "video_core/amdgpu/draw_pipe.h"
+#include "video_core/amdgpu/lock_time.h"
 
 #ifdef RYTY_GPU
 namespace Vulkan {
@@ -429,6 +430,7 @@ DrawPipe::SplitStats DrawPipe::TakeSplitStats() {
 }
 
 void DrawPipe::WaitTurn(u32 me, u64 number) {
+    Native::LockTime::WaitScope turn_time{Native::LockTime::Turn}; // FEAT-SGT-079 (LOCKTIME)
     // FEAT-SGT-079 (SHADGT_RECORDER_B_QUEUE): in turn. The other owner has ended every run before
     // this item (its end or leave item was queued before this one), then its mark covers its
     // jobs before this one. Outside every lock: a short spin, then a wait on the counter.
@@ -478,6 +480,7 @@ void DrawPipe::WaitTurn(u32 me, u64 number) {
 
 void DrawPipe::RunSecond() {
     t_job_where = 4;
+    if (Native::LockTime::On()) Native::LockTime::Register(Native::LockTime::KindRecorder, 1); // FEAT-SGT-079
     static const u64 spin_us = [] {
         const char* env = std::getenv("SHADGT_RECORDER_SPIN_US");
         return env && *env ? std::strtoull(env, nullptr, 10) : u64{100};
@@ -507,6 +510,7 @@ void DrawPipe::RunSecond() {
                     continue;
                 }
                 if (!spun && spin_us != 0) {
+                    Native::LockTime::WaitScope idle_time{Native::LockTime::QueueWait}; // FEAT-SGT-079
                     spun = true;
                     lk.unlock();
                     const auto until =
@@ -519,6 +523,7 @@ void DrawPipe::RunSecond() {
                     lk.lock();
                     continue;
                 }
+                Native::LockTime::WaitScope idle_time{Native::LockTime::QueueWait}; // FEAT-SGT-079
                 second_waiting = true;
                 second_cv.wait(lk, [&] { return !queue_b.empty() || second_stop; });
                 second_waiting = false;
@@ -548,6 +553,7 @@ void DrawPipe::RunSecond() {
                 t_job_info = number ? JobInfoOf(number) : 0;
                 t_job_item = true;
                 split_hooks.leave(1);
+                Native::LockTime::NoteRun(); // FEAT-SGT-079 (LOCKTIME)
                 t_job_item = false;
                 t_job_number = 0;
                 t_job_info = 0;
@@ -567,7 +573,10 @@ void DrawPipe::RunSecond() {
             t_job_number = number;
             t_job_info = JobInfoOf(number);
             jobs_taken.store(number, std::memory_order_relaxed);
-            work();
+            {
+                Native::LockTime::JobScope job_time; // FEAT-SGT-079 (LOCKTIME)
+                work();
+            }
             NoteOwnerJobDone(1);
             t_job_number = 0;
             t_job_info = 0;
@@ -984,6 +993,7 @@ void DrawPipe::Run(std::stop_token stop) {
     Common::ClaimRendererCore(Common::RendererCore::Recorder); // PERF-SGT-301
     recorder_id.store(std::this_thread::get_id(), std::memory_order_release);
     t_job_where = 4; // FEAT-SGT-079
+    if (Native::LockTime::On()) Native::LockTime::Register(Native::LockTime::KindRecorder, 0); // FEAT-SGT-079
     // PERF-088: on which kind of core the recorder ran its jobs, every 10 s.
     std::array<u64, 2> core_jobs{};
     auto core_since = std::chrono::steady_clock::now();
@@ -1043,6 +1053,7 @@ void DrawPipe::Run(std::stop_token stop) {
                 return env && *env ? std::strtoull(env, nullptr, 10) : u64{100};
             }();
             if (queue.empty() && spin_us != 0 && !stop.stop_requested()) {
+                Native::LockTime::WaitScope idle_time{Native::LockTime::QueueWait}; // FEAT-SGT-079
                 lk.unlock();
                 const auto until =
                     std::chrono::steady_clock::now() + std::chrono::microseconds{spin_us};
@@ -1055,6 +1066,7 @@ void DrawPipe::Run(std::stop_token stop) {
                 lk.lock();
             }
             if (queue.empty()) {
+                Native::LockTime::WaitScope idle_time{Native::LockTime::QueueWait}; // FEAT-SGT-079
                 recorder_waiting = true;
 #ifndef NDEBUG
                 const auto idle_from = std::chrono::steady_clock::now(); // DIAG-114
@@ -1116,6 +1128,7 @@ void DrawPipe::Run(std::stop_token stop) {
                     t_job_info = JobInfoOf(number);
                     t_job_item = true;
                     split_hooks.leave(0);
+                    Native::LockTime::NoteRun(); // FEAT-SGT-079 (LOCKTIME)
                     t_job_item = false;
                     t_job_number = 0;
                     t_job_info = 0;
@@ -1157,7 +1170,10 @@ void DrawPipe::Run(std::stop_token stop) {
             jobs_taken.store(t_job_number, std::memory_order_relaxed);
             t_job_info = JobInfoOf(t_job_number);
             if (before_work_on.load(std::memory_order_acquire)) before_work();
-            work();
+            {
+                Native::LockTime::JobScope job_time; // FEAT-SGT-079 (LOCKTIME)
+                work();
+            }
             if (job_info && (t_job_info & 0xff) != 2) NoteOwnerJobDone(0); // the first owner's
             t_job_number = 0;
             t_job_info = 0;

@@ -21,6 +21,8 @@
 #include <intrin.h>
 #endif
 
+#include "../../src/video_core/amdgpu/lock_time.h" // FEAT-SGT-079 (SHADGT_RECORDER_B_LOCKTIME)
+
 namespace Native::OrderedTiming {
 
 enum class Kind : std::uint8_t {
@@ -98,6 +100,33 @@ inline constexpr std::array<const char*, SiteCount> kName{
     "Splice",         "FindDisplay",    "Fill/Copy/InlineWrite", "Unmap/NewMapping",
     "BindPhase",      "EncodePhase",
 };
+
+/// FEAT-SGT-079 (SHADGT_RECORDER_B_LOCKTIME=1): the coarse phase each site's time inside the
+/// renderer's `mutex` goes to (lock_time.h); the draw and dispatch totals have none ("other").
+inline constexpr std::array<std::uint8_t, SiteCount> kLockPhase = [] {
+    namespace L = Native::LockTime;
+    std::array<std::uint8_t, SiteCount> p{};
+    p.fill(L::PhaseNone);
+    for (const Site s : {MakeRegion, RefreshRegion, SortRegionWrites, MirrorBuffer, RefreshMirror,
+                         MakePendingMirrors, DropMirrors, PerFrameDrops, GatherOnGpu, SnapshotRange,
+                         Import, RegionPlan, Mapping}) {
+        p[s] = L::PhaseMap;
+    }
+    for (const Site s : {Targets, PrepareImages, RefreshSources, ApplyRewrite, RegistryFind, MakeImage,
+                         NoteWrites, FindDisplay}) {
+        p[s] = L::PhasePicture;
+    }
+    p[PipelineLookup] = L::PhasePipeline;
+    p[BindPhase] = L::PhaseBinding;
+    p[CommitPrepared] = L::PhaseBindPrepared;
+    for (const Site s : {EncodePhase, Begin, Splice, FillCopyWrite, LongSetsUpkeep}) {
+        p[s] = L::PhaseEmit;
+    }
+    for (const Site s : {WritebacksBefore, FlushWritebacks, GlobalBarrier}) {
+        p[s] = L::PhaseWriteback;
+    }
+    return p;
+}();
 
 #ifdef SHADGT_DIAGNOSTICS
 inline bool Enabled() {
@@ -235,6 +264,10 @@ inline Stack& LocalStack() {
 class Scope {
 public:
     explicit Scope(Site site) {
+        if (Native::LockTime::On()) { // FEAT-SGT-079 (SHADGT_RECORDER_B_LOCKTIME)
+            Native::LockTime::PhaseEnter(kLockPhase[site]);
+            phased = true;
+        }
         if (!Enabled()) {
             return;
         }
@@ -256,6 +289,9 @@ public:
         active = true;
     }
     ~Scope() {
+        if (phased) {
+            Native::LockTime::PhaseLeave();
+        }
         if (!active) {
             return;
         }
@@ -281,13 +317,29 @@ public:
 
 private:
     bool active = false;
+    bool phased = false;
 };
 #else
+// FEAT-SGT-079 (SHADGT_RECORDER_B_LOCKTIME=1): in Release a scope only marks the lock-time phase;
+// off, one test of the switch (read once).
 class Scope {
 public:
-    explicit Scope(Site) noexcept {}
+    explicit Scope(Site site) noexcept {
+        if (Native::LockTime::On()) {
+            Native::LockTime::PhaseEnter(kLockPhase[site]);
+            phased = true;
+        }
+    }
+    ~Scope() {
+        if (phased) {
+            Native::LockTime::PhaseLeave();
+        }
+    }
     Scope(const Scope&) = delete;
     Scope& operator=(const Scope&) = delete;
+
+private:
+    bool phased = false;
 };
 #endif
 

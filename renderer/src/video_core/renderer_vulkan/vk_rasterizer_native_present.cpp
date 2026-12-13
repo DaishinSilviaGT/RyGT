@@ -282,7 +282,7 @@ void NativeRenderer::InstallRetireMarks() {
 
 void NativeRenderer::ParkListEnd(u32 owner, u64 pos, u64 allotted, u32 site,
                                  Common::UniqueFunction<void, u64>&& apply) {
-    std::scoped_lock lock{mutex};
+    Native::LockTime::Lock lock{mutex, Native::LockTime::SiteLists}; // FEAT-SGT-079 (LOCKTIME)
     parked_ends[owner].push_back({pos, allotted, site, std::move(apply)});
     park_books.parked[site].fetch_add(1, std::memory_order_relaxed);
     park_books.kept.fetch_add(1, std::memory_order_relaxed);
@@ -291,7 +291,7 @@ void NativeRenderer::ParkListEnd(u32 owner, u64 pos, u64 allotted, u32 site,
 void NativeRenderer::ResolveParkedEnds(int owner, bool force) {
     // FEAT-SGT-079 (S3): each owner's in list order; the tick is the submit's that carried the
     // list (never below the one its publisher allotted).
-    std::scoped_lock lock{mutex};
+    Native::LockTime::Lock lock{mutex, Native::LockTime::SiteLists}; // FEAT-SGT-079 (LOCKTIME)
     for (u32 o = 0; o < MarkOwners; ++o) {
         if (owner >= 0 && u32(owner) != o) continue;
         auto& q = parked_ends[o];
@@ -1124,7 +1124,7 @@ void NativeRenderer::ExecuteList(const CmdBuf& list, const Stream* s) {
                                 std::array<u64, 4> by_thread{};
                                 u64 more = 0;
                                 {
-                                    std::scoped_lock submit_lock{mutex};
+                                    Native::LockTime::Lock submit_lock{mutex, Native::LockTime::SiteLists}; // FEAT-SGT-079 (LOCKTIME)
                                     for (u32 n = 0; n < 4; ++n) {
                                         by_thread[n] = sc.threads[n].second;
                                         sc.threads[n].second = 0;
@@ -1189,7 +1189,7 @@ void NativeRenderer::ExecuteList(const CmdBuf& list, const Stream* s) {
                                                     f.stamps[1].stamped.load(std::memory_order_relaxed),
                                                 take(f.guess_same), take(f.guess_later), take(f.guess_earlier));
                                 }
-                                std::scoped_lock marks_lock{mutex};
+                                Native::LockTime::Lock marks_lock{mutex, Native::LockTime::SiteLists}; // FEAT-SGT-079 (LOCKTIME)
                                 LOG_WARNING(Render_Vulkan,
                                             "FEAT-SGT-079 submits in 10 s: lists that saw 0 submits while open {}, "
                                             "1 {}, more {}; chunks of the first owner with 1 submit {}, 2 {}, more "
@@ -1234,7 +1234,7 @@ void NativeRenderer::ExecuteList(const CmdBuf& list, const Stream* s) {
 
 void NativeRenderer::Splice(std::source_location where) {
     Native::OrderedTiming::Scope ordered_timing{Native::OrderedTiming::Splice}; // DIAG-SGT-023
-    std::scoped_lock lock{mutex};
+    Native::LockTime::Lock lock{mutex, Native::LockTime::SiteLists}; // FEAT-SGT-079 (LOCKTIME)
     CtxCheck(2);
     if (MarksOn() || SubmitPositionsOn()) {
         NoteMarksSubmit();
@@ -1593,11 +1593,208 @@ const Native::ImageEntry* NativeRenderer::CropDisplay(const Native::ImageEntry& 
     return crop;
 }
 
+// FEAT-SGT-079 (SHADGT_RECORDER_B_LOCKTIME=1): the 10 s lines of lock_time.h, one per thread with a
+// slot (recorders, the sequencer) and a summary, written by the thread that counts the frame
+// (under `mutex`, once in 10 s). Per-frame means in ms; nothing is reset, each line is the change
+// since the last one.
+static void ReportLockTime() {
+    namespace L = Native::LockTime;
+    using Clock = std::chrono::steady_clock;
+    constexpr u32 N = 56;    // the flat values of a slot, in Flat's order
+    constexpr u32 kCpu = 53; // the CPU time's place in it
+    static bool started = false;
+    static Clock::time_point since;
+    static u64 since_ticks = 0, since_frames = 0, since_jobs_overlap = 0, since_wait_overlap = 0;
+    static std::array<std::array<u64, N>, L::kSlots> seen{};
+    static std::array<u64, 3 * L::Kinds + L::Kinds * L::Kinds> seen_shared{};
+    static double read_ns = 0, op_ns = 0;
+    const auto now = Clock::now();
+    const u64 now_ticks = L::Ticks();
+#ifdef _WIN32
+    const auto cpu_100ns = [](u64 handle) -> u64 {
+        FILETIME created{}, exited{}, kernel{}, user{};
+        if (!handle || !GetThreadTimes(reinterpret_cast<HANDLE>(handle), &created, &exited, &kernel, &user)) {
+            return 0;
+        }
+        return (u64(kernel.dwHighDateTime) << 32 | kernel.dwLowDateTime) +
+               (u64(user.dwHighDateTime) << 32 | user.dwLowDateTime);
+    };
+#else
+    const auto cpu_100ns = [](u64) -> u64 { return 0; };
+#endif
+    const auto flat = [&](const L::Slot& s) {
+        std::array<u64, N> v{};
+        u32 i = 0;
+        const auto put = [&](const std::atomic<u64>& c) { v[i++] = c.load(std::memory_order_relaxed); };
+        for (const auto& c : s.t) put(c);
+        for (const auto& row : s.wait) for (const auto& c : row) put(c);
+        for (const auto& row : s.hold) for (const auto& c : row) put(c);
+        for (const auto& c : s.waited_behind) put(c);
+        for (const auto& c : s.phase) put(c);
+        put(s.stop_in_hold);
+        put(s.stop_in_job);
+        put(s.yield_in_job);
+        put(s.holds);
+        put(s.waits);
+        put(s.jobs);
+        put(s.clock_reads);
+        put(s.shared_ops);
+        v[i++] = cpu_100ns(s.handle.load(std::memory_order_relaxed));
+        put(s.runs);
+        put(s.seq_follow);
+        return v;
+    };
+    const auto flat_shared = [&] {
+        std::array<u64, 3 * L::Kinds + L::Kinds * L::Kinds> v{};
+        u32 i = 0;
+        for (const auto& c : L::g_shared.wait) v[i++] = c.load(std::memory_order_relaxed);
+        for (const auto& c : L::g_shared.hold) v[i++] = c.load(std::memory_order_relaxed);
+        for (const auto& c : L::g_shared.holds) v[i++] = c.load(std::memory_order_relaxed);
+        for (const auto& row : L::g_shared.waited_behind) for (const auto& c : row) v[i++] = c.load(std::memory_order_relaxed);
+        return v;
+    };
+    const u32 slots = std::min<u32>(L::g_slot_count.load(std::memory_order_relaxed), u32(L::kSlots));
+    if (!started) {
+        started = true;
+#ifdef _WIN32
+        L::g_thread_handle.store(+[]() -> u64 {
+            return reinterpret_cast<u64>(OpenThread(THREAD_QUERY_LIMITED_INFORMATION, FALSE, GetCurrentThreadId()));
+        });
+#endif
+        // The counting's own cost: a clock read and an uncontended atomic add, each timed 4096 times.
+        const auto t0 = Clock::now();
+        u64 sink = 0;
+        for (u32 k = 0; k < 4096; ++k) sink += L::Ticks();
+        const auto t1 = Clock::now();
+        std::atomic<u64> probe{sink};
+        for (u32 k = 0; k < 4096; ++k) probe.fetch_add(1, std::memory_order_acq_rel);
+        const auto t2 = Clock::now();
+        read_ns = std::chrono::duration<double, std::nano>(t1 - t0).count() / 4096;
+        op_ns = std::chrono::duration<double, std::nano>(t2 - t1).count() / 4096;
+        since = now;
+        since_ticks = now_ticks;
+        since_frames = L::g_frames.load(std::memory_order_relaxed);
+        for (u32 i = 0; i < slots; ++i) seen[i] = flat(L::g_slots[i]);
+        seen_shared = flat_shared();
+        since_jobs_overlap = L::g_jobs.total.load(std::memory_order_relaxed);
+        since_wait_overlap = L::g_waiting.total.load(std::memory_order_relaxed);
+        LOG_WARNING(Render_Vulkan,
+                    "FEAT-SGT-079 lock time on (SHADGT_RECORDER_B_LOCKTIME=1): a clock read costs {:.1f} ns, an "
+                    "atomic add {:.1f} ns (uncontended); lines every 10 s",
+                    read_ns, op_ns);
+        return;
+    }
+    if (now - since < std::chrono::seconds{10}) {
+        return;
+    }
+    const double wall_ns = std::chrono::duration<double, std::nano>(now - since).count();
+    const double ticks_per_ns = double(now_ticks - since_ticks) / wall_ns;
+    const u64 frames_now = L::g_frames.load(std::memory_order_relaxed);
+    const u64 frames = frames_now - since_frames;
+    const double per = frames ? double(frames) : 1.0;
+    const auto ms = [&](u64 ticks) { return double(ticks) / ticks_per_ns / 1e6 / per; };
+    static constexpr std::array<const char*, L::Kinds> kinds{"other", "recorder", "sequencer", "mapping"};
+    double counting_ms_total = 0;
+    for (u32 i = 0; i < slots; ++i) {
+        const auto cur = flat(L::g_slots[i]);
+        std::array<u64, N> d{};
+        for (u32 k = 0; k < N; ++k) d[k] = cur[k] - seen[i][k];
+        if (cur[kCpu] < seen[i][kCpu] || seen[i][kCpu] == 0) d[kCpu] = 0; // no CPU read before
+        seen[i] = cur;
+        const auto at = [&](u32 k) { return d[k]; };
+        // Flat's order: t 0..6, wait[0] 7..12, wait[1] 13..18, hold[0] 19..24, hold[1] 25..30,
+        // waited_behind 31..34, phase 35..44, stop_in_hold 45, stop_in_job 46, yield_in_job 47,
+        // holds 48, waits 49, jobs 50, clock_reads 51, shared_ops 52, cpu 53, runs 54, seq_follow 55.
+        u64 wait_out = 0, wait_in = 0, hold_out = 0, hold_in = 0, phases = 0;
+        std::array<u64, L::Sites> hold_site{};
+        for (u32 s = 0; s < L::Sites; ++s) {
+            wait_out += at(7 + s);
+            wait_in += at(13 + s);
+            hold_out += at(19 + s);
+            hold_in += at(25 + s);
+            hold_site[s] = at(19 + s) + at(25 + s);
+        }
+        for (u32 ph = 0; ph < L::Phases; ++ph) phases += at(35 + ph);
+        const u64 hold_all = hold_out + hold_in;
+        const u64 stop_free = at(46) > at(45) ? at(46) - at(45) : 0;
+        const u64 in_job = at(L::InJob);
+        const u64 taken = wait_in + hold_in + at(47) + stop_free;
+        const u64 free = in_job > taken ? in_job - taken : 0;
+        const u8 kind = L::g_slots[i].kind.load(std::memory_order_relaxed);
+        const u8 owner = L::g_slots[i].owner.load(std::memory_order_relaxed);
+        const u64 window_ticks = now_ticks - since_ticks;
+        // The sequencer's holds happen while it replays: inside busy already.
+        const u64 outside = kind == L::KindSequencer ? 0 : wait_out + hold_out;
+        const u64 behind_known = at(31) + at(32) + at(33) + at(34);
+        const u64 wait_all = wait_out + wait_in;
+        const u64 loop = at(L::Turn) + at(L::QueueWait) + in_job + outside + at(L::SeqIdle) +
+                         at(L::SeqBusy) + (at(L::StopWait) > at(46) ? at(L::StopWait) - at(46) : 0) +
+                         (at(L::Yield) > at(47) ? at(L::Yield) - at(47) : 0);
+        const u64 residual = window_ticks > loop ? window_ticks - loop : 0;
+        const double counting_ms = (double(at(51)) * read_ns + double(at(52)) * op_ns) / 1e6 / per;
+        counting_ms_total += counting_ms;
+        const double cpu_ms = double(at(53)) / 1e4 / per;
+        const double wall_ms = wall_ns / 1e6 / per;
+        LOG_WARNING(Render_Vulkan,
+                    "FEAT-SGT-079 lock time, {} {} slot {} (ms a frame): turn {:.3f}; queue wait {:.3f}; in jobs "
+                    "{:.3f} = lock wait {:.3f} + hold {:.3f} + stop waits not holding {:.3f} + yield {:.3f} + "
+                    "free {:.3f}; outside jobs: lock wait {:.3f}, hold {:.3f}; stop waits {:.3f} (holding "
+                    "{:.3f}); sequencer busy {:.3f} (following an owner's lists {:.3f}), idle {:.3f}; not timed {:.3f} | hold by site draw/dispatch/"
+                    "fill/mapping/lists/other {:.3f}/{:.3f}/{:.3f}/{:.3f}/{:.3f}/{:.3f} | hold phases map/"
+                    "picture/pipeline/binding/emit/writeback/other {:.3f}/{:.3f}/{:.3f}/{:.3f}/{:.3f}/{:.3f}/"
+                    "{:.3f}, binding split stages/vertices/pass/prepared/rest {:.3f}/{:.3f}/{:.3f}/{:.3f}/{:.3f} | waited behind recorder/sequencer/mapping/other/unknown {:.3f}/{:.3f}/{:.3f}/{:.3f}/"
+                    "{:.3f} | "
+                    "a frame: jobs {:.1f}, holds {:.1f}, lock waits {:.1f}, runs ended {:.1f} | CPU {:.3f} of wall {:.3f} | "
+                    "counting {:.4f}",
+                    kinds[kind < L::Kinds ? kind : 0],
+                    owner == 0xff ? std::string{} : fmt::format("owner {}", owner), i, ms(at(L::Turn)), ms(at(L::QueueWait)), ms(in_job),
+                    ms(wait_in), ms(hold_in), ms(stop_free), ms(at(47)), ms(free), ms(wait_out), ms(hold_out),
+                    ms(at(L::StopWait)), ms(at(45)), ms(at(L::SeqBusy)), ms(at(55)), ms(at(L::SeqIdle)), ms(residual),
+                    ms(hold_site[0]), ms(hold_site[1]), ms(hold_site[2]), ms(hold_site[3]), ms(hold_site[4]),
+                    ms(hold_site[5]), ms(at(35)), ms(at(36)), ms(at(37)),
+                    ms(at(38) + at(41) + at(42) + at(43) + at(44)), ms(at(39)), ms(at(40)),
+                    ms(hold_all > phases ? hold_all - phases : 0), ms(at(41)), ms(at(42)), ms(at(43)), ms(at(44)),
+                    ms(at(38)),
+                    ms(at(32)), ms(at(33)), ms(at(34)),
+                    ms(at(31)), ms(wait_all > behind_known ? wait_all - behind_known : 0), double(at(50)) / per, double(at(48)) / per, double(at(49)) / per,
+                    double(at(54)) / per, cpu_ms,
+                    wall_ms, counting_ms);
+    }
+    const auto cur_shared = flat_shared();
+    std::array<u64, 3 * L::Kinds + L::Kinds * L::Kinds> ds{};
+    for (u32 k = 0; k < ds.size(); ++k) ds[k] = cur_shared[k] - seen_shared[k];
+    seen_shared = cur_shared;
+    const u64 jobs_overlap = L::g_jobs.total.load(std::memory_order_relaxed);
+    const u64 wait_overlap = L::g_waiting.total.load(std::memory_order_relaxed);
+    // [waiter][holder] from 3 * Kinds: mapping (3) and other (0) waiters behind a recorder (1).
+    const auto behind = [&](u32 waiter, u32 holder) { return ds[3 * L::Kinds + waiter * L::Kinds + holder]; };
+    LOG_WARNING(Render_Vulkan,
+                "FEAT-SGT-079 lock time in {:.1f} s: {} frames; ms a frame: two or more recorders in a job at "
+                "once {:.3f}, a thread waiting for `mutex` (one held it) {:.3f}; threads with no slot: mapping "
+                "holds {:.3f} in {:.1f} holds, waits {:.3f} (behind recorders {:.3f}, the sequencer {:.3f}); other "
+                "holds {:.3f} in {:.1f} holds, waits {:.3f} (behind recorders {:.3f}) | slots {} (refused {}); "
+                "clock {:.2f} ticks/ns, read {:.1f} ns, atomic add {:.1f} ns; counting on the slot threads "
+                "{:.4f} ms a frame",
+                wall_ns / 1e9, frames, ms(jobs_overlap - since_jobs_overlap), ms(wait_overlap - since_wait_overlap),
+                ms(ds[L::Kinds + L::KindMapping]), double(ds[2 * L::Kinds + L::KindMapping]) / per,
+                ms(ds[L::KindMapping]), ms(behind(L::KindMapping, L::KindRecorder)),
+                ms(behind(L::KindMapping, L::KindSequencer)), ms(ds[L::Kinds + L::KindOther]),
+                double(ds[2 * L::Kinds + L::KindOther]) / per, ms(ds[L::KindOther]),
+                ms(behind(L::KindOther, L::KindRecorder)), slots,
+                L::g_slots_refused.load(std::memory_order_relaxed), ticks_per_ns, read_ns, op_ns,
+                counting_ms_total);
+    since = now;
+    since_ticks = now_ticks;
+    since_frames = frames_now;
+    since_jobs_overlap = jobs_overlap;
+    since_wait_overlap = wait_overlap;
+}
+
 std::optional<NativeRenderer::Display> NativeRenderer::FindDisplay(const VideoCore::ImageInfo& info,
                                                                    vk::Format view_format,
                                                                    vk::Extent2D output_size) {
     Native::OrderedTiming::Scope ordered_timing{Native::OrderedTiming::FindDisplay}; // DIAG-SGT-023
-    std::scoped_lock lock{mutex};
+    Native::LockTime::Lock lock{mutex, Native::LockTime::SiteOther}; // FEAT-SGT-079 (LOCKTIME)
     VersionSourceScope version_source{*this, VersionSource::Present}; // FEAT-SGT-079
     if (S3()) ResolveParkedEnds(-1, false); // FEAT-SGT-079 (S3): an owner that went quiet too
     CollectTemporalPictures(r.scheduler.GetWorkSemaphore()->KnownGpuTick());
@@ -1653,6 +1850,10 @@ std::optional<NativeRenderer::Display> NativeRenderer::FindDisplay(const VideoCo
         center_wide_menu |= title;
     }
     ++frame;
+    if (Native::LockTime::On()) { // FEAT-SGT-079 (LOCKTIME)
+        Native::LockTime::NoteFrame();
+        ReportLockTime();
+    }
     BufferOrderFrame(); // PERF-SGT-120
     TrimIdleChunks();
     {
