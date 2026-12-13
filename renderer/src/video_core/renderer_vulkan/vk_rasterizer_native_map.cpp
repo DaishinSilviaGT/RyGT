@@ -135,6 +135,7 @@ using S11Ptrs = std::map<VAddr, void*>;
 struct S11View {
     u64 version = ~u64{0}, job = 0, max_job = 0;
     bool filtered = false, off = false;
+    bool keeps = false; ///< FEAT-SGT-079 (S12): filtered, and may answer with a kept region
     std::vector<VAddr> begins, ends;
     std::vector<void*> ptrs;
     u64 lookups = 0, outside = 0, stale = 0, filtered_lookups = 0, checks = 0, differs = 0, off_lookups = 0;
@@ -150,6 +151,12 @@ bool S11FullCheck() {
     return on;
 }
 constexpr u64 S11Sample = 64;
+/// FEAT-SGT-079 (S12): this thread's last intent that took regions out (seq, job), which the
+/// regions it took out are tied to (S12Retire).
+struct S12Last {
+    u64 seq = 0, job = 0;
+};
+thread_local S12Last t_s12_last;
 } // namespace
 
 /// One change of the page books for the sequencer's shadow: met by the sequencer where a
@@ -287,6 +294,96 @@ struct NativeRenderer::MapBooks {
     Counter s11_lookups{}, s11_outside{}, s11_stale{}, s11_filtered_lookups{}, s11_checks{};
     Counter s11_differs{}, s11_builds{}, s11_wholes{}, s11_whole_differs{}, s11_filtered{};
     Counter s11_no_ptr{}, s11_ns{}, s11_off_lookups{};
+    // FEAT-SGT-079 (S12): regions taken out, kept whole by the intent (seq) that took them out
+    // until the sequencer applied it and every job below its job is recorded (under s12_mutex,
+    // a leaf); the Regions kept (a view of a lower job may hold one).
+    struct S12Kept {
+        std::vector<NativeRenderer::RegionNode> nodes;
+        u64 job = 0, bytes = 0;
+        bool applied = false;
+        std::chrono::steady_clock::time_point at;
+    };
+    std::mutex s12_mutex;
+    std::map<u64, S12Kept> s12_kept;
+    std::unordered_set<const void*> s12_alive;
+    u64 s12_bytes_now = 0, s12_bytes_peak = 0; ///< under s12_mutex
+    // Counts: taken out [merge or grow, drop] and bytes; freed as before (no intent to tie them
+    // to); freed by the sequencer, and at their applying a lower job not yet recorded (kept: must
+    // be 0 in turn), the job books not able to say (freed on the apply alone); longest kept (jobs,
+    // us); views that kept a taken-out region (a lower job's), that met one already freed (must be
+    // 0); recorder and sequencer ns.
+    std::array<Counter, 2> s12_retired{};
+    Counter s12_retired_bytes{}, s12_no_intent{}, s12_freed{}, s12_freed_bytes{}, s12_unrecorded{};
+    Counter s12_no_witness{}, s12_view_kept{}, s12_view_freed{}, s12_recorder_ns{}, s12_ns{};
+    std::atomic<u64> s12_longest_jobs{}, s12_longest_us{};
+    std::atomic<u64> s12_max_job{}; ///< s10_max_job, for the 10 s line's sweep
+    /// 0: every job below `job` is recorded; 1: one is not; 2: the job books cannot say.
+    u32 S12Lower(u64 job) const {
+        if (job == 0) {
+            return 0;
+        }
+        const u64 max_job = s12_max_job.load(std::memory_order_relaxed);
+        if (max_job > job && max_job - job >= MapPipe::JobBooksWindow() / 2) {
+            return 0; // old enough to be done (as MapConflict)
+        }
+        u64 sum = 0;
+        bool all = true;
+        for (u32 o = 0; o < MapPipe::OwnerCount(); ++o) {
+            const u64 before = MapPipe::OwnerJobsBefore(o, job);
+            sum += before;
+            all &= MapPipe::OwnerJobsDone(o) >= before;
+        }
+        return sum != job - 1 ? 2 : all ? 0 : 1;
+    }
+    static void Max(std::atomic<u64>& c, u64 v) {
+        for (u64 old = c.load(std::memory_order_relaxed);
+             v > old && !c.compare_exchange_weak(old, v, std::memory_order_relaxed);) {
+        }
+    }
+    /// Sequencer: the intent `seq` that took regions out is applied; free what may go.
+    void S12Applied(u64 seq) {
+        {
+            std::scoped_lock lock{s12_mutex};
+            const auto it = s12_kept.find(seq);
+            if (it == s12_kept.end()) {
+                return;
+            }
+            it->second.applied = true;
+            if (S12Lower(it->second.job) == 1) Add(s12_unrecorded); // kept: checked again later
+        }
+        S12Sweep();
+    }
+    /// Frees the kept regions whose intent is applied and whose lower jobs are all recorded (on
+    /// the sequencer; the 10 s line also asks). Destroyed with the lock released.
+    void S12Sweep() {
+        const auto from = std::chrono::steady_clock::now();
+        std::vector<S12Kept> going;
+        {
+            std::scoped_lock lock{s12_mutex};
+            for (auto it = s12_kept.begin(); it != s12_kept.end();) {
+                const u32 lower = it->second.applied ? S12Lower(it->second.job) : 1;
+                if (lower == 1) {
+                    ++it;
+                    continue;
+                }
+                if (lower == 2) Add(s12_no_witness);
+                for (auto& node : it->second.nodes) s12_alive.erase(&node.mapped());
+                s12_bytes_now -= it->second.bytes;
+                Add(s12_freed, it->second.nodes.size());
+                Add(s12_freed_bytes, it->second.bytes);
+                const u64 max_job = s12_max_job.load(std::memory_order_relaxed);
+                if (it->second.job != 0) { // job 0 (no job): no stamp to count from
+                    Max(s12_longest_jobs, max_job > it->second.job ? max_job - it->second.job : 0);
+                }
+                Max(s12_longest_us, u64(std::chrono::duration_cast<std::chrono::microseconds>(
+                                            from - it->second.at).count()));
+                going.push_back(std::move(it->second));
+                it = s12_kept.erase(it);
+            }
+        }
+        going.clear(); // the regions and their buffers (the device frees those once run)
+        Add(s12_ns, MapNs(from));
+    }
     std::atomic<bool> s11_started{false}; ///< an intent was published at S11
     std::atomic<bool> s11_poisoned{false}; ///< an intent went past the log's cap: views stay off
     void S11Flush(S11View& v) {
@@ -363,6 +460,7 @@ struct NativeRenderer::MapBooks {
                 Add(s10_out_of_order);
             } else {
                 s10_max_job = in->job;
+                s12_max_job.store(in->job, std::memory_order_relaxed); // FEAT-SGT-079 (S12)
             }
         }
         Add(s10_applied);
@@ -375,6 +473,7 @@ struct NativeRenderer::MapBooks {
             if (ptr_snapshot) s11_ptr_snapshot = std::move(ptr_snapshot); // FEAT-SGT-079 (S11)
             s10_version.fetch_add(1, std::memory_order_release);
         }
+        if (in->s11 && !in->removed.empty()) S12Applied(in->seq); // FEAT-SGT-079 (S12)
         Add(s10_ns, MapNs(from));
         // Held intents whose extents are now all in.
         for (bool again = true; again;) {
@@ -1242,6 +1341,8 @@ void NativeRenderer::S10Rebuilt() {
         }
         b.s10_version.fetch_add(1, std::memory_order_release);
     }
+    // FEAT-SGT-079 (S12): the regions it took out are tied to it (S12Retire).
+    if (s11 && !in->removed.empty() && S12()) t_s12_last = {in->seq, in->job};
     // Handed to the sequencer once buffer_map_mutex is released (S10Emit: a ring may wait for
     // room); the view below (rebuilt, so compared whole with the live map) sees it in the log.
     t_s10_pending.push_back(std::move(in));
@@ -1418,7 +1519,9 @@ bool NativeRenderer::S11Over(VAddr address, u64 size, Region*& found) {
         return false;
     }
     if (v.filtered) ++v.filtered_lookups;
-    if (sample || S11FullCheck()) {
+    // FEAT-SGT-079 (S12): a view that keeps a lower job's region differs from the live index by
+    // design (counted as filtered lookups); not checked against it.
+    if ((sample || S11FullCheck()) && !v.keeps) {
         ++v.checks;
         const size_t j = size_t(std::upper_bound(region_begins.begin(), region_begins.end(), address) -
                                 region_begins.begin());
@@ -1440,6 +1543,8 @@ bool NativeRenderer::S11Over(VAddr address, u64 size, Region*& found) {
             }
         }
         if (sample) b.S11Flush(v);
+    } else if (sample) {
+        b.S11Flush(v);
     }
     found = static_cast<Region*>(hit);
     return true;
@@ -1495,21 +1600,34 @@ void NativeRenderer::S11Build(u64 job) {
     v.ends.reserve(map.size());
     v.ptrs.reserve(map.size());
     u64 no_ptr = 0;
+    // FEAT-SGT-079 (S12): an extent a left-out intent took out keeps its region while that is
+    // kept (its intent applied and the jobs below recorded frees it, this job among them).
+    const bool keeps = !unseen.empty() && S12();
+    std::unique_lock<std::mutex> kept_lock;
+    if (keeps) kept_lock = std::unique_lock{b.s12_mutex};
     for (const auto& [lo, hi] : map) {
         const auto p = ptrs.find(lo);
         void* ptr = p != ptrs.end() ? p->second : nullptr;
         if (!ptr) ++no_ptr;
         for (const auto& [ulo, uhi] : unseen) {
-            if (ulo < hi && uhi > lo) ptr = nullptr; // freed when the live map took it out
+            if (!(ulo < hi && uhi > lo) || !ptr) continue;
+            if (keeps && b.s12_alive.contains(ptr)) {
+                MapBooks::Add(b.s12_view_kept); // a lower job's view keeps its region
+            } else {
+                if (keeps) MapBooks::Add(b.s12_view_freed); // must be 0
+                ptr = nullptr; // freed when the live map took it out (before S12)
+            }
         }
         v.begins.push_back(lo);
         v.ends.push_back(hi);
         v.ptrs.push_back(ptr);
     }
+    if (kept_lock.owns_lock()) kept_lock.unlock();
     v.version = version;
     v.job = job;
     v.max_job = max_job;
     v.filtered = !all;
+    v.keeps = keeps; // FEAT-SGT-079 (S12)
     // An intent the log could not keep: the views may miss a change; the live index answers.
     v.off = b.s11_poisoned.load(std::memory_order_relaxed);
     MapBooks::Add(b.s11_builds);
@@ -1528,6 +1646,78 @@ void NativeRenderer::S11Build(u64 job) {
         MapBooks::Add(b.s11_filtered); // a higher job's intent left out (in turn: must be 0)
     }
     MapBooks::Add(b.s11_ns, MapNs(from));
+}
+
+// FEAT-SGT-079 (SHADGT_RECORDER_B_DOWNSTREAM=12, S12): a region taken out of the map (merge or
+// grow in MakeRegion, a drop in DropRegionsOver) is extracted whole, its node at the same address
+// with its buffer and books, and tied to the intent that took it out (this thread's last). The
+// sequencer frees it once it has applied that intent and every job below the intent's job is
+// recorded (the owners' done counts against the jobs each queued before it, over every owner):
+// no view at or below the stamp can reach it then. A lower job's view that left the intent out
+// keeps the region (S11Build), so it reads its own job's region, not the successor. In turn no
+// view leaves an intent out: the keeping side is not exercised, only retire -> free.
+void NativeRenderer::S12Retire(std::vector<RegionNode>&& nodes, u32 site) {
+    const auto from = std::chrono::steady_clock::now();
+    MapBooks& b = Map();
+    u64 bytes = 0;
+    for (const auto& node : nodes) bytes += node.mapped().end - node.mapped().begin;
+    MapBooks::Add(b.s12_retired[std::min<u32>(site, 1)], nodes.size());
+    MapBooks::Add(b.s12_retired_bytes, bytes);
+    const S12Last last = std::exchange(t_s12_last, S12Last{});
+    if (last.seq == 0) {
+        MapBooks::Add(b.s12_no_intent, nodes.size()); // no intent to tie them to: freed now, as before
+        return;
+    }
+    {
+        std::scoped_lock lock{b.s12_mutex};
+        auto& kept = b.s12_kept[last.seq];
+        kept.job = last.job;
+        kept.at = from;
+        kept.bytes += bytes;
+        for (auto& node : nodes) {
+            b.s12_alive.insert(&node.mapped());
+            kept.nodes.push_back(std::move(node));
+        }
+        b.s12_bytes_now += bytes;
+        b.s12_bytes_peak = std::max(b.s12_bytes_peak, b.s12_bytes_now);
+    }
+    MapBooks::Add(b.s12_recorder_ns, MapNs(from));
+}
+
+void NativeRenderer::ReportS12() {
+    MapBooks& b = Map();
+    using B = MapBooks;
+    b.S12Sweep(); // what the applies left for a lower job's recording
+    size_t kept_now = 0, regions_now = 0, old = 0;
+    u64 bytes_now = 0, bytes_peak = 0, oldest_ms = 0;
+    const auto now = std::chrono::steady_clock::now();
+    {
+        std::scoped_lock lock{b.s12_mutex};
+        kept_now = b.s12_kept.size();
+        regions_now = b.s12_alive.size();
+        bytes_now = b.s12_bytes_now;
+        bytes_peak = std::exchange(b.s12_bytes_peak, b.s12_bytes_now);
+        for (const auto& [seq, kept] : b.s12_kept) {
+            const u64 ms = u64(std::chrono::duration_cast<std::chrono::milliseconds>(now - kept.at).count());
+            oldest_ms = std::max(oldest_ms, ms);
+            if (ms >= 10000) ++old;
+        }
+    }
+    LOG_WARNING(Render_Vulkan,
+                "FEAT-SGT-079 downstream S12 in 10 s (regions taken out kept whole until the sequencer "
+                "applied their intent and the jobs below it are recorded): taken out {} by a make (merge "
+                "or grow), {} by a drop ({} MB); freed at once as before (no intent) {}; freed by the "
+                "sequencer {} ({} MB), longest kept {} jobs, {} us; at their intent's apply a lower job "
+                "not yet recorded {} (must be 0 in turn), job books unable to say (freed on the apply; "
+                "must be 0) {}; view builds that kept a taken-out region {} (0 in turn), that met one already freed "
+                "{} (must be 0); now kept {} regions under {} intents, {} MB (peak {} MB), oldest {} ms, "
+                "kept 10 s or more {} (must be 0); recorders {} us, sequencer {} us",
+                B::Take(b.s12_retired[0]), B::Take(b.s12_retired[1]), B::Take(b.s12_retired_bytes) >> 20,
+                B::Take(b.s12_no_intent), B::Take(b.s12_freed), B::Take(b.s12_freed_bytes) >> 20,
+                B::Take(b.s12_longest_jobs), B::Take(b.s12_longest_us), B::Take(b.s12_unrecorded),
+                B::Take(b.s12_no_witness), B::Take(b.s12_view_kept), B::Take(b.s12_view_freed), regions_now,
+                kept_now, bytes_now >> 20, bytes_peak >> 20, oldest_ms, old, B::Take(b.s12_recorder_ns) / 1000,
+                B::Take(b.s12_ns) / 1000);
 }
 
 void NativeRenderer::S11Unpublished() {

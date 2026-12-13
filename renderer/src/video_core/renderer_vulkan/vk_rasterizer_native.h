@@ -114,12 +114,12 @@ class ComputePipeline;
 
 /// FEAT-SGT-079: SHADGT_RECORDER_B_DOWNSTREAM's level (0 off, 1-DownstreamTop). The one parse:
 /// every reader takes the level from here, so a new level cannot be half accepted.
-inline constexpr int DownstreamTop = 11;
+inline constexpr int DownstreamTop = 12;
 inline int DownstreamEnvLevel() {
     const char* env = std::getenv("SHADGT_RECORDER_B_DOWNSTREAM");
-    // FEAT-SGT-079 (S10, S11): "10" and "11" (and no further digit) are levels 10 and 11; the rest
-    // as before (one digit: "12" to "19" stay level 1).
-    if (env && env[0] == '1' && (env[1] == '0' || env[1] == '1') && !(env[2] >= '0' && env[2] <= '9')) {
+    // FEAT-SGT-079 (S10-S12): "10" to "12" (and no further digit) are levels 10 to 12; the rest
+    // as before (one digit: "13" to "19" stay level 1).
+    if (env && env[0] == '1' && env[1] >= '0' && env[1] <= '2' && !(env[2] >= '0' && env[2] <= '9')) {
         return 10 + (env[1] - '0');
     }
     return env && env[0] >= '1' && env[0] <= '9' ? env[0] - '0' : 0;
@@ -2725,6 +2725,18 @@ private:
     /// The live map changed while S10 was not in force (no intent): every view stays off.
     void S11Unpublished();
     void ReportS11();
+    /// FEAT-SGT-079 (SHADGT_RECORDER_B_DOWNSTREAM=12, S12): as S11, and a region taken out of the
+    /// map (merge, grow, drop) stays whole (buffer and books) until the sequencer has applied the
+    /// intent that took it out and every job below that intent's is recorded; then the sequencer
+    /// frees it. A view of a lower job that left that intent out keeps its region.
+    bool S12() const {
+        return DownstreamLevel() >= 12 && S11();
+    }
+    using RegionNode = std::map<VAddr, Region>::node_type;
+    /// The regions this thread took out (whole), tied to its last intent that took regions out;
+    /// freed now (as before) when there is none.
+    void S12Retire(std::vector<RegionNode>&& nodes, u32 site);
+    void ReportS12();
     enum S5Kind : u32 {
         S5UploadDone = 1, S5UploadUse, S5InitDone, S5InitUse, S5WbDeferred, S5WbPulled, S5WbCopied, S5Kinds
     };

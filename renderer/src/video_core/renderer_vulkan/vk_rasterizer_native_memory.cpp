@@ -341,6 +341,8 @@ u32 NativeRenderer::DropRegionsOver(VAddr address, u64 size, u32 mirror_reason) 
     S10EmitScope s10_emit{*this}; // FEAT-SGT-079 (S10): its intent, once the locks are released
     u32 dropped = 0;
     std::vector<std::pair<VAddr, VAddr>> map_dropped; // FEAT-SGT-079 (SHADGT_RECORDER_B_MAP=1)
+    const bool retire = S12(); // FEAT-SGT-079 (S12): dropped regions stay whole until freed
+    std::vector<RegionNode> kept;
     {
         std::unique_lock map_lock{buffer_map_mutex}; // OPT-010
         for (auto it = regions.begin(); it != regions.end();) {
@@ -352,13 +354,18 @@ u32 NativeRenderer::DropRegionsOver(VAddr address, u64 size, u32 mirror_reason) 
                 NoteHistory(it->second.begin, it->second.end - it->second.begin, 11,
                             0); // DIAG-187 (diagnosis)
                 NoteOwnedMapChange(); // PERF-GT7-133
-                it = regions.erase(it);
+                if (retire) {
+                    kept.push_back(regions.extract(it++)); // FEAT-SGT-079 (S12)
+                } else {
+                    it = regions.erase(it);
+                }
                 ++dropped;
             } else {
                 ++it;
             }
         }
         if (dropped != 0) RebuildRegionIndex(); // PERF-SGT-046
+        if (!kept.empty()) S12Retire(std::move(kept), 1); // FEAT-SGT-079 (S12)
     }
     for (const auto& [from, to] : map_dropped) { // FEAT-SGT-079: its page books go with it
         NoteMapChange(MapRegionDropped, from, to);

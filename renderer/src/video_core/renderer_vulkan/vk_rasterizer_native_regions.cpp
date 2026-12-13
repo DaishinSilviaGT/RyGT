@@ -70,6 +70,11 @@ NativeRenderer::Region* NativeRenderer::MakeRegion(VAddr address, u64 size, bool
     }
     std::vector<Region> merged;
     static_assert(std::is_nothrow_move_constructible_v<Region>);
+    // FEAT-SGT-079 (S12): regions taken in stay whole in their nodes (a lower job's view may
+    // still use them); `olds` names the regions taken in either way.
+    const bool retire = S12();
+    std::vector<RegionNode> kept;
+    std::vector<Region*> olds;
     Region region;
     size_t region_count;
     {
@@ -77,6 +82,7 @@ NativeRenderer::Region* NativeRenderer::MakeRegion(VAddr address, u64 size, bool
         region_count = regions.size();
     }
     merged.reserve(region_count);
+    if (retire) kept.reserve(region_count); // FEAT-SGT-079 (S12): the callback must not throw
     retired_watch_ranges.reserve(retired_watch_ranges.size() + region_count);
     // FIX-SGT-012 (SHADGT_REGION_AVOID_LISTED=0: as before): a region never grows or merges into a
     // listed in-place range the asked range does not reach and no region there holds already.
@@ -128,17 +134,25 @@ NativeRenderer::Region* NativeRenderer::MakeRegion(VAddr address, u64 size, bool
                 .memory = Native::Rhi::MemoryKind::DeviceLocal, .name = "native region"});
             map_lock.lock();
             return bool(region.buffer);
-        }, [&](Region&& old) {
+        }, [&](RegionNode&& node) {
+                Region& old = node.mapped();
                 retired_watch_ranges.emplace_back(old.begin, old.end);
                 ChunkGateChange(old.begin, old.end); // FEAT-SGT-079
                 NoteMapChange(MapRegionTakenIn); // FEAT-SGT-079 (SHADGT_RECORDER_B_MAP=1)
-                merged.push_back(std::move(old));
+                if (retire) {
+                    kept.push_back(std::move(node)); // FEAT-SGT-079 (S12): the node stays where it is
+                } else {
+                    merged.push_back(std::move(old));
+                }
                 ++regions_taken_in;
         }, RegionGrowSlack());
         NoteOwnedMapChange(); // PERF-GT7-133: regions may have been taken out
         RebuildRegionIndex(); // PERF-SGT-046
         if (action == Native::RegionMergeDisposition::Preserve) return nullptr;
     }
+    olds.reserve(merged.size() + kept.size());
+    for (auto& old : merged) olds.push_back(&old);
+    for (auto& node : kept) olds.push_back(&node.mapped()); // FEAT-SGT-079 (S12)
     ++buffer_generation; // OPT-003: regions are taken in or made
     buffer_log.Note(begin, end); // OPT-010
     // DIAG-SGT-013: a region that covers part of a listed in-place range, and what asked for it.
@@ -150,7 +164,7 @@ NativeRenderer::Region* NativeRenderer::MakeRegion(VAddr address, u64 size, bool
         LOG_WARNING(Render_Vulkan,
                     "DIAG-SGT-013: region {:#x}-{:#x} over a listed in-place range; asked {:#x}+{:#x} "
                     "({}), {} regions taken in, frame {}",
-                    begin, end, address, size, write ? "write" : "read", merged.size(), frame);
+                    begin, end, address, size, write ? "write" : "read", olds.size(), frame);
     }
     // GPU-only guest allocations need not have CPU-importable backing. They still need
     // storage for shader writes (including the terrain's persistent shadow map).
@@ -163,8 +177,8 @@ NativeRenderer::Region* NativeRenderer::MakeRegion(VAddr address, u64 size, bool
         return !(env && env[0] == '0');
     }();
     std::vector<Native::RegionInitRange> covered;
-    covered.reserve(merged.size());
-    for (const auto& old : merged) covered.push_back({old.begin,old.end});
+    covered.reserve(olds.size());
+    for (const Region* old : olds) covered.push_back({old->begin,old->end});
     const auto gaps = Native::RegionInitGaps(begin,end,covered);
     u64 guest_init_bytes = 0;
     for (const auto gap : gaps) guest_init_bytes += gap.end-gap.begin;
@@ -202,21 +216,28 @@ NativeRenderer::Region* NativeRenderer::MakeRegion(VAddr address, u64 size, bool
     }
     // Retain the existing transfer dependency before restoring authoritative data.
     // Planned guest gaps and old GPU ranges are disjoint.
-    if (!merged.empty()) {
+    if (!olds.empty()) {
         s.list->Barrier(Native::Rhi::ScopeTransfer, Native::Rhi::ScopeTransfer);
     }
-    for (auto& old : merged) {
+    for (Region* const old_ptr : olds) {
+        Region& old = *old_ptr;
         s.cmd.copyBuffer(vk::Buffer{Handle<VkBuffer_T>(old.buffer->NativeHandle())}, dst,
                          vk::BufferCopy{.srcOffset = 0,
                                         .dstOffset = old.begin - begin,
                                         .size = old.end - old.begin});
-        s.keep.push_back(std::move(old.buffer)); // freed once the list ran
+        // FEAT-SGT-079 (S12): a kept region keeps its buffer (freed with it by the sequencer).
+        if (!retire) s.keep.push_back(std::move(old.buffer)); // freed once the list ran
         // FIX-173: CPU writes to it not copied in yet are copied in at the new one's next use.
         std::scoped_lock books{write_books_mutex}; // FEAT-SGT-079
         region.dirty_pages.insert(region.dirty_pages.end(), old.dirty_pages.begin(),
                                   old.dirty_pages.end());
-        region.cpu_pages->merge(*old.cpu_pages);
-        region.gpu_pages->merge(*old.gpu_pages);
+        if (retire) { // FEAT-SGT-079 (S12): copied, so a kept region keeps its books
+            region.cpu_pages->insert(old.cpu_pages->begin(), old.cpu_pages->end());
+            region.gpu_pages->insert(old.gpu_pages->begin(), old.gpu_pages->end());
+        } else {
+            region.cpu_pages->merge(*old.cpu_pages);
+            region.gpu_pages->merge(*old.gpu_pages);
+        }
         region.dirty_sorted = false;
         region.dirty_any.Set(!region.dirty_pages.empty());
     }
@@ -231,21 +252,21 @@ NativeRenderer::Region* NativeRenderer::MakeRegion(VAddr address, u64 size, bool
     DropMirrors(begin, end - begin); // NAT-150: reads there use the region from now on
     NATIVE_DIAGNOSTIC(++stats.regions_made);
 #if !defined(NDEBUG)
-    if (end-begin >= 4_MB && !merged.empty()) {
+    if (end-begin >= 4_MB && !olds.empty()) {
         LOG_INFO(Render_Vulkan,
             "NAT-REGION-INIT: begin={:#x} bytes={} guest-init={} gpu-retained={} gaps={} old-regions={}",
-            begin,end-begin,guest_init_bytes,end-begin-guest_init_bytes,gaps.size(),merged.size());
+            begin,end-begin,guest_init_bytes,end-begin-guest_init_bytes,gaps.size(),olds.size());
     }
     LOG_INFO(Render_Vulkan, "NAT-114: region {:#x}+{:#x} on the GPU ({} taken in)", begin,
-             end - begin, merged.size());
+             end - begin, olds.size());
 #endif
-    NoteHistory(begin, end - begin, 10, merged.size()); // DIAG-187 (diagnosis)
+    NoteHistory(begin, end - begin, 10, olds.size()); // DIAG-187 (diagnosis)
     std::unique_lock map_lock{buffer_map_mutex}; // OPT-010
     NoteOwnedMapChange(); // PERF-GT7-133
     auto [it, inserted] = regions.emplace(begin, std::move(region));
     RebuildRegionIndex(); // PERF-SGT-046
     // FEAT-SGT-079 (SHADGT_RECORDER_B_MAP=1): its page books are carried over by page (no event).
-    NoteMapChange(merged.empty() ? MapRegionMade : merged.size() == 1 ? MapRegionGrown : MapRegionMerged,
+    NoteMapChange(olds.empty() ? MapRegionMade : olds.size() == 1 ? MapRegionGrown : MapRegionMerged,
                   begin, end);
     if (map_count && !fc_marks.empty()) { // PERF-GT7-262: the marks filed above, as a flush's
         std::vector<VAddr> fc_pages;
@@ -253,6 +274,7 @@ NativeRenderer::Region* NativeRenderer::MakeRegion(VAddr address, u64 size, bool
         MapDownloadsSet(std::move(fc_marks));
         MapPagesSet(MapRegionDirty, std::move(fc_pages));
     }
+    if (!kept.empty()) S12Retire(std::move(kept), 0); // FEAT-SGT-079 (S12): its copies are recorded
     return &it->second;
 }
 
