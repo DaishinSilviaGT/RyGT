@@ -107,7 +107,7 @@ void PipelineCache::FinishBuild(PipelineBuild& build) {
         build.pipeline = std::make_unique<GraphicsPipeline>(
             instance, scheduler, desc_heap, profile, build.key, *pipeline_cache, build.infos,
             build.runtime_infos, build.fetch ? &*build.fetch : nullptr, build.modules, build.sdata,
-            build.preloading);
+            build.preloading, build.try_whole_binary);
         // The copies were only needed while building; draws use the cached infos.
         build.pipeline->SetStageInfos(build.canonical);
         build.info_copies = {};
@@ -472,6 +472,10 @@ bool PipelineCache::FinishBuildUnlocked(const std::shared_ptr<PipelineBuild>& bu
 
 std::shared_ptr<PipelineCache::PipelineBuild> PipelineCache::StartPipelineBuild(bool urgent, bool in_order) {
     auto build = MakePipelineBuild();
+    // PERF-SGT-471: check the release history under the lookup lock, before the worker runs.
+    // New pipelines go straight to libraries without a file probe.
+    build->try_whole_binary = instance.IsPipelineBinaryWholeOnly() && instance.IsWholePrewarm() &&
+                              instance.IsAmdRdna2() && released_graphics.contains(build->key);
     // FIX-SGT-411: a draw's build with a shader the store lacked shows the compile notice.
     if (std::ranges::any_of(build->infos, [](const Shader::Info* info) {
             return info && info->new_this_session;

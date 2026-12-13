@@ -1241,6 +1241,7 @@ struct PipelineCache::PipelineBuild {
     bool preloading{};
     // FEAT-GTS-470: a precompile build of only the stage libraries (PrecompileLibrariesOnly).
     bool libraries_only{};
+    bool try_whole_binary{}; // PERF-SGT-471: a released RDNA2 pipeline, checked before queueing.
     // FIX-SGT-440: the precompile's stored key name, for the record of builds finished so far.
     std::string stored_name;
     // FIX-SGT-086: built for a draw of the game (on demand or read ahead from the command stream,
