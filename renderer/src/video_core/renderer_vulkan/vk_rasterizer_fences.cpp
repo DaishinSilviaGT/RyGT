@@ -87,6 +87,7 @@ void NoteHeldLabelAbFlip() {
 
 void Rasterizer::FlushDeferredFences() {
     if (deferred_unflushed.exchange(false, std::memory_order_acq_rel)) {
+        const Scheduler::CpuReadScope cpu_reads; // FEAT-SGT-079 (S5, check)
         scheduler.Flush();
 #ifdef RYTY_GPU
         if (native && NativeFenceBatchInterval() > 0) last_native_fence_submit_ns.store(
@@ -334,6 +335,7 @@ bool Rasterizer::DeferFenceSignal(VAddr address, Common::UniqueFunction<void>&& 
             g_held_ab_submits[HeldLabelAbArm()].fetch_add(1, std::memory_order_relaxed);
         }
 #endif
+        const Scheduler::CpuReadScope cpu_reads; // FEAT-SGT-079 (S5, check)
         scheduler.Flush();
         deferred_unflushed.store(false, std::memory_order_relaxed);
     } else {

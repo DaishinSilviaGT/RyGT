@@ -2587,6 +2587,36 @@ private:
     bool S3() const {
         return DownstreamLevel() >= 3 && Downstream();
     }
+    /// FEAT-SGT-079 (SHADGT_RECORDER_B_DOWNSTREAM=5, S5): uploads, image inits and write-backs are
+    /// noted by markers in the recording owner's own ring right where their commands are; the
+    /// command thread meets the markers in GPU order and keeps the books (S5Books,
+    /// writebacks.cpp). The commands are still recorded where they were (see the build account).
+    bool S5() const {
+        return DownstreamLevel() >= 5 && S3();
+    }
+    enum S5Kind : u32 {
+        S5UploadDone = 1, S5UploadUse, S5InitDone, S5InitUse, S5WbDeferred, S5WbPulled, S5WbCopied, S5Kinds
+    };
+    struct S5Note {
+        u32 kind = 0, owner = 0;
+        u64 id = 0, a = 0, b = 0, key = 0, frame = 0;
+        std::vector<u64> list;
+    };
+    struct S5Books;
+    std::atomic<S5Books*> s5_books{nullptr}; ///< made once, never freed (markers may run late)
+    void InstallS5();
+    /// The ring a marker after what `s` recorded so far goes into (nullptr: none, counted).
+    CommandRing* S5Ring(Stream& s);
+    void S5Mark(Stream& s, S5Note&& note);
+    static void S5NoteUploaded(Native::ImageEntry& entry); ///< the registry's hook (recorder)
+    void S5Uploaded(Stream& s); ///< after RecordUploads: a marker per upload it made
+    void S5Inited(Stream& s, std::vector<u64>& inited); ///< after RecordPendingImageInit
+    /// Before the work's draw: a marker per bound picture whose upload or init the command
+    /// thread has not met yet.
+    void S5Uses(Stream& s, std::span<const Native::ImageEntry* const> bound);
+    static u64 S5Id(const Native::ImageEntry* entry);
+    static u64 S5Job();
+    void ReportS5();
     static constexpr u32 MarkOwners = Scheduler::MergeFollow::Owners;
     static constexpr u32 MarkStreams = 3; ///< stream, hud_stream, hud_black_stream
     static constexpr u64 PublishRing = 256;
@@ -2804,9 +2834,10 @@ private:
     /// a wrong hand-off from a race), 0 off.
     int binder_mode = 0;
     /// FEAT-SGT-079: SHADGT_RECORDER_B_DOWNSTREAM=1 set at all (keeps the off path inline).
+    /// Every level DownstreamLevel() takes (1-5): a level missed here reads the turn word.
     static inline const bool downstream_env = [] {
         const char* env = std::getenv("SHADGT_RECORDER_B_DOWNSTREAM");
-        return env && env[0] >= '1' && env[0] <= '4';
+        return env && env[0] >= '1' && env[0] <= '5';
     }();
     RecordContext& Ctx() {
         RecordContext* mine = t_ctx;

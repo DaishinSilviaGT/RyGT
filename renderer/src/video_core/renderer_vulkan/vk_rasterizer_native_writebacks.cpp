@@ -1,5 +1,7 @@
 // REFACTOR-SGT-308: NativeRenderer's image writebacks, upload chunks and descriptor pools, moved from vk_rasterizer_native.cpp.
 #include "video_core/renderer_vulkan/vk_rasterizer_native_internal.h"
+#include <map>
+#include <unordered_set>
 
 namespace Vulkan {
 
@@ -71,6 +73,10 @@ void NativeRenderer::QueueWriteback(const Native::ImageEntry* entry) {
     });
     frame_writebacks.push_back(const_cast<Native::ImageEntry*>(entry));
     TagWriteback(entry, true); // FEAT-SGT-079
+    if (s5_books.load(std::memory_order_relaxed)) [[unlikely]] { // FEAT-SGT-079 (S5): into the deferred book
+        S5Mark(Ctx().stream, {.kind = S5WbDeferred, .id = S5Id(entry), .a = entry->info.guest_address,
+                              .b = entry->info.guest_size, .key = S5Job(), .frame = frame});
+    }
 }
 
 // PERF-GT7-044: work that writes memory a waiting picture covers comes after that picture, as the
@@ -122,6 +128,9 @@ void NativeRenderer::WritebacksBefore(VAddr address, u64 size) {
             WbQueue().push_back(entry);
         }
         writebacks_due = true;
+        if (s5_books.load(std::memory_order_relaxed)) [[unlikely]] { // FEAT-SGT-079 (S5): pulled forward here
+            S5Mark(Ctx().stream, {.kind = S5WbPulled, .id = S5Id(entry), .key = S5Job(), .frame = frame});
+        }
         return true;
     });
     if (reached) GateNoteOwn(GateSite::WritebacksBefore, differs, left);
@@ -514,6 +523,9 @@ void NativeRenderer::FlushWritebacks() {
     }();
     std::vector<DeferredCopies> deferred;
     std::vector<std::pair<VAddr, VAddr>> deferred_ranges;
+    // FEAT-SGT-079 (S5): the pictures whose copies this flush recorded, for the marker after them.
+    const bool s5 = s5_books.load(std::memory_order_relaxed) != nullptr;
+    std::vector<u64> s5_copied;
     // PERF-SGT-449: the re-tiling's closing barrier (transfer to transfer and host) is left out
     // when a wider one comes straight after it: the region copies' (all writes to transfer) or,
     // at the flush's end, the closing full barrier, which then takes in the host too. ~20 a
@@ -645,6 +657,7 @@ void NativeRenderer::FlushWritebacks() {
                 std::terminate();
             }
             NATIVE_DIAGNOSTIC(++stats.writebacks);
+            if (s5) s5_copied.push_back(S5Id(entry)); // FEAT-SGT-079 (S5)
             continue;
         }
         // FIX-SGT-140 (RyGT #103): what RecordDownload makes (the tiling parameters, a 64 KB
@@ -700,6 +713,7 @@ void NativeRenderer::FlushWritebacks() {
             }
             batch_ranges.emplace_back(address, address + size);
             NATIVE_DIAGNOSTIC(++stats.writebacks);
+            if (s5) s5_copied.push_back(S5Id(entry)); // FEAT-SGT-079 (S5)
             if (!plan.scatter.empty() || !plan.copies.empty()) {
                 // GTS consumes the downloaded bytes in its native region. They are copied in
                 // once the batch is finished (PERF-GTS-462: for the whole batch at once).
@@ -747,6 +761,9 @@ void NativeRenderer::FlushWritebacks() {
         for (auto& part : plan.imports) s.imported_view_leases.push_back(std::move(part.lease));
     }
     flush_deferred(true);
+    if (!s5_copied.empty()) { // FEAT-SGT-079 (S5): after the copies, in this list
+        S5Mark(s, {.kind = S5WbCopied, .frame = frame, .list = std::move(s5_copied)});
+    }
     writebacks.clear();
     writebacks_due = false;
     s.pipelines.Invalidate(); // the re-tiling binds its own pipeline
@@ -791,7 +808,9 @@ void NativeRenderer::PrepareImages(std::span<const Native::ImageEntry* const> bo
         return entry && entry->from_cpu && registry->UploadDue(*entry);
     });
     const bool uploads = bound_stale || registry->HasPendingUploads();
+    const bool s5 = s5_books.load(std::memory_order_relaxed) != nullptr; // FEAT-SGT-079 (S5)
     if (!init && !uploads) {
+        if (s5) [[unlikely]] S5Uses(Ctx().stream, bound);
         return;
     }
     GateNote(GateSite::Images); // FEAT-SGT-079: device-wide queues, recorded by who comes first
@@ -802,9 +821,10 @@ void NativeRenderer::PrepareImages(std::span<const Native::ImageEntry* const> bo
     Stream& s = Ctx().stream;
     trace.Next(2);
     EndRendering();
+    std::vector<u64> s5_inited; // FEAT-SGT-079 (S5)
     if (init) {
         trace.Next(3);
-        device->RecordPendingImageInit(*s.list);
+        device->RecordPendingImageInit(*s.list, s5 ? &s5_inited : nullptr);
     }
     if (uploads) {
         trace.Next(4);
@@ -818,6 +838,11 @@ void NativeRenderer::PrepareImages(std::span<const Native::ImageEntry* const> bo
         s.pipelines.Invalidate(); // the uploads bind their own pipelines
         ForgetBindings(s);            // OPT-014: and their own bindings
     }
+    if (s5) [[unlikely]] { // FEAT-SGT-079 (S5): after the inits and uploads, before the work
+        S5Inited(s, s5_inited);
+        S5Uploaded(s);
+        S5Uses(s, bound);
+    }
 }
 
 void NativeRenderer::PrepareImages(const DrawBindings& b) {
@@ -826,6 +851,301 @@ void NativeRenderer::PrepareImages(const DrawBindings& b) {
     bound.insert(bound.end(), b.sampled.begin(), b.sampled.end());
     bound.insert(bound.end(), b.stored.begin(), b.stored.end());
     PrepareImages(std::span<const Native::ImageEntry* const>{bound.data(), bound.size()});
+}
+
+// FEAT-SGT-079 (SHADGT_RECORDER_B_DOWNSTREAM=5, S5): the books of uploads, image inits and
+// write-backs kept by the command thread. A recorder puts a marker into its own ring right after
+// the commands of an upload, an init or a write-back copy (and where a deferred picture is queued
+// or pulled forward, and before a work that binds a picture whose upload or init the command
+// thread has not met yet); the command thread runs the markers as it replays the rings, so in GPU
+// order. It decides nothing the recorder records yet: what it would place elsewhere is counted,
+// and the checks read the order it really replayed. Recorders read two tables it writes as hints
+// only (a stale hint costs one marker more or less, never a wrong count).
+struct NativeRenderer::S5Books {
+    static constexpr u64 TableSize = u64{1} << 16;
+    std::array<std::atomic<u64>, S5Kinds> written{}, run{};
+    std::atomic<u64> no_list{0}, no_ring{0};
+    /// Picture number << 24 | its upload met last (command thread); images whose init a recorder
+    /// noted, and whose init the command thread met (by native handle).
+    std::unique_ptr<std::atomic<u64>[]> upload_met{new std::atomic<u64>[TableSize]{}};
+    std::unique_ptr<std::atomic<u64>[]> init_noted{new std::atomic<u64>[TableSize]{}};
+    std::unique_ptr<std::atomic<u64>[]> init_met{new std::atomic<u64>[TableSize]{}};
+    Scheduler::MergeFollow* follow = nullptr;
+    /// Command thread only.
+    struct Upload {
+        u64 serial = 0, key = 0;
+        u64 early_serial = 0, early_key = 0; ///< a use met before this upload
+        u32 owner = 0;
+    };
+    std::unordered_map<u64, Upload> uploads;
+    std::unordered_set<u64> inited;
+    struct Deferred {
+        u64 id = 0, key = 0, frame = 0;
+        u32 owner = 0;
+    };
+    std::map<std::pair<u64, u64>, Deferred> deferred; ///< by guest address and size, as frame_writebacks
+    u64 frame = 0;
+    std::atomic<u64> upload_differs{0}, upload_again{0}, use_early{0}, init_early{0}, no_job{0};
+    std::atomic<u64> wb_differs{0}, wb_dedup{0}, wb_replaced{0}, wb_pulled{0}, wb_frame_end{0};
+    std::atomic<u64> wb_copied_deferred{0}, frame_back{0}, ct_ns{0};
+
+    void Advance(u64 f) {
+        if (f > frame) { // the frame ended: what is still deferred goes back at its end
+            if (frame != 0) wb_frame_end.fetch_add(deferred.size(), std::memory_order_relaxed);
+            deferred.clear();
+            frame = f;
+        } else if (f < frame) {
+            frame_back.fetch_add(1, std::memory_order_relaxed);
+        }
+    }
+
+    void Run(const S5Note& n) {
+        const auto from = std::chrono::steady_clock::now();
+        run[n.kind].fetch_add(1, std::memory_order_relaxed);
+        switch (n.kind) {
+        case S5UploadDone: {
+            Upload& u = uploads[n.id];
+            if (n.a <= u.serial) { // what the book would skip: this content is there already
+                upload_again.fetch_add(1, std::memory_order_relaxed);
+                break;
+            }
+            if (u.early_serial != 0 && u.early_serial <= n.a) {
+                // A user of this upload ran before it; the book would place it at that user.
+                if (u.early_key != 0 && n.key != 0 && u.early_key < n.key) {
+                    upload_differs.fetch_add(1, std::memory_order_relaxed);
+                }
+                u.early_serial = u.early_key = 0;
+            }
+            u.serial = n.a;
+            u.key = n.key;
+            u.owner = n.owner;
+            upload_met[n.id & (TableSize - 1)].store(n.id << 24 | (n.a & 0xffffff), std::memory_order_relaxed);
+            break;
+        }
+        case S5UploadUse: {
+            Upload& u = uploads[n.id];
+            if (u.serial < n.a) {
+                // Check: the recorder saw this upload recorded before this work, and this work
+                // replays before it.
+                use_early.fetch_add(1, std::memory_order_relaxed);
+                u.early_serial = std::max(u.early_serial, n.a);
+                if (n.key != 0 && (u.early_key == 0 || n.key < u.early_key)) u.early_key = n.key;
+            } else if (u.serial == n.a) {
+                if (n.key == 0 || u.key == 0) {
+                    no_job.fetch_add(1, std::memory_order_relaxed);
+                } else if (n.key < u.key) { // job order puts the upload at this user
+                    upload_differs.fetch_add(1, std::memory_order_relaxed);
+                }
+            }
+            break;
+        }
+        case S5InitDone:
+            if (inited.size() > (u64{1} << 20)) inited.clear(); // old images; the hints keep them
+            for (const u64 handle : n.list) {
+                inited.insert(handle);
+                init_met[handle & (TableSize - 1)].store(handle, std::memory_order_relaxed);
+            }
+            break;
+        case S5InitUse:
+            if (!inited.contains(n.a)) init_early.fetch_add(1, std::memory_order_relaxed);
+            break;
+        case S5WbDeferred: {
+            Advance(n.frame);
+            const auto [it, fresh] = deferred.try_emplace({n.a, n.b});
+            if (!fresh) { // only the last drawn goes back
+                (it->second.owner != n.owner ? wb_dedup : wb_replaced).fetch_add(1, std::memory_order_relaxed);
+            }
+            it->second = {n.id, n.key, n.frame, n.owner};
+            break;
+        }
+        case S5WbPulled: {
+            Advance(n.frame);
+            const auto it = std::ranges::find_if(deferred, [&](const auto& d) { return d.second.id == n.id; });
+            if (it != deferred.end() && it->second.frame == n.frame && (n.key == 0 || it->second.key <= n.key)) {
+                wb_pulled.fetch_add(1, std::memory_order_relaxed);
+                deferred.erase(it);
+            } else { // the book has no such picture drawn before this writer
+                wb_differs.fetch_add(1, std::memory_order_relaxed);
+            }
+            break;
+        }
+        case S5WbCopied:
+            Advance(n.frame);
+            if (follow) follow->s5_wb_ran[n.owner].fetch_add(n.list.size(), std::memory_order_release);
+            for (const u64 id : n.list) {
+                if (std::ranges::any_of(deferred, [&](const auto& d) { return d.second.id == id; })) {
+                    wb_copied_deferred.fetch_add(1, std::memory_order_relaxed);
+                }
+            }
+            break;
+        default:
+            break;
+        }
+        ct_ns.fetch_add(u64(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                std::chrono::steady_clock::now() - from)
+                                .count()),
+                        std::memory_order_relaxed);
+    }
+};
+
+namespace {
+std::atomic<bool> g_s5_live{false};                  // FEAT-SGT-079 (S5)
+thread_local std::vector<Native::ImageEntry*> t_s5_uploaded; // filled inside RecordUploads
+} // namespace
+
+void NativeRenderer::InstallS5() {
+    if (s5_books.load(std::memory_order_acquire)) {
+        return; // the owners' rings may come later: a marker without one is counted
+    }
+    auto* const books = new S5Books{}; // never freed: markers may still be replayed at teardown
+    books->follow = &merge_follow;
+    merge_follow.s5_on = true;
+    g_s5_live.store(true, std::memory_order_relaxed);
+    s5_books.store(books, std::memory_order_release);
+    LOG_WARNING(Render_Vulkan, "FEAT-SGT-079: S5: uploads, image inits and write-backs are noted by markers "
+                               "in each owner's ring; the command thread keeps their books in GPU order "
+                               "and checks them (the recorders still record them where they did)");
+}
+
+u64 NativeRenderer::S5Id(const Native::ImageEntry* entry) {
+    static std::atomic<u64> next{1};
+    auto& slot = const_cast<std::atomic<u64>&>(entry->s5_id);
+    u64 id = slot.load(std::memory_order_relaxed);
+    if (id == 0) {
+        const u64 fresh = next.fetch_add(1, std::memory_order_relaxed);
+        id = slot.compare_exchange_strong(id, fresh, std::memory_order_relaxed) ? fresh : id;
+    }
+    return id;
+}
+
+u64 NativeRenderer::S5Job() {
+    return AmdGpu::DrawPipe::JobItem() ? 0 : AmdGpu::DrawPipe::JobNumber();
+}
+
+void NativeRenderer::S5NoteUploaded(Native::ImageEntry& entry) {
+    if (g_s5_live.load(std::memory_order_relaxed)) t_s5_uploaded.push_back(&entry);
+}
+
+CommandRing* NativeRenderer::S5Ring(Stream& s) {
+    S5Books* const books = s5_books.load(std::memory_order_acquire);
+    if (!books) {
+        return nullptr;
+    }
+    CommandRing* const ring = s.cmd.Ring();
+    if (!s.list) {
+        books->no_list.fetch_add(1, std::memory_order_relaxed);
+        return nullptr;
+    }
+    if (!ring || (ring != a_ring.get() && ring != b_ring.get())) {
+        books->no_ring.fetch_add(1, std::memory_order_relaxed);
+        return nullptr;
+    }
+    return ring;
+}
+
+void NativeRenderer::S5Mark(Stream& s, S5Note&& note) {
+    CommandRing* const ring = S5Ring(s);
+    if (!ring) {
+        return;
+    }
+    S5Books* const books = s5_books.load(std::memory_order_relaxed);
+    note.owner = ring == b_ring.get() ? 1 : 0;
+    const u32 owner = note.owner;
+    const bool copies = note.kind == S5WbCopied;
+    const u64 copied = note.list.size();
+    books->written[note.kind].fetch_add(1, std::memory_order_relaxed);
+    const u64 before = ring->Recorded();
+    ring->RecordMarker([books, n = std::move(note)](Scheduler&) { books->Run(n); });
+    // PERF-SGT-447: a marker is no command; a full barrier right before it is still the last.
+    if (s.full_barrier_ring == ring && s.full_barrier_mark == before) {
+        s.full_barrier_mark = ring->Recorded();
+    }
+    if (copies) merge_follow.s5_wb_written[owner].fetch_add(copied, std::memory_order_release);
+}
+
+void NativeRenderer::S5Uploaded(Stream& s) {
+    std::vector<Native::ImageEntry*> made;
+    made.swap(t_s5_uploaded);
+    if (made.empty() || !S5Ring(s)) {
+        return; // no marker: the upload count is left alone, so no user waits for one
+    }
+    const u64 key = S5Job();
+    for (Native::ImageEntry* entry : made) {
+        const u64 serial = entry->s5_uploads.fetch_add(1, std::memory_order_relaxed) + 1;
+        S5Mark(s, {.kind = S5UploadDone, .id = S5Id(entry), .a = serial, .key = key});
+    }
+}
+
+void NativeRenderer::S5Inited(Stream& s, std::vector<u64>& inited) {
+    if (inited.empty() || !S5Ring(s)) {
+        return;
+    }
+    S5Books* const books = s5_books.load(std::memory_order_relaxed);
+    for (const u64 handle : inited) {
+        books->init_noted[handle & (S5Books::TableSize - 1)].store(handle, std::memory_order_relaxed);
+    }
+    S5Mark(s, {.kind = S5InitDone, .key = S5Job(), .list = std::move(inited)});
+}
+
+void NativeRenderer::S5Uses(Stream& s, std::span<const Native::ImageEntry* const> bound) {
+    S5Books* const books = s5_books.load(std::memory_order_relaxed);
+    if (!books || bound.empty() || !s.list) {
+        return;
+    }
+    constexpr u64 mask = S5Books::TableSize - 1;
+    u64 key = ~u64{0};
+    for (const Native::ImageEntry* entry : bound) {
+        if (!entry) continue;
+        if (entry->from_cpu) {
+            const u64 serial = entry->s5_uploads.load(std::memory_order_relaxed);
+            const u64 id = serial ? entry->s5_id.load(std::memory_order_relaxed) : 0;
+            if (id != 0 && books->upload_met[id & mask].load(std::memory_order_relaxed) != (id << 24 | (serial & 0xffffff))) {
+                if (key == ~u64{0}) key = S5Job();
+                S5Mark(s, {.kind = S5UploadUse, .id = id, .a = serial, .key = key});
+            }
+        }
+        if (entry->image && entry->made_frame + 2 >= frame) { // inits follow the make closely
+            const u64 handle = entry->image->NativeHandle();
+            if (books->init_noted[handle & mask].load(std::memory_order_relaxed) == handle &&
+                books->init_met[handle & mask].load(std::memory_order_relaxed) != handle) {
+                if (key == ~u64{0}) key = S5Job();
+                S5Mark(s, {.kind = S5InitUse, .a = handle, .key = key});
+            }
+        }
+    }
+}
+
+void NativeRenderer::ReportS5() {
+    S5Books* const b = s5_books.load(std::memory_order_acquire);
+    if (!b) {
+        return;
+    }
+    Scheduler::MergeFollow& f = merge_follow;
+    const auto take = [](std::atomic<u64>& v) { return v.exchange(0, std::memory_order_relaxed); };
+    std::array<u64, S5Kinds> w{}, r{};
+    for (u32 k = 1; k < S5Kinds; ++k) {
+        w[k] = take(b->written[k]);
+        r[k] = take(b->run[k]);
+    }
+    const u64 upload_differs = take(b->upload_differs), wb_differs = take(b->wb_differs);
+    LOG_WARNING(Render_Vulkan,
+                "FEAT-SGT-079 downstream S5 in 10 s: markers written/run: uploads {}/{}, upload users {}/{}, "
+                "image inits {}/{}, init users {}/{}, write-backs deferred {}/{}, pulled forward {}/{}, copied "
+                "{}/{}; not noted: no list open {}, not an owner's ring {} | placed at a different position "
+                "than today {} (uploads {}, write-backs {}; must be 0 in turn); uploads the book would skip as "
+                "made already {}; write-backs deduplicated across recorders {} (by the same recorder {}), "
+                "pulled forward {}, left for the frame end {}, copied while still deferred {}; markers with no "
+                "job {}, frames going back {} | checks (must be 0): a user replayed before its upload {}, "
+                "before its image init {}; submits with a work tick {} (of them fences and labels {}) with "
+                "a write-back copy recorded before them and not met {} (fences and labels {}) | command "
+                "thread on markers {} us",
+                w[S5UploadDone], r[S5UploadDone], w[S5UploadUse], r[S5UploadUse], w[S5InitDone], r[S5InitDone],
+                w[S5InitUse], r[S5InitUse], w[S5WbDeferred], r[S5WbDeferred], w[S5WbPulled], r[S5WbPulled],
+                w[S5WbCopied], r[S5WbCopied], take(b->no_list), take(b->no_ring), upload_differs + wb_differs,
+                upload_differs, wb_differs, take(b->upload_again), take(b->wb_dedup), take(b->wb_replaced),
+                take(b->wb_pulled), take(b->wb_frame_end), take(b->wb_copied_deferred), take(b->no_job),
+                take(b->frame_back), take(b->use_early), take(b->init_early), take(f.s5_cpu_submits[0]),
+                take(f.s5_cpu_submits[1]), take(f.s5_cpu_early[0]), take(f.s5_cpu_early[1]), take(b->ct_ns) / 1000);
 }
 
 u32 NativeRenderer::FeedGpuMin() {

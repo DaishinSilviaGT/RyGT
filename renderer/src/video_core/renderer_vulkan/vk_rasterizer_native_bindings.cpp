@@ -1409,7 +1409,10 @@ vk::ImageView NativeRenderer::DepthStandIn(bool array, bool may_create) {
         }
         Stream& s = Begin();
         EndRendering();
-        device->RecordPendingImageInit(*s.list);
+        std::vector<u64> s5_inited; // FEAT-SGT-079 (S5)
+        const bool s5 = s5_books.load(std::memory_order_relaxed) != nullptr;
+        device->RecordPendingImageInit(*s.list, s5 ? &s5_inited : nullptr);
+        if (s5) S5Inited(s, s5_inited);
         s.cmd.clearDepthStencilImage(
             vk::Image{Handle<VkImage_T>(depth_stand_in->NativeHandle())}, vk::ImageLayout::eGeneral,
             vk::ClearDepthStencilValue{1.0f, 0},

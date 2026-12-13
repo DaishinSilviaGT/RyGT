@@ -40,6 +40,14 @@ Scheduler::ListKeyScope::~ListKeyScope() {
     t_list_key = saved;
 }
 
+namespace { thread_local bool t_cpu_read_submit = false; } // FEAT-SGT-079 (S5)
+Scheduler::CpuReadScope::CpuReadScope() noexcept : saved{t_cpu_read_submit} {
+    t_cpu_read_submit = true;
+}
+Scheduler::CpuReadScope::~CpuReadScope() {
+    t_cpu_read_submit = saved;
+}
+
 // FEAT-SGT-079 (S4): the command thread, and why a producer submits (MergeFollow::submits).
 namespace {
 thread_local bool t_command_thread = false;
@@ -1035,7 +1043,21 @@ u64 Scheduler::SubmitExecution(SubmitInfo& info) {
     const auto session_end = std::chrono::steady_clock::now();
 #endif
     info.AddSignal(work_semaphore.Handle(), signal_value);
-    if (ring) {
+    MergeFollow* const s5 = follow_requests && follow_requests->s5_on ? follow_requests : nullptr;
+    if (s5 && ring) [[unlikely]] {
+        // FEAT-SGT-079 (S5, check): the CPU may read after this submit (a fence or label one
+        // surely; held fences ride any): every write-back copy recorded so far (the caller's
+        // list is spliced above) must have been met by now.
+        std::array<u64, MergeFollow::Owners> written{};
+        for (u32 o = 0; o < MergeFollow::Owners; ++o) {
+            written[o] = s5->s5_wb_written[o].load(std::memory_order_acquire);
+        }
+        const bool fenced = t_cpu_read_submit;
+        ring->RecordControl([info, signal_value, s5, written, fenced](Scheduler& scheduler) mutable {
+            s5->CheckCpuRead(written, fenced);
+            scheduler.SubmitSessions(info, signal_value);
+        });
+    } else if (ring) {
         ring->RecordControl([info, signal_value](Scheduler& scheduler) mutable {
             scheduler.SubmitSessions(info, signal_value);
         });

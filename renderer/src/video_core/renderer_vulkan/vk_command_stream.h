@@ -126,6 +126,16 @@ public:
         PublishHeld(); // PERF-SGT-463: control commands are waited for
     }
 
+    /// FEAT-SGT-079 (S5): a function the command thread runs at this point of the ring, with no
+    /// GPU command: nothing put off until the next command (SetPreRecord) or the next emit
+    /// (SetBeforeEmit) runs for it, and it is published with what follows.
+    template <typename F>
+    void RecordMarker(F&& fn) {
+        using G = std::decay_t<F>;
+        auto build = [&](Extra&) -> G { return G(std::forward<F>(fn)); };
+        Emit<G, decltype(build), true>(0, build, &ExecControl<G>);
+    }
+
     /// Bytes recorded so far (a position the command thread reaches).
     u64 Recorded() const noexcept {
         return head_local;
@@ -243,9 +253,10 @@ private:
     }
 
     /// Layout: [Header][F][extra data]. F is built in place, after which it copies its data.
-    template <typename F, typename Build>
+    template <typename F, typename Build, bool Marker = false>
     void Emit(size_t extra_bytes, Build& build, ExecFn exec) {
         static_assert(alignof(F) <= 16);
+        if constexpr (!Marker) { // FEAT-SGT-079 (S5): a marker is no command
         if (pre_record) [[unlikely]] { // PERF-SGT-448 (cleared first: it records a command)
             const PreRecordFn fn = std::exchange(pre_record, nullptr);
             fn(pre_record_context);
@@ -256,6 +267,7 @@ private:
         }
         if (emit_watch) [[unlikely]] { // FEAT-SGT-079 (SHADGT_RECORDER_B_LOCKS=1): counted only
             emit_watch();
+        }
         }
         const size_t reserve = sizeof(Header) + sizeof(F) + extra_bytes + 32;
         u8* const base = Reserve(reserve);

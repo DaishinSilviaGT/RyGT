@@ -2793,6 +2793,9 @@ u32 ImageRegistry::RecordUploads(Rhi::CommandList& list, std::span<ImageEntry* c
         }
 #endif
         entry->last_stale = 255;
+        if (uploaded_hook) [[unlikely]] {
+            uploaded_hook(*entry); // FEAT-SGT-079 (S5)
+        }
         ++uploaded;
     }
     trace.Next(14, 0, pending.size());

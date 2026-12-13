@@ -713,6 +713,10 @@ void NativeRenderer::DispatchDirect() {
         PrepareImages();
     }
     if (b.region_writeback) ValidateRegionPlan(*b.region_writeback);
+    if (s5_books.load(std::memory_order_relaxed)) [[unlikely]] { // FEAT-SGT-079 (S5): the dispatch's users
+        S5Uses(Ctx().stream, b.sampled);
+        S5Uses(Ctx().stream, b.stored);
+    }
     const u64 program = pipeline->GetStage(Shader::SwStage::Compute).pgm_hash;
     const bool recorded = image_work || s.resource_recording_serial != work_before;
     bind_phase.reset();
@@ -1170,6 +1174,10 @@ void NativeRenderer::DispatchIndirect(VAddr address, u32 offset, u32 size) {
         PrepareImages();
     }
     if (b.region_writeback) ValidateRegionPlan(*b.region_writeback);
+    if (s5_books.load(std::memory_order_relaxed)) [[unlikely]] { // FEAT-SGT-079 (S5): the dispatch's users
+        S5Uses(Ctx().stream, b.sampled);
+        S5Uses(Ctx().stream, b.stored);
+    }
     GlobalBarrier();
     if (b.region_writeback) {
         ApplyRegionWritebackFallback(*b.region_writeback);
@@ -1400,7 +1408,10 @@ void NativeRenderer::ResolveDraw(const AmdGpu::Regs& regs) {
                 .usage = Native::Rhi::ImageUsageTransferSrc | Native::Rhi::ImageUsageTransferDst,
                 .name = "resolve format intermediate"});
             if (!scratch) UNREACHABLE_MSG("Unable to allocate resolve format intermediate");
-            device->RecordPendingImageInit(*s.list);
+            std::vector<u64> s5_inited; // FEAT-SGT-079 (S5)
+            const bool s5 = s5_books.load(std::memory_order_relaxed) != nullptr;
+            device->RecordPendingImageInit(*s.list, s5 ? &s5_inited : nullptr);
+            if (s5) S5Inited(s, s5_inited);
             auto middle = region;
             middle.dstSubresource.baseArrayLayer = 0;
             const vk::Image temporary{Handle<VkImage_T>(scratch->NativeHandle())};

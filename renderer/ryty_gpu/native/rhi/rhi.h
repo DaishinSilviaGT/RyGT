@@ -595,7 +595,8 @@ public:
     virtual void UseExternalTimeline(Fence* fence, std::function<u64()> current) = 0;
     /// Records the first layout change of the images created since the last call (Queue::Submit
     /// does it on its own); for lists another renderer runs, before any list using the images.
-    virtual void RecordPendingImageInit(CommandList& list) = 0;
+    /// FEAT-SGT-079 (S5): `inited`, when given, gets the native handles of those images.
+    virtual void RecordPendingImageInit(CommandList& list, std::vector<u64>* inited = nullptr) = 0;
     /// Whether images were created since the last RecordPendingImageInit.
     virtual bool PendingImageInit() = 0;
 };

@@ -172,6 +172,10 @@ public:
     std::atomic<bool> kept{false};
     std::atomic<bool> reused{false};
     std::atomic<u64> foreign_clock{0};
+    /// FEAT-SGT-079 (S5): its number in the command thread's books (0: none yet), and the
+    /// uploads recorded for it so far.
+    std::atomic<u64> s5_id{0};
+    std::atomic<u64> s5_uploads{0};
 
     /// NAT-120: GPU work rewrote the guest memory of this render target from its first byte
     /// (GT Sport clears depth buffers and pictures with a fill shader). Applied at the
@@ -303,6 +307,10 @@ public:
     /// (native mode starts watching CPU writes to it there).
     void SetUploadHook(std::function<void(ImageEntry&)> hook) {
         upload_hook = std::move(hook);
+    }
+    /// FEAT-SGT-079 (S5): called by RecordUploads after each upload it recorded.
+    void SetUploadedHook(std::function<void(ImageEntry&)> hook) {
+        uploaded_hook = std::move(hook);
     }
     /// NAT-105: every image overlapping [begin, end).
     void ForEachOverlapping(VAddr begin, VAddr end, const std::function<void(ImageEntry&)>& fn);
@@ -552,6 +560,7 @@ private:
     std::function<bool(VAddr, u64)> backing_validator;
     std::function<u64(VAddr, u64)> memory_clamp;
     std::function<void(ImageEntry&)> upload_hook;
+    std::function<void(ImageEntry&)> uploaded_hook; ///< FEAT-SGT-079 (S5)
     std::function<UploadSource(const ImageEntry&, Rhi::CommandList&)> upload_source;
     UploadStats upload_stats{};
     struct UploadTally {

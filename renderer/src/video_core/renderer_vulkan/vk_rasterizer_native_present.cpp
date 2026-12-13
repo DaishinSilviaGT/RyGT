@@ -684,6 +684,7 @@ void NativeRenderer::PrepareOrderLocked() {
                                            "owner's hand-overs, from what it submitted itself; no recorder "
                                            "submits there");
             }
+            if (S5()) InstallS5(); // FEAT-SGT-079 (S5): before the first run
             // FEAT-SGT-079 (SHADGT_RECORDER_B_FOLLOW=1): set before the first run is recorded.
             if (const char* env = std::getenv("SHADGT_RECORDER_B_FOLLOW"); env && env[0] == '1') {
                 f.strict = true;

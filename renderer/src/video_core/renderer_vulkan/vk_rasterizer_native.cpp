@@ -821,6 +821,9 @@ NativeRenderer::NativeRenderer(Rasterizer& rasterizer)
         }
     }
     VideoCore::DirectMemory::HoldReleasesForSplice(); // FIX-205
+    if (DownstreamLevel() >= 5) {
+        registry->SetUploadedHook(&NativeRenderer::S5NoteUploaded); // FEAT-SGT-079 (S5)
+    }
     registry->SetUploadHook([this](Native::ImageEntry& entry) {
         // PERF-GT7-052: small textures in GT7's per-frame memory are checked each frame instead
         // (their pages hold the data the game rewrites every frame: watched, every one of those

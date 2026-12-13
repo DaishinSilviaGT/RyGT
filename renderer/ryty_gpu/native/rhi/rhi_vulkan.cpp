@@ -549,7 +549,7 @@ public:
     }
     void Collect() override;
     void UseExternalTimeline(Fence* fence, std::function<u64()> current) override;
-    void RecordPendingImageInit(CommandList& list) override;
+    void RecordPendingImageInit(CommandList& list, std::vector<u64>* inited = nullptr) override;
     bool PendingImageInit() override {
         return init_work.Any(init_mutex, pending_init);
     }
@@ -1460,12 +1460,15 @@ void VulkanDevice::RecordImageInit(Vulkan::CmdBuf cmd,
     images.clear();
 }
 
-void VulkanDevice::RecordPendingImageInit(CommandList& list) {
+void VulkanDevice::RecordPendingImageInit(CommandList& list, std::vector<u64>* inited) {
     std::vector<std::pair<vk::Image, vk::ImageAspectFlags>> images;
     {
         std::scoped_lock lock{init_mutex};
         images.swap(pending_init);
         init_work.Publish(false);
+    }
+    if (inited) { // FEAT-SGT-079 (S5)
+        for (const auto& [image, aspect] : images) inited->push_back(reinterpret_cast<u64>(static_cast<VkImage>(image)));
     }
     RecordImageInit(static_cast<VulkanCommandList&>(list).C(), images);
 }

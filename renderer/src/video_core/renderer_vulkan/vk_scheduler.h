@@ -669,6 +669,26 @@ public:
             }
             pending_ticks.clear();
         }
+        /// FEAT-SGT-079 (S5): write-back copies each owner recorded (its thread, at the marker
+        /// after them) and the command thread met (that marker, in GPU order). Every submit with
+        /// a work tick carries the recorded counts (fences and labels, Scheduler::CpuReadScope,
+        /// counted apart); the command thread checks them before it submits. Set once, before
+        /// the first run.
+        bool s5_on = false;
+        std::array<std::atomic<u64>, Owners> s5_wb_written{}, s5_wb_ran{};
+        /// [0] every submit with a work tick, [1] those of fences and labels.
+        std::array<std::atomic<u64>, 2> s5_cpu_submits{}, s5_cpu_early{};
+        void CheckCpuRead(const std::array<u64, Owners>& written, bool fenced) {
+            s5_cpu_submits[0].fetch_add(1, std::memory_order_relaxed);
+            if (fenced) s5_cpu_submits[1].fetch_add(1, std::memory_order_relaxed);
+            for (u32 o = 0; o < Owners; ++o) {
+                if (s5_wb_ran[o].load(std::memory_order_relaxed) < written[o]) { // a copy not in this submit
+                    s5_cpu_early[0].fetch_add(1, std::memory_order_relaxed);
+                    if (fenced) s5_cpu_early[1].fetch_add(1, std::memory_order_relaxed);
+                    break;
+                }
+            }
+        }
         std::vector<u64> pending_guess; ///< command thread
         std::atomic<u64> guess_same{0}, guess_later{0}, guess_earlier{0};
         void Stamp(u64 signal) {
@@ -779,6 +799,18 @@ public:
 
     private:
         ListKey saved;
+    };
+    /// FEAT-SGT-079 (S5): while one is in scope on a thread, its submits are ones the CPU reads
+    /// guest memory after (fences, labels); with MergeFollow::s5_on they are checked.
+    class CpuReadScope {
+    public:
+        CpuReadScope() noexcept;
+        ~CpuReadScope();
+        CpuReadScope(const CpuReadScope&) = delete;
+        CpuReadScope& operator=(const CpuReadScope&) = delete;
+
+    private:
+        bool saved;
     };
 
     static std::mutex submit_mutex;
