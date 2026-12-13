@@ -1275,8 +1275,10 @@ void NativeRenderer::RecordDraw(bool is_indexed, u32 index_offset, const Indirec
                     continue;
                 }
                 made->needs_upload.store(false, std::memory_order_relaxed);
+                Native::NoteState(made, Native::StateUpload); // FEAT-SGT-079 (views2)
                 made->force_upload.store(false, std::memory_order_relaxed);
                 made->rewrite = Native::ImageEntry::Rewrite::Clear;
+                Native::NoteState(made, Native::StateRewrite); // FEAT-SGT-079 (views2)
                 Native::LockTime::NoteOrdered(Native::LockTime::OrdPicture); // FEAT-SGT-079 (ordered1)
                 made->rewrite_pattern = {0, 0};
                 made->rewrite_bytes = made->info.guest_size;
@@ -1843,7 +1845,7 @@ void NativeRenderer::RecordDraw(bool is_indexed, u32 index_offset, const Indirec
         // MirrorBuffer may process CPU writes after CommitPrepared. A changed
         // range invalidates both prepared bindings and vertices, not only vi.
         if(prepared->unmap_gen!=unmap_generation.load(std::memory_order_acquire) ||
-           prepared->sampler_drops!=samplers_dropped.load(std::memory_order_acquire) || // FIX-GTS-503
+           prepared->sampler_drops!=SamplersDropped() || // FIX-GTS-503
            !PreparedBuffersUntouched(*prepared,prepared->buffer_seq)) {
             from_prepared=false;prepared_vertices_valid=false;buffer_freshness_certified=false;
             Native::OrderedTiming::NotePrepared(Native::OrderedTiming::PreparedDropped);
@@ -2696,7 +2698,7 @@ void NativeRenderer::RecordDraw(bool is_indexed, u32 index_offset, const Indirec
         // The recorder owns log writes. Reuse only a successful check from this
         // Draw while its sequence is unchanged; otherwise scan the original ranges.
         if(!fast_reject && (prepared->unmap_gen!=unmap_generation.load(std::memory_order_acquire) ||
-           prepared->sampler_drops!=samplers_dropped.load(std::memory_order_acquire) || // FIX-GTS-503
+           prepared->sampler_drops!=SamplersDropped() || // FIX-GTS-503
            !(from_prepared && buffer_freshness_certified && buffer_log.Seq()==buffer_freshness_seq) &&
            !PreparedBuffersUntouched(*prepared,prepared->buffer_seq))) fast_reject=true;
         if(fast_reject) {
@@ -3317,7 +3319,7 @@ void NativeRenderer::RecordDraw(bool is_indexed, u32 index_offset, const Indirec
                                 const auto handle_key=reinterpret_cast<u64>(static_cast<VkSampler>(info.sampler));
                                 const bool diag=ParallelGateDiagEnabled();
                                 // FIX-GTS-503: what it vouched for may have been destroyed.
-                                if(const u64 drops=samplers_dropped.load(std::memory_order_acquire);drops!=parallel->sampler_proof_drops) {parallel->sampler_proof.Clear();parallel->sampler_proof_drops=drops;}
+                                if(const u64 drops=SamplersDropped();drops!=parallel->sampler_proof_drops) {parallel->sampler_proof.Clear();parallel->sampler_proof_drops=drops;}
                                 known=parallel->sampler_proof.Contains(info.sampler,handle_key);
                                 if(known) {if(diag)NATIVE_DIAGNOSTIC(++parallel->sampler_proof_hits);}
                                 else {

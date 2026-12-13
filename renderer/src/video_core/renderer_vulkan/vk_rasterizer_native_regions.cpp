@@ -463,6 +463,7 @@ NativeRenderer::Region* NativeRenderer::MakeRegion(VAddr address, u64 size, bool
 }
 
 void NativeRenderer::SortRegionWrites() {
+    V1EmitScope v1_emit{*this}; // FEAT-SGT-079 (S16): mirror intents, once the map lock is released
     Native::OrderedTiming::Scope ordered_timing{Native::OrderedTiming::SortRegionWrites}; // DIAG-SGT-023
     if (!has_pending_region_writes.exchange(false, std::memory_order_acq_rel)) {
         return;
@@ -702,10 +703,15 @@ void NativeRenderer::RebuildMirrorIndex() {
         mirror_ends.push_back(mirror.end);
         mirror_ptrs.push_back(&mirror);
     }
+    if (mirror_view) V1Rebuilt(); // FEAT-SGT-079 (S16): the change as a job-stamped intent
 }
 
 NativeRenderer::Mirror* NativeRenderer::MirrorHolding(VAddr address, u64 size) {
     MapLookup(); // FEAT-SGT-079 (SHADGT_RECORDER_B_MAP=1)
+    if (mirror_view) { // FEAT-SGT-079 (S16): a recorder in a job answers from its view
+        Mirror* found = nullptr;
+        if (V1Holding(address, size, found)) return found;
+    }
     const size_t i = size_t(std::upper_bound(mirror_begins.begin(), mirror_begins.end(), address) -
                             mirror_begins.begin());
     if (i == 0) {
@@ -1054,6 +1060,7 @@ bool NativeRenderer::RefreshMirror(Mirror& mirror) {
 }
 
 void NativeRenderer::MakePendingMirrors() {
+    V1EmitScope v1_emit{*this}; // FEAT-SGT-079 (S16): mirror intents, once the map lock is released
     HitReaderCheck(); // FEAT-SGT-079 (HITS): reads the mirrors' used frames
     Native::OrderedTiming::Scope ordered_timing{Native::OrderedTiming::MakePendingMirrors}; // DIAG-SGT-023
     {
@@ -1443,6 +1450,7 @@ void NativeRenderer::MakePendingMirrors() {
 }
 
 void NativeRenderer::DropMirrors(VAddr address, u64 size, u32 diagnostic_reason) {
+    V1EmitScope v1_emit{*this}; // FEAT-SGT-079 (S16): mirror intents, once the map lock is released
     HitReaderCheck(); // FEAT-SGT-079 (HITS): frees mirrors a record may name
     Native::OrderedTiming::Scope ordered_timing{Native::OrderedTiming::DropMirrors}; // DIAG-SGT-023
     // FEAT-SGT-079: in a work (the other recorder cannot change the maps then) asked only when a

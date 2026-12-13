@@ -663,6 +663,7 @@ ImageEntry* ImageRegistry::Find(const VideoCore::ImageInfo& info, bool render_ta
         if (render_target && info.num_samples == 1 && remember_fills) {
             if (auto fill = recent_fills.Find(info.guest_address, info.guest_size, frame)) {
                 result->rewrite = ImageEntry::Rewrite::Clear;
+                Native::NoteState(result, Native::StateRewrite); // FEAT-SGT-079 (views2)
                 Native::LockTime::NoteOrdered(Native::LockTime::OrdPicture); // FEAT-SGT-079 (ordered1)
                 result->rewrite_pattern = fill->pattern;
                 result->rewrite_bytes = info.guest_size;
@@ -712,10 +713,12 @@ ImageEntry* ImageRegistry::Find(const VideoCore::ImageInfo& info, bool render_ta
                 if (!other.from_cpu && other.info.props.is_depth != info.props.is_depth &&
                     other.info.size.width == info.size.width && other.info.size.height == info.size.height) {
                     other.possible_depth_twin.store(true, std::memory_order_release);
+                    Native::NoteState(other, Native::StateTwin); // FEAT-SGT-079 (views2)
                     possible = true;
                 }
             }
             result->possible_depth_twin.store(possible, std::memory_order_relaxed);
+            Native::NoteState(result, Native::StateTwin); // FEAT-SGT-079 (views2)
         }
         shard.images.emplace(info.guest_address, std::move(entry));
         IndexEntry(*result);
@@ -791,11 +794,13 @@ ImageEntry* ImageRegistry::Find(const VideoCore::ImageInfo& info, bool render_ta
         // (remembered above, under recent_fills_mutex).
         if (!remembered && zero_new && info.num_samples == 1) {
             result->rewrite = ImageEntry::Rewrite::Clear;
+            Native::NoteState(result, Native::StateRewrite); // FEAT-SGT-079 (views2)
             Native::LockTime::NoteOrdered(Native::LockTime::OrdPicture); // FEAT-SGT-079 (ordered1)
             result->rewrite_pattern = {0, 0};
             result->rewrite_bytes = info.guest_size;
         } else if (!remembered && info.num_samples == 1) {
             result->needs_upload.store(true, std::memory_order_relaxed);
+            Native::NoteState(result, Native::StateUpload); // FEAT-SGT-079 (views2)
             result->force_upload.store(true, std::memory_order_relaxed);
             QueueUpload(result);
         }
@@ -805,6 +810,7 @@ ImageEntry* ImageRegistry::Find(const VideoCore::ImageInfo& info, bool render_ta
 #endif
         LinkTexture(*result);
         result->needs_upload.store(true, std::memory_order_relaxed);
+        Native::NoteState(result, Native::StateUpload); // FEAT-SGT-079 (views2)
         QueueUpload(result);
     }
     return result;
@@ -816,6 +822,10 @@ void ImageRegistry::NoteChanges(std::span<const std::pair<VAddr, VAddr>> ranges,
     const u64 next = generation.load(std::memory_order_relaxed) + 1;
     for (const auto& [begin, end] : ranges) {
         changes[change_count++ % changes.size()] = {next, begin, end, kind};
+    }
+    if (const auto bump = g_gen_bump.load(std::memory_order_relaxed)) [[unlikely]] {
+        bump(generation, 2, 1); // FEAT-SGT-079 (S16, views2): stamped with the job
+        return;
     }
     generation.fetch_add(1, std::memory_order_acq_rel);
 }
@@ -1209,6 +1219,7 @@ void ImageRegistry::LinkTarget(ImageEntry& target) {
                 whole->sources.push_back({part, place});
             }
             whole->sources_dirty.store(true, std::memory_order_relaxed);
+            Native::NoteState(whole, Native::StateSources); // FEAT-SGT-079 (views2)
             std::scoped_lock part_lock{part->sources_mutex};
             part->dependents.push_back(whole);
             if (++stats.target_parts <= 600) {
@@ -1252,6 +1263,7 @@ void ImageRegistry::LinkTarget(ImageEntry& target) {
                 entry.sources.push_back({&target, place});
             }
             entry.sources_dirty.store(true, std::memory_order_relaxed);
+            Native::NoteState(entry, Native::StateSources); // FEAT-SGT-079 (views2)
             std::scoped_lock target_lock{target.sources_mutex};
             target.dependents.push_back(&entry);
         }
@@ -1303,6 +1315,7 @@ void ImageRegistry::LinkTexture(ImageEntry& texture) {
                     texture.sources.push_back({&other, place});
                 }
                 texture.sources_dirty.store(true, std::memory_order_relaxed);
+                Native::NoteState(texture, Native::StateSources); // FEAT-SGT-079 (views2)
                 std::scoped_lock target_lock{other.sources_mutex};
                 other.dependents.push_back(&texture);
                 return;
@@ -1614,6 +1627,7 @@ void ImageRegistry::MarkStale(ImageEntry& entry, Stale why) {
         entry.force_upload.store(true, std::memory_order_relaxed);
     }
     const bool already_dirty = entry.needs_upload.exchange(true);
+    Native::NoteState(entry, Native::StateUpload); // FEAT-SGT-079 (views2)
 #ifndef NDEBUG
     const u32 prior_uploads = entry.total_uploads.load(std::memory_order_relaxed);
     if (!already_dirty && entry.from_cpu && entry.info.guest_size >= (4ull << 20) &&
@@ -1867,8 +1881,13 @@ bool ImageRegistry::LayersRewritten(ImageEntry& entry, u64 frame) {
     if (!samples || !entry.from_cpu || layers < 16 || size <= (4ull << 20) ||
         size % layers != 0 || entry.gpu_backing_written.load(std::memory_order_acquire) ||
         !memory_clamp) return false;
-    // PERF-GTS-452: a change the background check found since the last look.
-    if (shared.changed.exchange(false, std::memory_order_acq_rel)) {
+    // PERF-GTS-452: a change the background check found since the last look. FEAT-SGT-079 (views2):
+    // read first; only a set flag is cleared, and that clear (with MarkStale) is the ordered write.
+    // The same as the exchange alone: the background check only ever sets the flag, so a load that
+    // finds it clear is the exchange ordered before that set, with or without the lock.
+    if (shared.changed.load(std::memory_order_acquire) &&
+        shared.changed.exchange(false, std::memory_order_acq_rel)) {
+        Native::LockTime::NoteOrdered(Native::LockTime::OrdPicture); // FEAT-SGT-079 (views2)
         layer_outcome = 2; // FEAT-SGT-079 (ordered1)
         MarkStale(entry, Stale::CpuWrite);
         return true;
@@ -1998,6 +2017,7 @@ void ImageRegistry::GpuWrote(VAddr address, u64 size, const std::array<u32, 2>* 
             if (pattern && address <= entry.info.guest_address &&
                 address + size >= entry.info.guest_address + entry.info.guest_size) {
                 entry.rewrite = ImageEntry::Rewrite::Clear;
+                Native::NoteState(entry, Native::StateRewrite); // FEAT-SGT-079 (views2)
                 Native::LockTime::NoteOrdered(Native::LockTime::OrdPicture); // FEAT-SGT-079 (ordered1)
                 entry.rewrite_pattern = *pattern;
                 entry.rewrite_bytes = entry.info.guest_size;
@@ -2120,6 +2140,7 @@ void ImageRegistry::GpuWrote(VAddr address, u64 size, const std::array<u32, 2>* 
             ++stats.targets_rewritten;
 #endif
             entry.rewrite = ImageEntry::Rewrite::Clear;
+            Native::NoteState(entry, Native::StateRewrite); // FEAT-SGT-079 (views2)
             Native::LockTime::NoteOrdered(Native::LockTime::OrdPicture); // FEAT-SGT-079 (ordered1)
             entry.rewrite_pattern = *pattern;
             entry.rewrite_bytes =
@@ -2131,6 +2152,7 @@ void ImageRegistry::GpuWrote(VAddr address, u64 size, const std::array<u32, 2>* 
             ++stats.targets_rewritten;
 #endif
             entry.rewrite = ImageEntry::Rewrite::Upload;
+            Native::NoteState(entry, Native::StateRewrite); // FEAT-SGT-079 (views2)
             Native::LockTime::NoteOrdered(Native::LockTime::OrdPicture); // FEAT-SGT-079 (ordered1)
             entry.rewrite_bytes = entry.info.guest_size;
             entry.rewrite_clock = clock;
@@ -2637,6 +2659,7 @@ u32 ImageRegistry::RecordUploads(Rhi::CommandList& list, std::span<ImageEntry* c
         if (!retry_uploads.empty() && retry_uploads_frame != now) {
             for (ImageEntry* entry : retry_uploads) {
                 entry->needs_upload.store(true, std::memory_order_release);
+                Native::NoteState(entry, Native::StateUpload); // FEAT-SGT-079 (views2)
                 pending.push_back(entry);
             }
             retry_uploads.clear();
@@ -2667,6 +2690,7 @@ u32 ImageRegistry::RecordUploads(Rhi::CommandList& list, std::span<ImageEntry* c
         if (!entry->needs_upload.exchange(false)) {
             continue;
         }
+        Native::NoteState(entry, Native::StateUpload); // FEAT-SGT-079 (views2): the flag taken
         entry->upload_frame.store(upload_frame_now.load(std::memory_order_relaxed),
                                   std::memory_order_relaxed);
         const VideoCore::ImageInfo& info = entry->info;
@@ -3034,6 +3058,7 @@ u32 ImageRegistry::RecordUploads(Rhi::CommandList& list, std::span<ImageEntry* c
             }
             if (has_sources) {
                 entry->sources_dirty.store(true, std::memory_order_relaxed);
+                Native::NoteState(entry, Native::StateSources); // FEAT-SGT-079 (views2)
             }
         }
         ++entry->total_uploads;

@@ -250,6 +250,9 @@ public:
     /// FEAT-SGT-079 (KEEPS, SHADGT_RECORDER_B_KEEPS=1): 0 in the registry, 1 taken out and kept,
     /// 2 its image and views released (the shell waits a while, so a late reader finds this).
     std::atomic<u8> keep_state{0};
+    /// FEAT-SGT-079 (SHADGT_RECORDER_B_DOWNSTREAM=16, views2): the job that last wrote its picture
+    /// state (rewrite, stencil clear, depth twin, sources dirty, upload due; NoteState), 0: none.
+    std::atomic<u64> state_job{0};
 #ifdef SHADGT_DIAGNOSTICS
     /// DIAG-SGT-071 (diagnostics builds only): the last frame a draw or dispatch sampled it,
     /// through the recorder's binds or a prepared draw's commit, whatever SHADGT_ONE_OFF_LEARN
@@ -280,6 +283,23 @@ private:
     std::mutex views_mutex;
     std::vector<std::pair<ImageViewKey, std::unique_ptr<Rhi::ImageView>>> views;
 };
+
+/// FEAT-SGT-079 (SHADGT_RECORDER_B_DOWNSTREAM=16, views2): a picture-state write, stamped with
+/// the writer's job (the version a texture hit compares) and counted by field and by whether the
+/// writer ran in a recorder's job. g_state_job (null: off) gives the calling thread's job, 0 none.
+enum StateField : u8 { StateRewrite, StateStencil, StateTwin, StateSources, StateUpload, StateFields };
+inline std::atomic<u64 (*)()> g_state_job{nullptr};
+inline std::array<std::array<std::atomic<u64>, 2>, StateFields> g_state_writes{}; ///< [field][in a job]
+inline void NoteState(ImageEntry& entry, StateField field) {
+    if (const auto job_of = g_state_job.load(std::memory_order_relaxed)) [[unlikely]] {
+        const u64 job = job_of();
+        g_state_writes[field][job != 0 ? 1 : 0].fetch_add(1, std::memory_order_relaxed);
+        if (job != 0) entry.state_job.store(job, std::memory_order_release);
+    }
+}
+inline void NoteState(ImageEntry* entry, StateField field) {
+    if (entry) NoteState(*entry, field);
+}
 
 /// FIX-153 (diagnosis): SHADGT_NATIVE_WATCH_TEXTURE=<hex address>[,<hex address>...]: whether
 /// [begin, end) holds one of them; what happens there (writes, unmaps, invalidations, uploads)
@@ -441,8 +461,14 @@ public:
                        u32& clean_kinds);
     /// OPT-002: changes whenever a picture is made or dropped (what Find returns may change).
     u64 Generation() const {
+        // FEAT-SGT-079 (S16, views2): as of a recorder's job, through the renderer's book.
+        if (const auto read = g_gen_read.load(std::memory_order_relaxed)) [[unlikely]] return read(generation, 2);
         return generation.load(std::memory_order_acquire);
     }
+    /// FEAT-SGT-079 (SHADGT_RECORDER_B_DOWNSTREAM=16, views2): the renderer's generation book
+    /// (null: off). Set once, before any reader can see it in use.
+    static inline std::atomic<u64 (*)(const std::atomic<u64>&, u8)> g_gen_read{nullptr};
+    static inline std::atomic<void (*)(std::atomic<u64>&, u8, u64)> g_gen_bump{nullptr};
 
     /// NAT-100: whether uploads are queued (RecordUploads has work).
     bool HasPendingUploads() {

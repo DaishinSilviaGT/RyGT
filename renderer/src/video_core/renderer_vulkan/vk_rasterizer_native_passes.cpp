@@ -175,7 +175,7 @@ bool NativeRenderer::DownstreamWanted() {
                           : SnapshotLease::Requested()             ? "snapshot leases off"
                                                                    : nullptr;
         if (why) {
-            LOG_WARNING(Render_Vulkan, "FEAT-SGT-079: SHADGT_RECORDER_B_DOWNSTREAM (1-15) is off: it needs {}", why);
+            LOG_WARNING(Render_Vulkan, "FEAT-SGT-079: SHADGT_RECORDER_B_DOWNSTREAM (1-16) is off: it needs {}", why);
             return false;
         }
         LOG_WARNING(Render_Vulkan, "FEAT-SGT-079: downstream ordering (test): each recorder records into and "
@@ -212,7 +212,7 @@ bool NativeRenderer::Downstream() const {
         return true;
     }
     static const bool logged = [] {
-        LOG_WARNING(Render_Vulkan, "FEAT-SGT-079: SHADGT_RECORDER_B_DOWNSTREAM (1-15) is off: SHADGT_RECORDER_B_QUEUE=1 "
+        LOG_WARNING(Render_Vulkan, "FEAT-SGT-079: SHADGT_RECORDER_B_DOWNSTREAM (1-16) is off: SHADGT_RECORDER_B_QUEUE=1 "
                                    "is not in force");
         return true;
     }();
@@ -479,6 +479,7 @@ void NativeRenderer::ReportRequests() {
                 take(f.ct_stamp_ns) / 1000, take(f.req_parked), take(f.req_parked_max_ns) / 1000, in_queue);
     if (S13()) ReportS13(); // FEAT-SGT-079 (S13): the other region readers read the view
     if (S14()) ReportS14(); // FEAT-SGT-079 (S14): the writers plan from it too
+    if (S16()) ReportV1(); // FEAT-SGT-079 (S16): the mirror index's intents and views, generations
     if (S15()) ReportS15(); // FEAT-SGT-079 (S15): makes carry out that plan
     if (S12()) ReportS12(); // FEAT-SGT-079 (S12): regions taken out kept until freed by stamp
     if (S11()) ReportS11(); // FEAT-SGT-079 (S11): recorders read the region map's view
@@ -1480,7 +1481,11 @@ void NativeRenderer::AcquireList(Stream& s) {
     if (ContextIndex() != 0 && RecorderBOwnRing() && RingEnabled() &&
         r.scheduler.CommandThreadRing() && !Native::GpuCheckpoints::Requested() &&
         !Scheduler::ThreadRing()) { // FEAT-SGT-079
-        if (!b_ring) b_ring = r.scheduler.NewWorkerRing();
+        if (!b_ring) {
+            b_ring = r.scheduler.NewWorkerRing();
+            // FEAT-SGT-079 (views2, SHADGT_RECORDER_B_LOCKTIME=1): commands recorded in a job, counted
+            if (Native::LockTime::On()) b_ring->SetEmitWatch(&Native::LockTime::NoteEmit);
+        }
         if (auto* list = device->AcquireDeferredCommandList(b_ring.get())) {
             s.list = list;
             list->Begin();
@@ -1496,6 +1501,7 @@ void NativeRenderer::AcquireList(Stream& s) {
         !ParallelRecordingRequested()) {
         if (!a_ring) {
             a_ring = r.scheduler.NewWorkerRing();
+            if (Native::LockTime::On()) a_ring->SetEmitWatch(&Native::LockTime::NoteEmit); // FEAT-SGT-079 (views2)
             LOG_WARNING(Render_Vulkan, "FEAT-SGT-079: the first context records through its own command "
                                        "ring too; the main ring carries the order of the chunks");
         }

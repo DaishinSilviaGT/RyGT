@@ -237,6 +237,9 @@ struct alignas(64) Overlap {
 
 inline constexpr std::size_t kSlots = 16;
 inline std::array<Slot, kSlots> g_slots{};
+/// FEAT-SGT-079 (views2): jobs ended by slot, [0] with no command recorded into the recorder's own
+/// ring, [1] with one (a recorder whose [1] stays 0 has no emit watch: its rings' counts are void).
+inline std::array<std::array<std::atomic<std::uint64_t>, 2>, kSlots> g_job_emit{};
 inline std::atomic<std::uint32_t> g_slot_count{0};
 inline std::atomic<std::uint64_t> g_slots_refused{0};
 inline Shared g_shared{};
@@ -274,6 +277,9 @@ struct ThreadState {
     std::uint64_t events = 0;
     std::uint32_t look_depth = 0;
     std::uint32_t repeat_seq = 0;
+    /// FEAT-SGT-079 (views2): this job's first hard bit and first book bit were seen; a command
+    /// was recorded into the recorder's own ring in this job (its emit watch).
+    bool hard_seen = false, book_seen = false, emitted = false;
 };
 inline thread_local ThreadState t_state;
 
@@ -368,6 +374,7 @@ public:
         s.job_sites = 0;
         s.emit_bits = s.pipe_bits = 0;
         s.job_wait = 0;
+        s.hard_seen = s.book_seen = s.emitted = false; // FEAT-SGT-079 (views2)
         for (std::uint32_t p = 0; p < Phases; ++p) s.job_phase[p] = s.slot->phase[p].load(std::memory_order_relaxed);
         Enter(g_jobs, 2, start);
     }
@@ -417,10 +424,23 @@ private:
         for (std::uint32_t b = s.pipe_bits; b != 0; b &= b - 1) Add(o.pipe_jobs[std::countr_zero(b)], 1);
         for (std::uint64_t b = s.job_sites; b != 0; b &= b - 1) Add(o.scope_jobs[std::countr_zero(b)], 1);
         Add(o.notes, 4 + Phases);
+        g_job_emit[std::size_t(s.slot - g_slots.data())][s.emitted ? 1 : 0].fetch_add(1, std::memory_order_relaxed); // views2
     }
 
     std::uint64_t start = 0;
 };
+
+/// FEAT-SGT-079 (views2): where in its job a recorder's first hard bit, and its first book bit (a
+/// hard bit that is no recorded GPU work), were set: [book][innermost phase, Phases: none][a
+/// command recorded into its own ring before it in the job].
+inline std::array<std::atomic<std::uint64_t>, 2 * (Phases + 1) * 2> g_first_hard{};
+inline std::array<std::atomic<std::uint64_t>, 2 * OrdBits> g_first_bit{}; ///< [book][bit]
+/// FEAT-SGT-079 (views2): the recorders' rings' emit watch (set with the switch on): a command
+/// recorded in this job.
+inline void NoteEmit() {
+    ThreadState& s = t_state;
+    if (s.in_job) s.emitted = true;
+}
 
 /// FEAT-SGT-079 (ordered1): the calling thread's job did ordered work of this kind. Off, or
 /// outside a recorder's job (the sequencer, game threads, job threads ahead): nothing.
@@ -429,6 +449,17 @@ inline void NoteOrdered(OrderedBit bit) {
     ThreadState& s = t_state;
     if (!s.in_job) return;
     const std::uint32_t m = 1u << bit;
+    if ((m & kOrdHard) != 0 && (!s.hard_seen || (!s.book_seen && (m & kOrdRecorded) == 0))) {
+        // FEAT-SGT-079 (views2): the first such bit of the job, by phase and emitted-before.
+        const std::uint32_t d = s.phase_depth < s.phase_stack.size() ? s.phase_depth : std::uint32_t(s.phase_stack.size());
+        const std::uint32_t p = d != 0 && s.phase_stack[d - 1] < Phases ? s.phase_stack[d - 1] : Phases;
+        const auto note = [&](std::uint32_t book) {
+            g_first_hard[(book * (Phases + 1) + p) * 2 + (s.emitted ? 1 : 0)].fetch_add(1, std::memory_order_relaxed);
+            g_first_bit[book * OrdBits + bit].fetch_add(1, std::memory_order_relaxed);
+        };
+        if (!s.hard_seen) s.hard_seen = true, note(0);
+        if (!s.book_seen && (m & kOrdRecorded) == 0) s.book_seen = true, note(1);
+    }
     s.job_bits |= m;
     s.scope_bits |= m;
     ++s.events;
@@ -489,9 +520,11 @@ inline void NoteLayer(std::uint32_t outcome) {
     Add(s.slot->ord.layer[outcome], 1);
 }
 
-/// FEAT-SGT-079 (ordered1): a binding-repeat count.
+/// FEAT-SGT-079 (ordered1): a binding-repeat count. FEAT-SGT-079 (views1): global, the pushes run on the binder
+/// thread too, which is in no job and has no slot.
+inline std::array<std::atomic<std::uint64_t>, Repeats> g_repeat{};
 inline void NoteRepeat(Repeat what, std::uint64_t n) {
-    Add(t_state.slot->ord.repeat[what], n);
+    g_repeat[what].fetch_add(n, std::memory_order_relaxed);
 }
 
 /// The renderer's `mutex` (a recursive mutex: a site that is another lock does not compile),

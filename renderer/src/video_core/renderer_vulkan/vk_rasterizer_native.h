@@ -115,12 +115,12 @@ class ComputePipeline;
 
 /// FEAT-SGT-079: SHADGT_RECORDER_B_DOWNSTREAM's level (0 off, 1-DownstreamTop). The one parse:
 /// every reader takes the level from here, so a new level cannot be half accepted.
-inline constexpr int DownstreamTop = 15;
+inline constexpr int DownstreamTop = 16;
 inline int DownstreamEnvLevel() {
     const char* env = std::getenv("SHADGT_RECORDER_B_DOWNSTREAM");
-    // FEAT-SGT-079 (S10-S15): "10" to "15" (and no further digit) are levels 10 to 15; the rest
-    // as before (one digit: "16" to "19" stay level 1).
-    if (env && env[0] == '1' && env[1] >= '0' && env[1] <= '5' && !(env[2] >= '0' && env[2] <= '9')) {
+    // FEAT-SGT-079 (S10-S16): "10" to "16" (and no further digit) are levels 10 to 16; the rest
+    // as before (one digit: "17" to "19" stay level 1).
+    if (env && env[0] == '1' && env[1] >= '0' && env[1] <= '6' && !(env[2] >= '0' && env[2] <= '9')) {
         return 10 + (env[1] - '0');
     }
     return env && env[0] >= '1' && env[0] <= '9' ? env[0] - '0' : 0;
@@ -1309,6 +1309,27 @@ private:
     void NoteInPlaceDma(VAddr address, u64 size, const char* what);
     /// The mirror holding all of the range, if any.
     Mirror* MirrorHolding(VAddr address, u64 size);
+    /// FEAT-SGT-079 (SHADGT_RECORDER_B_DOWNSTREAM=16, S16): as S15, and the mirror index is a
+    /// job-stamped intent log the sequencer applies in job order to its own copy; MirrorHolding
+    /// on a recorder in a job answers from its view (the sequencer's snapshot + the intents up to
+    /// its job), checked against the live index (one in 64; every one with
+    /// SHADGT_RECORDER_B_VIEW_CHECK=1). The generations read as of the job (RecorderCounter).
+    bool S16() const {
+        return mirror_view && S15();
+    }
+    /// The live mirror index was rebuilt (buffer_map_mutex held exclusively): its intent.
+    void V1Rebuilt();
+    /// Hands this thread's mirror intents to the sequencer (no map lock held).
+    void V1Emit();
+    struct V1EmitScope {
+        NativeRenderer& n;
+        ~V1EmitScope() {
+            if (n.mirror_view) n.V1Emit();
+        }
+    };
+    /// MirrorHolding from this thread's view (ound); false: answer from the live index.
+    bool V1Holding(VAddr address, u64 size, Mirror*& found);
+    void ReportV1();
     bool IsDynamic(VAddr begin, VAddr end, u64* blocked_granule = nullptr, u64* blocked_age = nullptr);
     std::optional<std::pair<vk::Buffer, u64>> MirrorBuffer(VAddr address, u64 size);
     bool RefreshMirror(Mirror& mirror);
@@ -1377,18 +1398,39 @@ private:
     /// as a plain u64.
     struct RecorderCounter {
         std::atomic<u64> value{0};
+        u8 which = 0; ///< FEAT-SGT-079 (S16): 0 buffer_generation, 1 buffer_hard_generation
         operator u64() const {
+            // FEAT-SGT-079 (S16): on a recorder in a job, the value as of its job (V1GenRead).
+            if (g_v1_generations.load(std::memory_order_relaxed)) [[unlikely]] return V1GenRead(value, which);
             return value.load(std::memory_order_relaxed);
         }
         RecorderCounter& operator++() {
+            Native::LockTime::NoteOrdered(Native::LockTime::OrdGeneration); // FEAT-SGT-079 (ordered1)
+            if (g_v1_generations.load(std::memory_order_relaxed)) [[unlikely]] { // FEAT-SGT-079 (S16): stamped with the job
+                V1GenBump(value, which);
+                return *this;
+            }
             // FEAT-SGT-079: an atomic add; with two recorders a load and a store lose bumps.
             value.fetch_add(1, std::memory_order_relaxed);
-            Native::LockTime::NoteOrdered(Native::LockTime::OrdGeneration); // FEAT-SGT-079 (ordered1)
             return *this;
         }
     };
+    /// FEAT-SGT-079 (SHADGT_RECORDER_B_DOWNSTREAM=16, S16): the generations' job-stamped book
+    /// (vk_rasterizer_native_map.cpp); set once, the first time S16 is seen in force (V1GenStart).
+    static inline std::atomic<bool> g_v1_generations{false};
+    static u64 V1GenRead(const std::atomic<u64>& value, u8 which);
+    static void V1GenBump(std::atomic<u64>& value, u8 which, u64 n = 1);
+    void V1GenStart();
+    /// FEAT-SGT-079 (S16, views2): a texture memo hit on a recorder in a job, classified by what
+    /// would make the job hard in the free-jobs build (counted only; nothing changes).
+    static void V2ClassifyHit(const Native::ImageEntry& entry);
+    /// FEAT-SGT-079 (S16, views2): samplers_dropped as of the job (which 3), as the generations.
+    u64 SamplersDropped() const {
+        if (g_v1_generations.load(std::memory_order_relaxed)) [[unlikely]] return V1GenRead(samplers_dropped, 3);
+        return samplers_dropped.load(std::memory_order_acquire);
+    }
     RecorderCounter buffer_generation;
-    RecorderCounter buffer_hard_generation; ///< PERF-GT7-047: what the change log doesn't tell
+    RecorderCounter buffer_hard_generation{.which = 1}; ///< PERF-GT7-047: what the change log doesn't tell
     /// OPT-003: what the last lookup can be remembered as (set by GuestBufferLookup).
     enum class MemoKind : u8 { None, Region, Mirror, InPlace };
     /// OPT-004: the mirror the last GuestBuffer bound from (none when it bound anything else).
@@ -3422,6 +3464,8 @@ private:
     const bool region_writers = DownstreamLevel() >= 14;
     /// FEAT-SGT-079 (S15): a make carries out the plan from the view (see S15).
     const bool region_execute = DownstreamLevel() >= 15;
+    /// FEAT-SGT-079 (S16): the mirror index's intents and view, the generations as of the job.
+    const bool mirror_view = DownstreamLevel() >= 16;
     bool s15_scan_drops = false; ///< FEAT-SGT-079 (S15): the per-frame scan's drops (with `mutex` held)
     struct MapBooks;
     struct MapEvent;

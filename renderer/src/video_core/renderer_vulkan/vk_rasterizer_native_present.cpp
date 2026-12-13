@@ -1555,6 +1555,7 @@ void NativeRenderer::CopyDisplayCrop(const Native::ImageEntry& source, Native::I
                             vk::Image{Handle<VkImage_T>(crop.image->NativeHandle())},
                             vk::ImageLayout::eGeneral, region);
     crop.rewrite = Native::ImageEntry::Rewrite::None;
+    Native::NoteState(crop, Native::StateRewrite); // FEAT-SGT-079 (views2)
     Written(&crop);
     s.read.push_back(&source);
     s.written.push_back(&crop);
@@ -1627,8 +1628,21 @@ static void ReportOrderedWork(u32 slots, double per, double ticks_per_ns, double
         v[i++] = s.t[L::InJob].load(std::memory_order_relaxed);
         return v;
     };
+    // FEAT-SGT-079 (views1): the binding repeats are global (counted on the binder thread too).
+    static std::array<u64, L::Repeats> repeat_seen{};
+    std::array<u64, L::Repeats> repeat_now{};
+    for (u32 r = 0; r < L::Repeats; ++r) repeat_now[r] = L::g_repeat[r].load(std::memory_order_relaxed);
+    // FEAT-SGT-079 (views2): where each job's first hard bit and first book bit were set (global).
+    constexpr u32 FH = 2 * (L::Phases + 1) * 2, FB = 2 * L::OrdBits, FE = 2 * L::kSlots;
+    static std::array<u64, FH + FB + FE> first_seen{};
+    std::array<u64, FH + FB + FE> first_now{};
+    for (u32 i = 0; i < FH; ++i) first_now[i] = L::g_first_hard[i].load(std::memory_order_relaxed);
+    for (u32 i = 0; i < FB; ++i) first_now[FH + i] = L::g_first_bit[i].load(std::memory_order_relaxed);
+    for (u32 i = 0; i < FE; ++i) first_now[FH + FB + i] = L::g_job_emit[i / 2][i % 2].load(std::memory_order_relaxed);
     if (prime) {
         for (u32 i = 0; i < slots; ++i) seen[i] = flat(L::g_slots[i]);
+        repeat_seen = repeat_now;
+        first_seen = first_now;
         return;
     }
     const auto ms = [&](double ticks) { return ticks / ticks_per_ns / 1e6 / per; };
@@ -1752,7 +1766,9 @@ static void ReportOrderedWork(u32 slots, double per, double ticks_per_ns, double
         sites += fmt::format("{}{} {:.1f}", sites.empty() ? "" : ", ", Native::OrderedTiming::kName[s],
                              fr(d[oScope + s]));
     }
-    const auto& rp = d;
+    Row rp = d;
+    for (u32 r = 0; r < L::Repeats; ++r) rp[oRepeat + r] = repeat_now[r] - repeat_seen[r];
+    repeat_seen = repeat_now;
     const auto pct = [](u64 a, u64 b) { return b ? 100.0 * double(a) / double(b) : 0.0; };
     const double repeat_ms = rp[oRepeat + L::RepTimed]
                                  ? ms(double(rp[oRepeat + L::RepTicks]) * double(rp[oRepeat + L::RepPushAll]) /
@@ -1773,6 +1789,50 @@ static void ReportOrderedWork(u32 slots, double per, double ticks_per_ns, double
                 fr(rp[oRepeat + L::RepSetNoKey]), fr(rp[oRepeat + L::RepPushSame]), fr(rp[oRepeat + L::RepPushAll]),
                 pct(rp[oRepeat + L::RepPushSame], rp[oRepeat + L::RepPushAll]), sites.empty() ? "none" : sites,
                 fr(d[oNotes]), double(d[oNotes]) * op_ns / 1e6 / per, repeat_ms);
+    // FEAT-SGT-079 (views2): for the free-jobs build: in which phase a job's first hard bit (and
+    // first book bit: a hard bit that is no copy or barrier) was set, and whether the job had
+    // recorded a command into its own ring by then (a fall-back there needs a rewind).
+    std::array<u64, FH + FB + FE> fd{};
+    for (u32 i = 0; i < FH + FB + FE; ++i) fd[i] = first_now[i] - first_seen[i];
+    std::string emit_by_slot; // jobs that recorded a command into their own ring, by recorder slot
+    for (u32 i = 0; i < L::kSlots; ++i) {
+        const u64 no = fd[FH + FB + 2 * i], yes = fd[FH + FB + 2 * i + 1];
+        if (no + yes == 0) continue;
+        emit_by_slot += fmt::format("{}slot {} (owner {}) {:.1f} of {:.1f}", emit_by_slot.empty() ? "" : ", ", i,
+                                    u32(L::g_slots[i].owner.load(std::memory_order_relaxed)), fr(yes), fr(no + yes));
+    }
+    first_seen = first_now;
+    static constexpr std::array<const char*, L::Phases + 1> fphases{
+        "map", "picture", "pipeline", "binding", "emit", "writeback", "bind stages", "bind vertices",
+        "bind pass", "bind prepared", "none"};
+    std::array<std::string, 2> first_text;
+    std::array<std::array<u64, 2>, 2> first_sum{};
+    for (u32 book = 0; book < 2; ++book) {
+        for (u32 ph = 0; ph <= L::Phases; ++ph) {
+            const u64 no = fd[(book * (L::Phases + 1) + ph) * 2], yes = fd[(book * (L::Phases + 1) + ph) * 2 + 1];
+            first_sum[book][0] += no, first_sum[book][1] += yes;
+            if (no + yes == 0) continue;
+            first_text[book] += fmt::format("{}{} {:.1f} (emitted before: no {:.1f}, yes {:.1f})",
+                                            first_text[book].empty() ? "" : ", ", fphases[ph], fr(no + yes),
+                                            fr(no), fr(yes));
+        }
+        std::string by_bit;
+        for (u32 k = 0; k < L::OrdBits; ++k) {
+            if (const u64 n = fd[FH + book * L::OrdBits + k]; n != 0) {
+                by_bit += fmt::format("{}{} {:.1f}", by_bit.empty() ? "" : ", ", bits[k], fr(n));
+            }
+        }
+        first_text[book] += fmt::format(" | by its kind: {}", by_bit.empty() ? "none" : by_bit);
+    }
+    LOG_WARNING(Render_Vulkan,
+                "FEAT-SGT-079 views2 first hard work, all recorders (jobs a frame): first hard bit {:.1f} "
+                "(no command recorded before it {:.1f}, some {:.1f}): {} || first book bit (hard, not a copy "
+                "or barrier) {:.1f} (no command before {:.1f}, some {:.1f}): {} || jobs that recorded any command into "
+                "their own ring, by recorder (0 of N: no watch there, its 'no' void): {}",
+                fr(first_sum[0][0] + first_sum[0][1]), fr(first_sum[0][0]), fr(first_sum[0][1]),
+                first_text[0].empty() ? "none" : first_text[0], fr(first_sum[1][0] + first_sum[1][1]),
+                fr(first_sum[1][0]), fr(first_sum[1][1]), first_text[1].empty() ? "none" : first_text[1],
+                emit_by_slot.empty() ? "none" : emit_by_slot);
 }
 
 // FEAT-SGT-079 (SHADGT_RECORDER_B_LOCKTIME=1): the 10 s lines of lock_time.h, one per thread with a

@@ -590,7 +590,11 @@ void NativeRenderer::RecycleSamplers() {
     sampler_epoch_start = now;
     sampler_stand_in_lines.clear(); // each was for the epoch that ends here
     if (!gone.empty()) {
-        samplers_dropped.fetch_add(gone.size(), std::memory_order_acq_rel);
+        if (g_v1_generations.load(std::memory_order_relaxed)) [[unlikely]] { // FEAT-SGT-079 (S16, views2)
+            V1GenBump(samplers_dropped, 3, gone.size());
+        } else {
+            samplers_dropped.fetch_add(gone.size(), std::memory_order_acq_rel);
+        }
         // Every memo holding a sampler handle (the thread caches, the job draws' proofs and
         // sealed image batches) is keyed by this epoch: none outlives the drop.
         sampler_cache_epoch.fetch_add(1, std::memory_order_acq_rel);

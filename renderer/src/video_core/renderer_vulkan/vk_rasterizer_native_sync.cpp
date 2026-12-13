@@ -377,6 +377,7 @@ void NativeRenderer::WrittenSubresources(const Native::ImageEntry* entry, u64 at
         written->info.props.is_volume && written->rewrite_bytes < written->info.guest_size &&
         written->rewrite_clock < version) {
         written->rewrite = Native::ImageEntry::Rewrite::None;
+        Native::NoteState(written, Native::StateRewrite); // FEAT-SGT-079 (views2)
         Native::LockTime::NoteOrdered(Native::LockTime::OrdPicture); // FEAT-SGT-079 (ordered1)
         // FIX-SGT-072 (review): a remembered fill put back for that retry ends with it. Nothing
         // was recorded for it, so no GPU work is left to wait for.
@@ -450,11 +451,13 @@ void NativeRenderer::WrittenSubresources(const Native::ImageEntry* entry, u64 at
         if (WholeSourcesOn()) { // PERF-SGT-212: `dependents` is read only then
             for (auto* texture : written->dependents) {
                 texture->sources_dirty.store(true, std::memory_order_relaxed);
+                Native::NoteState(texture, Native::StateSources); // FEAT-SGT-079 (views2)
                 dependents.push_back(texture);
             }
         } else {
             for (auto* texture : written->dependents) {
                 texture->sources_dirty.store(true, std::memory_order_relaxed);
+                Native::NoteState(texture, Native::StateSources); // FEAT-SGT-079 (views2)
             }
         }
     }
@@ -464,6 +467,7 @@ void NativeRenderer::WrittenSubresources(const Native::ImageEntry* entry, u64 at
             std::scoped_lock lock{whole->sources_mutex};
             for (auto* texture : whole->dependents) {
                 texture->sources_dirty.store(true, std::memory_order_relaxed);
+                Native::NoteState(texture, Native::StateSources); // FEAT-SGT-079 (views2)
             }
         }
     }
@@ -530,6 +534,7 @@ void NativeRenderer::CheckAndRefreshSources(Native::ImageEntry& texture) {
         return;
     }
     GateNote(GateSite::Sources); // FEAT-SGT-079: the flag is this taker's
+    Native::NoteState(texture, Native::StateSources); // FEAT-SGT-079 (views2): the flag taken
     // FIX-207: textures made of a target that is itself made of targets. GT7 draws each
     // reflection probe into a 128x128 cube target and its mips 1-7 as targets of their own
     // (FIX-197 copies those into the cube target), and the lighting samples the probe through a

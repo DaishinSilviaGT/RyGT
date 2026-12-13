@@ -171,6 +171,74 @@ struct S12Last {
     u64 seq = 0, job = 0;
 };
 thread_local S12Last t_s12_last;
+// FEAT-SGT-079 (SHADGT_RECORDER_B_DOWNSTREAM=16, S16): one change of the mirror index, stamped
+// with the job that made it (0: no job), compared by (begin, end, Mirror): the entries it took
+// out, then those it put in. Immutable once published.
+using V1Entry = std::tuple<VAddr, VAddr, void*>;
+struct V1Intent {
+    u64 seq = 0, job = 0;
+    bool in_ring = false;
+    std::vector<V1Entry> removed, added;
+};
+using V1Map = std::map<VAddr, std::pair<VAddr, void*>>; ///< begin -> (end, Mirror)
+/// A recorder thread's mirror view (flat, as the live index), rebuilt when the version moves or
+/// its job is below one in the log. Counts kept here, added to the books every 64 lookups.
+struct V1View {
+    u64 version = ~u64{0}, job = 0, max_job = 0;
+    bool filtered = false, off = false;
+    std::vector<VAddr> begins, ends;
+    std::vector<void*> ptrs;
+    u64 lookups = 0, outside = 0, stale = 0, checks = 0, differs = 0, off_lookups = 0;
+};
+thread_local V1View t_v1_view;
+thread_local std::vector<std::shared_ptr<V1Intent>> t_v1_pending;
+/// FEAT-SGT-079 (S16, views2): the generations' book. A bump in a job is logged with its job and
+/// amount; a job's value is the live counter less the logged bumps of jobs after its own (read
+/// under the book's lock, which every bump takes with the live counter's add, so the two agree).
+/// A bump with no job is not logged: every job sees it. The sequencer drops a logged bump once
+/// every job below its own is recorded (no reader can leave it out then).
+/// which: 0 buffer_generation, 1 buffer_hard_generation, 2 the registry's generation,
+/// 3 samplers_dropped.
+inline constexpr u32 V1GenKinds = 4;
+struct V1GenEntry {
+    u64 job = 0, n = 0;
+    u8 which = 0;
+};
+struct V1GenBook {
+    std::mutex m; ///< leaf
+    std::map<u64, V1GenEntry> log; ///< seq ->
+    u64 next_seq = 0;
+    std::atomic<u64> version{0}, logged{0};
+    std::array<std::atomic<u64>, V1GenKinds> bumps_job{}, bumps_free{}, reads{}, checks{};
+    std::atomic<u64> folded{}, fold_unsure{}, outside{}, differs{}, off_reads{}, rebuilds{}, filtered{};
+    std::atomic<u64> ns{}, seq_ns{}, log_over{};
+    /// How far live is ahead of job's value, under m; left: some is.
+    u64 Ahead(u8 which, u64 job, bool* left = nullptr) const {
+        u64 ahead = 0;
+        for (const auto& [seq, e] : log) {
+            if (e.which == which && e.job > job) ahead += e.n;
+        }
+        if (left && ahead != 0) *left = true;
+        return ahead;
+    }
+};
+V1GenBook g_v1_gen;
+struct V1GenThread {
+    std::array<u64, V1GenKinds> version{~u64{0}, ~u64{0}, ~u64{0}, ~u64{0}}, job{}, value{};
+    std::array<bool, V1GenKinds> filtered{};
+    bool off = false;
+    std::array<u64, V1GenKinds> reads{}, checks{};
+    u64 outside = 0, differs = 0, off_reads = 0;
+};
+thread_local V1GenThread t_v1_gen;
+void V1GenFlush(V1GenThread& t) {
+    V1GenBook& g = g_v1_gen;
+    const auto add = [](std::atomic<u64>& c, u64& n) {
+        if (n) c.fetch_add(std::exchange(n, 0), std::memory_order_relaxed);
+    };
+    for (u32 k = 0; k < V1GenKinds; ++k) add(g.reads[k], t.reads[k]), add(g.checks[k], t.checks[k]);
+    add(g.outside, t.outside), add(g.differs, t.differs), add(g.off_reads, t.off_reads);
+}
 } // namespace
 
 /// One change of the page books for the sequencer's shadow: met by the sequencer where a
@@ -186,6 +254,7 @@ struct NativeRenderer::MapEvent {
     std::vector<std::array<VAddr, 3>> marks; ///< page, from, to
     std::unique_ptr<MapTakeNote> take;
     std::shared_ptr<const S10Intent> intent; ///< FEAT-SGT-079 (S10)
+    std::shared_ptr<const V1Intent> mirror; ///< FEAT-SGT-079 (S16)
 };
 
 struct NativeRenderer::MapBooks {
@@ -435,6 +504,95 @@ struct NativeRenderer::MapBooks {
         if (v.differs) Add(s11_differs, std::exchange(v.differs, 0));
         if (v.off_lookups) Add(s11_off_lookups, std::exchange(v.off_lookups, 0));
         if (v.missed) Add(s14_missed, std::exchange(v.missed, 0)); // FEAT-SGT-079 (S14)
+    }
+
+    // FEAT-SGT-079 (SHADGT_RECORDER_B_DOWNSTREAM=16, S16): mirror index intents. Publishers
+    // (buffer_map_mutex held exclusively): the live index at the last intent. Under v1_mutex
+    // (leaf): the intents published and not yet applied, by seq; the sequencer's index as of what
+    // it applied; the version (moves at each publish and apply). Sequencer only: its index and
+    // the highest job applied.
+    std::vector<V1Entry> v1_known;
+    std::mutex v1_mutex;
+    std::map<u64, std::shared_ptr<const V1Intent>> v1_log;
+    std::shared_ptr<const V1Map> v1_snapshot = std::make_shared<const V1Map>();
+    std::atomic<u64> v1_version{0};
+    V1Map v1_map;
+    u64 v1_max_job = 0;
+    std::atomic<bool> v1_poisoned{false}; ///< an intent past the log's cap: views stay off
+    std::array<Counter, 2> v1_published{};
+    Counter v1_removed{}, v1_added{}, v1_applied{}, v1_out_of_order{}, v1_mismatch{}, v1_log_over{};
+    Counter v1_lookups{}, v1_outside{}, v1_stale{}, v1_checks{}, v1_differs{}, v1_off_lookups{};
+    Counter v1_builds{}, v1_wholes{}, v1_whole_differs{}, v1_filtered{}, v1_recorder_ns{}, v1_ns{};
+    Counter v1_emitted[2]{}; ///< [in an owner's ring, queued]
+    void V1Flush(V1View& v) {
+        if (v.lookups) Add(v1_lookups, std::exchange(v.lookups, 0));
+        if (v.outside) Add(v1_outside, std::exchange(v.outside, 0));
+        if (v.stale) Add(v1_stale, std::exchange(v.stale, 0));
+        if (v.checks) Add(v1_checks, std::exchange(v.checks, 0));
+        if (v.differs) Add(v1_differs, std::exchange(v.differs, 0));
+        if (v.off_lookups) Add(v1_off_lookups, std::exchange(v.off_lookups, 0));
+    }
+    /// Sequencer: a mirror intent met in replay order, applied to its own index.
+    void V1Apply(const std::shared_ptr<const V1Intent>& in) {
+        const auto from = std::chrono::steady_clock::now();
+        bool matched = true;
+        for (const auto& [lo, hi, ptr] : in->removed) {
+            const auto it = v1_map.find(lo);
+            if (it == v1_map.end() || it->second.first != hi || it->second.second != ptr) matched = false;
+            if (it != v1_map.end()) v1_map.erase(it);
+        }
+        for (const auto& [lo, hi, ptr] : in->added) {
+            if (v1_map.contains(lo)) matched = false;
+            v1_map[lo] = {hi, ptr};
+        }
+        if (!matched) Add(v1_mismatch);
+        if (in->job != 0 && in->in_ring) { // queued ones are met by seq
+            if (in->job < v1_max_job) {
+                Add(v1_out_of_order);
+            } else {
+                v1_max_job = in->job;
+            }
+        }
+        Add(v1_applied);
+        auto snapshot = std::make_shared<const V1Map>(v1_map);
+        {
+            std::scoped_lock lock{v1_mutex};
+            v1_log.erase(in->seq);
+            v1_snapshot = std::move(snapshot);
+            v1_version.fetch_add(1, std::memory_order_release);
+        }
+        Add(v1_ns, MapNs(from));
+    }
+    /// Sequencer: a logged generation bump is dropped once every job below its own is recorded
+    /// (no reader can leave it out then); one older than the job books' reach, or with no job
+    /// books, is dropped too (counted).
+    static void V1GenSweep() {
+        V1GenBook& g = g_v1_gen;
+        if (g.logged.load(std::memory_order_relaxed) == 0) return;
+        const auto from = std::chrono::steady_clock::now();
+        {
+            std::scoped_lock lock{g.m};
+            for (auto it = g.log.begin(); it != g.log.end();) {
+                const u64 job = it->second.job;
+                const bool known = MapPipe::JobBooksOn() &&
+                                   MapPipe::JobsTaken() - job < MapPipe::JobBooksWindow() / 2;
+                bool all = true;
+                for (u32 o = 0; known && o < MapPipe::OwnerCount(); ++o) {
+                    all &= MapPipe::OwnerJobsDone(o) >= MapPipe::OwnerJobsBefore(o, job);
+                }
+                if (known && !all) {
+                    ++it; // a job below its own is not recorded yet
+                    continue;
+                }
+                if (!known) g.fold_unsure.fetch_add(1, std::memory_order_relaxed);
+                it = g.log.erase(it);
+                g.folded.fetch_add(1, std::memory_order_relaxed);
+            }
+            if (g.logged.exchange(g.log.size(), std::memory_order_relaxed) != g.log.size()) {
+                g.version.fetch_add(1, std::memory_order_release);
+            }
+        }
+        g.seq_ns.fetch_add(MapNs(from), std::memory_order_relaxed);
     }
 
     /// The extents an intent takes out are all in the sequencer's map.
@@ -726,6 +884,7 @@ struct NativeRenderer::MapBooks {
 
     // The sequencer's side.
     void Run(const std::shared_ptr<MapEvent>& e, vk::CommandBuffer cmd = {}) {
+        if (g_v1_generations.load(std::memory_order_relaxed)) [[unlikely]] V1GenSweep(); // FEAT-SGT-079 (S16)
         const auto from = std::chrono::steady_clock::now();
         std::vector<std::shared_ptr<MapEvent>> due;
         {
@@ -789,6 +948,7 @@ struct NativeRenderer::MapBooks {
             break;
         case MapEvent::Structure: // FEAT-SGT-079 (S10): a region map intent, in replay order
             if (e.intent) S10Apply(e.intent);
+            if (e.mirror) V1Apply(e.mirror); // FEAT-SGT-079 (S16): a mirror index intent
             break;
         case MapEvent::Use: { // FEAT-SGT-079 (S9): a user that found nothing to copy in its range
             const u32 m = e.book == MapMirrorDirty ? 1 : 0;
@@ -1404,6 +1564,7 @@ void NativeRenderer::S10Rebuilt() {
 }
 
 void NativeRenderer::S10Emit() {
+    if (mirror_view) V1Emit(); // FEAT-SGT-079 (S16): mirror intents published under the same lock
     if (t_s10_pending.empty()) {
         return;
     }
@@ -2144,6 +2305,452 @@ void NativeRenderer::ReportS11() {
                 S11FullCheck() ? " (every lookup)" : " (one in 64)", B::Take(b.s11_differs),
                 B::Take(b.s11_builds), B::Take(b.s11_wholes), B::Take(b.s11_whole_differs),
                 B::Take(b.s11_filtered), B::Take(b.s11_no_ptr), B::Take(b.s11_ns) / 1000);
+}
+
+// FEAT-SGT-079 (SHADGT_RECORDER_B_DOWNSTREAM=16, S16): the mirror index as intents, as S10 does
+// for the regions. Each rebuild of the live index (every change of mirrors ends in one, under
+// buffer_map_mutex held exclusively) publishes what it took out and put in, by (begin, end,
+// Mirror), stamped with the job; the thread hands it to the sequencer once the map lock is
+// released (V1Emit), and the sequencer applies it in replay order to its own index.
+void NativeRenderer::V1Rebuilt() {
+    if (!S16()) return; // the whole S9-S15 chain, as the report and the sequencer's apply need
+    if (!g_v1_generations.load(std::memory_order_relaxed)) [[unlikely]] V1GenStart(); // views2
+    const auto from = std::chrono::steady_clock::now();
+    MapBooks& b = Map();
+    std::vector<V1Entry> now;
+    now.reserve(mirror_begins.size());
+    for (size_t i = 0; i < mirror_begins.size(); ++i) now.emplace_back(mirror_begins[i], mirror_ends[i], mirror_ptrs[i]);
+    auto in = std::make_shared<V1Intent>();
+    std::ranges::set_difference(b.v1_known, now, std::back_inserter(in->removed));
+    std::ranges::set_difference(now, b.v1_known, std::back_inserter(in->added));
+    if (in->removed.empty() && in->added.empty()) {
+        return;
+    }
+    in->job = MapBooks::Writer().job;
+    in->seq = MapSeq();
+    b.v1_known = std::move(now);
+    MapBooks::Add(b.v1_published[in->job != 0 ? 0 : 1]);
+    MapBooks::Add(b.v1_removed, in->removed.size());
+    MapBooks::Add(b.v1_added, in->added.size());
+    {
+        std::scoped_lock lock{b.v1_mutex};
+        if (b.v1_log.size() >= (size_t{1} << 16)) {
+            MapBooks::Add(b.v1_log_over);
+            b.v1_poisoned.store(true, std::memory_order_relaxed);
+        } else {
+            b.v1_log.emplace(in->seq, in);
+        }
+        b.v1_version.fetch_add(1, std::memory_order_release);
+    }
+    t_v1_pending.push_back(std::move(in));
+    MapBooks::Add(b.v1_recorder_ns, MapNs(from));
+}
+
+void NativeRenderer::V1Emit() {
+    if (t_v1_pending.empty()) {
+        return;
+    }
+    auto pending = std::move(t_v1_pending);
+    t_v1_pending.clear();
+    Stream* const s = t_ctx ? &t_ctx->stream : nullptr;
+    CommandRing* const ring = s && s->list ? s->cmd.Ring() : nullptr;
+    const bool in_ring = ring && (ring == a_ring.get() || ring == b_ring.get()); // as MapEmit decides
+    MapBooks::Add(Map().v1_emitted[in_ring ? 0 : 1], pending.size());
+    for (auto& in : pending) {
+        in->in_ring = in_ring; // (read by the sequencer only, after the marker is published)
+        auto e = std::make_shared<MapEvent>();
+        e->kind = MapEvent::Structure;
+        e->seq = in->seq;
+        e->mirror = std::move(in);
+        MapEmit(std::move(e));
+    }
+}
+
+// FEAT-SGT-079 (S16): MirrorHolding on a recorder thread in a job answers from that thread's view
+// (the sequencer's index + the logged intents of jobs up to its own and those with no job). Each
+// rebuilt view is compared whole with the live index (entries and Mirrors), and one lookup in 64
+// (every one with SHADGT_RECORDER_B_VIEW_CHECK=1) is checked against it; a difference turns the
+// view off (the live index answers) until its next rebuild. An entry a left-out (higher job's)
+// intent took out is answered from the live index (counted). Only the structure comes from the
+// view: the Mirror's fields (dirty pages, buffer, used frame) are read from the object as before.
+bool NativeRenderer::V1Holding(VAddr address, u64 size, Mirror*& found) {
+    if (!S16()) return false; // the whole S9-S15 chain (V1Rebuilt publishes nothing without it)
+    if (!g_v1_generations.load(std::memory_order_relaxed)) [[unlikely]] V1GenStart(); // views2
+    V1View& v = t_v1_view;
+    MapBooks& b = Map();
+    if (!t_ctx || MapPipe::JobItem() || MapPipe::JobNumber() == 0) {
+        if ((++v.outside & (S11Sample - 1)) == 0) b.V1Flush(v);
+        return false;
+    }
+    const u64 job = MapPipe::JobNumber();
+    if (v.version != b.v1_version.load(std::memory_order_acquire) ||
+        (v.filtered ? job != v.job : job < v.max_job)) {
+        const auto from = std::chrono::steady_clock::now();
+        b.V1Flush(v);
+        std::shared_ptr<const V1Map> snapshot;
+        std::vector<std::shared_ptr<const V1Intent>> log;
+        u64 version = 0;
+        {
+            std::scoped_lock lock{b.v1_mutex};
+            snapshot = b.v1_snapshot;
+            version = b.v1_version.load(std::memory_order_relaxed);
+            log.reserve(b.v1_log.size());
+            for (const auto& [seq, in] : b.v1_log) log.push_back(in);
+        }
+        V1Map map = *snapshot;
+        std::vector<std::pair<VAddr, VAddr>> unseen; // entries a left-out intent took out
+        u64 max_job = 0;
+        bool all = true;
+        for (const auto& in : log) { // by seq: in turn, job order
+            max_job = std::max(max_job, in->job);
+            if (in->job != 0 && in->job > job) {
+                all = false; // a higher job's: not seen from here
+                for (const auto& [lo, hi, ptr] : in->removed) unseen.emplace_back(lo, hi);
+                continue;
+            }
+            for (const auto& [lo, hi, ptr] : in->removed) map.erase(lo);
+            for (const auto& [lo, hi, ptr] : in->added) map[lo] = {hi, ptr};
+        }
+        v.begins.clear();
+        v.ends.clear();
+        v.ptrs.clear();
+        for (const auto& [lo, entry] : map) {
+            void* ptr = entry.second;
+            for (const auto& [ulo, uhi] : unseen) {
+                if (ulo < entry.first && uhi > lo) ptr = nullptr; // the live index answers there
+            }
+            v.begins.push_back(lo);
+            v.ends.push_back(entry.first);
+            v.ptrs.push_back(ptr);
+        }
+        v.version = version;
+        v.job = job;
+        v.max_job = max_job;
+        v.filtered = !all;
+        v.off = b.v1_poisoned.load(std::memory_order_relaxed);
+        MapBooks::Add(b.v1_builds);
+        if (all) {
+            MapBooks::Add(b.v1_wholes);
+            bool same = v.begins == mirror_begins && v.ends == mirror_ends && v.ptrs.size() == mirror_ptrs.size();
+            for (size_t i = 0; same && i < v.ptrs.size(); ++i) same = v.ptrs[i] == mirror_ptrs[i];
+            if (!same) {
+                MapBooks::Add(b.v1_whole_differs);
+                v.off = true;
+            }
+        } else {
+            MapBooks::Add(b.v1_filtered); // in turn: must be 0
+        }
+        MapBooks::Add(b.v1_recorder_ns, MapNs(from));
+    }
+    if (v.off) {
+        if ((++v.off_lookups & (S11Sample - 1)) == 0) b.V1Flush(v);
+        return false;
+    }
+    const size_t i = size_t(std::upper_bound(v.begins.begin(), v.begins.end(), address) - v.begins.begin());
+    const bool in_entry = i != 0 && address >= v.begins[i - 1] && address + size <= v.ends[i - 1];
+    void* const hit = in_entry ? v.ptrs[i - 1] : nullptr;
+    const bool sample = (++v.lookups & (S11Sample - 1)) == 0;
+    if (in_entry && !hit) {
+        ++v.stale;
+        if (sample) b.V1Flush(v);
+        return false;
+    }
+    if ((sample || S11FullCheck()) && !v.filtered) {
+        ++v.checks;
+        const size_t j = size_t(std::upper_bound(mirror_begins.begin(), mirror_begins.end(), address) -
+                                mirror_begins.begin());
+        void* const live = j != 0 && address >= mirror_begins[j - 1] && address + size <= mirror_ends[j - 1]
+                               ? static_cast<void*>(mirror_ptrs[j - 1])
+                               : nullptr;
+        if (live != hit) {
+            ++v.differs;
+            v.off = true; // the live index answers until the next rebuild
+            static std::atomic<u32> logged{};
+            if (logged.fetch_add(1, std::memory_order_relaxed) < 8) {
+                LOG_WARNING(Render_Vulkan,
+                            "FEAT-SGT-079 S16: job {}'s mirror view answers a lookup at {:#x}+{:#x} "
+                            "with a different mirror than the live index",
+                            job, address, size);
+            }
+            if (sample) b.V1Flush(v);
+            return false;
+        }
+    }
+    if (sample) b.V1Flush(v);
+    found = static_cast<Mirror*>(hit);
+    return true;
+}
+
+// FEAT-SGT-079 (S16, views2): a generation as of a recorder's job: the live counter less the
+// logged bumps of jobs after its own. Every read of the counters goes through here (the memos'
+// stores and compares alike), so one job sees one value. One read in 64 (every one with
+// SHADGT_RECORDER_B_VIEW_CHECK=1) is recomputed under the book's lock and compared with the
+// value this thread holds; with no later job's bump logged it is also the live counter. A
+// difference turns this thread's values off (the live counters) until its next job.
+u64 NativeRenderer::V1GenRead(const std::atomic<u64>& value, u8 which) {
+    V1GenThread& t = t_v1_gen;
+    V1GenBook& g = g_v1_gen;
+    which &= V1GenKinds - 1;
+    if (!t_ctx || MapPipe::JobItem() || MapPipe::JobNumber() == 0) {
+        if ((++t.outside & 63) == 0) V1GenFlush(t);
+        return value.load(std::memory_order_acquire);
+    }
+    const u64 job = MapPipe::JobNumber();
+    if (t.off && t.job[which] == job) {
+        if ((++t.off_reads & 63) == 0) V1GenFlush(t);
+        return value.load(std::memory_order_acquire);
+    }
+    if (g.version.load(std::memory_order_acquire) != t.version[which] || job != t.job[which]) {
+        const auto from = std::chrono::steady_clock::now();
+        if (job != t.job[which]) t.off = false;
+        {
+            std::scoped_lock lock{g.m};
+            bool left = false;
+            t.value[which] = value.load(std::memory_order_relaxed) - g.Ahead(which, job, &left);
+            t.version[which] = g.version.load(std::memory_order_relaxed);
+            t.filtered[which] = left;
+        }
+        t.job[which] = job;
+        if (t.filtered[which]) g.filtered.fetch_add(1, std::memory_order_relaxed); // in turn: 0
+        g.rebuilds.fetch_add(1, std::memory_order_relaxed);
+        g.ns.fetch_add(MapNs(from), std::memory_order_relaxed);
+    }
+    const bool sample = (++t.reads[which] & 63) == 0;
+    if (sample || S11FullCheck()) {
+        ++t.checks[which];
+        u64 live = 0, at_job = 0;
+        bool left = false, moved = false;
+        {
+            std::scoped_lock lock{g.m};
+            live = value.load(std::memory_order_relaxed);
+            at_job = live - g.Ahead(which, job, &left);
+            moved = g.version.load(std::memory_order_relaxed) != t.version[which];
+        }
+        // A bump since the held value was made (between the version test and the lock): refreshed,
+        // no difference counted.
+        if (moved) {
+            t.value[which] = at_job;
+            t.version[which] = ~u64{0};
+        } else if (at_job != t.value[which] || (!left && live != t.value[which])) {
+            ++t.differs;
+            t.off = true;
+            static std::atomic<u32> logged{};
+            if (logged.fetch_add(1, std::memory_order_relaxed) < 8) {
+                LOG_WARNING(Render_Vulkan,
+                            "FEAT-SGT-079 S16: generation {} as of job {} is {} (held {}), the live "
+                            "counter {}",
+                            which, job, at_job, t.value[which], live);
+            }
+            if (sample) V1GenFlush(t);
+            return live;
+        }
+    }
+    if (sample) V1GenFlush(t);
+    return t.value[which];
+}
+
+void NativeRenderer::V1GenBump(std::atomic<u64>& value, u8 which, u64 n) {
+    V1GenBook& g = g_v1_gen;
+    which &= V1GenKinds - 1;
+    const u64 job = MapBooks::Writer().job;
+    std::scoped_lock lock{g.m};
+    value.fetch_add(n, std::memory_order_acq_rel);
+    if (job == 0) {
+        g.bumps_free[which].fetch_add(1, std::memory_order_relaxed); // seen by every job
+    } else {
+        if (g.log.size() >= 4096) { // a cap: the log is cleared (every job then sees every bump), counted
+            g.log.clear();
+            g.log_over.fetch_add(1, std::memory_order_relaxed);
+        }
+        g.log.emplace(++g.next_seq, V1GenEntry{job, n, which});
+        g.logged.store(g.log.size(), std::memory_order_relaxed);
+        g.bumps_job[which].fetch_add(1, std::memory_order_relaxed);
+    }
+    g.version.fetch_add(1, std::memory_order_release);
+}
+
+// FEAT-SGT-079 (S16, views2): a texture memo hit classified for the free-jobs build, by what would
+// make its job hard there (counted only). The entry's state_job is the version: a later job's
+// write, or an earlier job's that is not recorded yet, is what a job running without the turn
+// could not see in time. Per hit, and per job (a job's reasons are added when the thread meets
+// its next job).
+namespace {
+enum V2Reason : u32 { V2Later, V2EarlierPending, V2Pending, V2RewriteSeen, V2LayerCheck, V2Reasons };
+struct V2Books {
+    std::array<std::atomic<u64>, V2Reasons> hits{}, jobs{};
+    std::atomic<u64> hits_all{}, hits_free{}, outside{}, jobs_all{}, jobs_any{}, ns{};
+};
+V2Books g_v2;
+struct V2Thread {
+    u64 job = 0;
+    u32 reasons = 0;
+    bool any = false;
+    std::array<u64, V2Reasons> hits{};
+    u64 hits_all = 0, hits_free = 0, outside = 0, seq = 0, ns = 0; ///< added at the job change
+};
+thread_local V2Thread t_v2;
+void V2FlushJob(V2Thread& t) {
+    const auto add = [](std::atomic<u64>& c, u64& n) {
+        if (n) c.fetch_add(std::exchange(n, 0), std::memory_order_relaxed);
+    };
+    for (u32 r = 0; r < V2Reasons; ++r) add(g_v2.hits[r], t.hits[r]);
+    add(g_v2.hits_all, t.hits_all), add(g_v2.hits_free, t.hits_free), add(g_v2.outside, t.outside);
+    add(g_v2.ns, t.ns);
+    if (!t.any) return;
+    g_v2.jobs_all.fetch_add(1, std::memory_order_relaxed);
+    if (t.reasons) g_v2.jobs_any.fetch_add(1, std::memory_order_relaxed);
+    for (u32 r = t.reasons; r != 0; r &= r - 1) g_v2.jobs[std::countr_zero(r)].fetch_add(1, std::memory_order_relaxed);
+    t.any = false;
+    t.reasons = 0;
+}
+/// Whether job n is recorded (true when the job books cannot say: too old, or none).
+bool V2JobDone(u64 n) {
+    if (!MapPipe::JobBooksOn() || MapPipe::JobsTaken() - n >= MapPipe::JobBooksWindow() / 2) return true;
+    for (u32 o = 0; o < MapPipe::OwnerCount(); ++o) {
+        const u64 before = MapPipe::OwnerJobsBefore(o, n), through = MapPipe::OwnerJobsBefore(o, n + 1);
+        if (through > before) return MapPipe::OwnerJobsDone(o) >= through; // its owner
+    }
+    return true;
+}
+} // namespace
+
+void NativeRenderer::V2ClassifyHit(const Native::ImageEntry& e) {
+    V2Thread& t = t_v2;
+    if (!t_ctx || MapPipe::JobItem() || MapPipe::JobNumber() == 0) {
+        if ((++t.outside & 63) == 0) V2FlushJob(t);
+        return;
+    }
+    const bool timed = (++t.seq & 63) == 0; // one in 64 timed (ns scaled by 64)
+    const auto from = timed ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+    const u64 job = MapPipe::JobNumber();
+    if (t.job != job) {
+        V2FlushJob(t);
+        t.job = job;
+    }
+    u32 reasons = 0;
+    const u64 sj = e.state_job.load(std::memory_order_acquire);
+    if (sj > job) {
+        reasons |= 1u << V2Later;
+    } else if (sj != 0 && sj != job && !V2JobDone(sj)) {
+        reasons |= 1u << V2EarlierPending;
+    }
+    if (e.rewrite != Native::ImageEntry::Rewrite::None || e.stencil_clear_pending ||
+        e.sources_dirty.load(std::memory_order_relaxed) ||
+        (e.from_cpu ? e.needs_upload.load(std::memory_order_acquire)
+                    : e.image && e.possible_depth_twin.load(std::memory_order_acquire))) {
+        reasons |= 1u << V2Pending;
+    }
+    if (e.from_cpu && e.gpu_rewritten.load(std::memory_order_relaxed) > e.rewrite_seen) {
+        reasons |= 1u << V2RewriteSeen;
+    }
+    if (e.from_cpu && e.info.resources.layers >= 16 && e.info.guest_size > (4ull << 20)) {
+        reasons |= 1u << V2LayerCheck;
+    }
+    ++t.hits_all;
+    t.hits_free += reasons == 0;
+    for (u32 r = reasons; r != 0; r &= r - 1) ++t.hits[std::countr_zero(r)];
+    t.any = true;
+    t.reasons |= reasons;
+    if (timed) t.ns += 64 * MapNs(from);
+}
+
+// FEAT-SGT-079 (S16, views2): the generations go through the book from the first time S16 is
+// seen in force. Not at construction: S16 needs SHADGT_RECORDER_B_QUEUE's second queue, which
+// is not up yet then (views1 tested it there, so the book never ran). A bump made just before is
+// in the live counter and not logged: every job sees it.
+void NativeRenderer::V1GenStart() {
+    if (g_v1_generations.load(std::memory_order_relaxed) || !S16()) return;
+    static std::once_flag once;
+    std::call_once(once, [] {
+        Native::ImageRegistry::g_gen_bump.store(&NativeRenderer::V1GenBump, std::memory_order_relaxed);
+        Native::ImageRegistry::g_gen_read.store(&NativeRenderer::V1GenRead, std::memory_order_relaxed);
+        // picture-state versions: the writer's job (a recorder in a job), else 0
+        Native::g_state_job.store(+[]() -> u64 { return t_ctx && !MapPipe::JobItem() ? MapPipe::JobNumber() : 0; },
+                                  std::memory_order_relaxed);
+        g_v1_generations.store(true, std::memory_order_release);
+        LOG_INFO(Render_Vulkan, "FEAT-SGT-079 S16: the generations are read as of the job from here");
+    });
+}
+void NativeRenderer::ReportV1() {
+    V1GenStart();
+    MapBooks& b = Map();
+    using B = MapBooks;
+    b.V1Flush(t_v1_view);
+    V1GenFlush(t_v1_gen);
+    size_t log_now = 0, map_now = 0;
+    {
+        std::scoped_lock lock{b.v1_mutex};
+        log_now = b.v1_log.size();
+        map_now = b.v1_snapshot->size();
+    }
+    LOG_WARNING(Render_Vulkan,
+                "FEAT-SGT-079 downstream S16 in 10 s (mirror index intents and views; MirrorHolding on a "
+                "recorder in a job answers from its view): intents published {} in a job, {} with no "
+                "job ({} entries taken out, {} put in), handed over {} in an owner's ring, {} queued; "
+                "applied by the sequencer {}: out of job order {} (must be 0), not matching its index "
+                "{} (must be 0); log over its cap {} (must be 0); views rebuilt {}, compared whole with "
+                "the live index {}, differs {} (must be 0), left out a higher job's intent {} (must be "
+                "0 in turn); lookups from the view {}, outside a job (live) {}, view off (live) {}, "
+                "answered live for an entry a left-out intent took out {} (must be 0 in turn); checked "
+                "{}{}, differs {} (must be 0); now: intents not yet applied {}, the sequencer's index {} "
+                "mirrors; recorders {} us, sequencer {} us",
+                B::Take(b.v1_published[0]), B::Take(b.v1_published[1]), B::Take(b.v1_removed),
+                B::Take(b.v1_added), B::Take(b.v1_emitted[0]), B::Take(b.v1_emitted[1]), B::Take(b.v1_applied),
+                B::Take(b.v1_out_of_order), B::Take(b.v1_mismatch), B::Take(b.v1_log_over), B::Take(b.v1_builds),
+                B::Take(b.v1_wholes), B::Take(b.v1_whole_differs), B::Take(b.v1_filtered), B::Take(b.v1_lookups),
+                B::Take(b.v1_outside), B::Take(b.v1_off_lookups), B::Take(b.v1_stale), B::Take(b.v1_checks),
+                S11FullCheck() ? " (every lookup)" : " (one in 64)", B::Take(b.v1_differs), log_now, map_now,
+                B::Take(b.v1_recorder_ns) / 1000, B::Take(b.v1_ns) / 1000);
+    V1GenBook& g = g_v1_gen;
+    MapBooks::V1GenSweep();
+    size_t gen_log = 0;
+    {
+        std::scoped_lock lock{g.m};
+        gen_log = g.log.size();
+    }
+    const auto take = [](std::atomic<u64>& c) { return c.exchange(0, std::memory_order_relaxed); };
+    const auto four = [&](std::array<std::atomic<u64>, V1GenKinds>& c) {
+        std::array<u64, V1GenKinds> v{};
+        for (u32 k = 0; k < V1GenKinds; ++k) v[k] = take(c[k]);
+        return fmt::format("{}/{}/{}/{}", v[0], v[1], v[2], v[3]);
+    };
+    LOG_WARNING(Render_Vulkan,
+                "FEAT-SGT-079 downstream S16 generations in 10 s (read as of the job on a recorder in a "
+                "job; each as buffer/hard/registry/samplers dropped; book {}): bumps in a job {}, with no "
+                "job {}; dropped by the sequencer {} (job books unable to say {}); reads as of the job {}, "
+                "outside a job (live) {}, off (live) {}; checked {}{}, differs {} (must be 0); values "
+                "rebuilt {}, a later job's bump left out {} (0 in turn); now logged {}, log over its cap {} (must "
+                "be 0); recorders {} us, sequencer {} us",
+                g_v1_generations.load(std::memory_order_relaxed) ? "on" : "NOT STARTED", four(g.bumps_job),
+                four(g.bumps_free), take(g.folded), take(g.fold_unsure), four(g.reads), take(g.outside),
+                take(g.off_reads), four(g.checks), S11FullCheck() ? " (every read)" : " (one in 64)",
+                take(g.differs), take(g.rebuilds), take(g.filtered), gen_log, take(g.log_over), take(g.ns) / 1000,
+                take(g.seq_ns) / 1000);
+    // FEAT-SGT-079 (views2): the texture memo hits by what would make their job hard without the
+    // turn, and the picture-state writes by whether the writer ran in a recorder's job.
+    std::string writes;
+    static constexpr std::array<const char*, Native::StateFields> fields{"rewrite", "stencil clear",
+                                                                       "depth twin", "sources dirty",
+                                                                       "upload due"};
+    for (u32 f = 0; f < Native::StateFields; ++f) {
+        writes += fmt::format("{}{} {} in a job, {} not", f ? ", " : "", fields[f],
+                              take(Native::g_state_writes[f][1]), take(Native::g_state_writes[f][0]));
+    }
+    const auto reason = [&](std::array<std::atomic<u64>, V2Reasons>& c) {
+        std::array<u64, V2Reasons> v{};
+        for (u32 r = 0; r < V2Reasons; ++r) v[r] = take(c[r]);
+        return fmt::format("written by a later job {}, by an earlier job not yet recorded {}, picture work "
+                           "pending (rewrite, stencil clear, sources, upload, twin) {}, rewrite_seen behind {}, "
+                           "layer check due {}",
+                           v[0], v[1], v[2], v[3], v[4]);
+    };
+    LOG_WARNING(Render_Vulkan,
+                "FEAT-SGT-079 downstream S16 pictures in 10 s (texture memo hits on a recorder in a job; "
+                "counted only): hits {}, none of the reasons {}, outside a job {}; hits by reason: {} | "
+                "jobs with a texture memo hit {}, with a reason {}; jobs by reason: {} | picture-state "
+                "writes: {}; {} us",
+                take(g_v2.hits_all), take(g_v2.hits_free), take(g_v2.outside), reason(g_v2.hits),
+                take(g_v2.jobs_all), take(g_v2.jobs_any), reason(g_v2.jobs), writes, take(g_v2.ns) / 1000);
 }
 
 void NativeRenderer::MapReadPages(MapBook book, VAddr begin, VAddr end, u8 use) {

@@ -1463,6 +1463,7 @@ void NativeRenderer::BindTextures(const Shader::Info& stage, const AmdGpu::Regs&
             if (memo->entry && memo->flags == memo_flags && memo->sharp == raw_sharp &&
                 memo->generation == registry->Generation() + unmap_generation) {
                 Native::ImageEntry* entry = memo->entry;
+                if (g_v1_generations.load(std::memory_order_relaxed)) [[unlikely]] V2ClassifyHit(*entry); // FEAT-SGT-079 (views2)
                 // PERF-SGT-456 (SHADGT_QUIET_TEXTURE_BIND=0: off): a sampled picture with nothing
                 // pending. Each call of the block below returns at its first test for it
                 // (ApplyRewrite: no upload due, no rewrite, no stencil clear; SyncDepthTwin: a CPU
@@ -2339,7 +2340,7 @@ bool NativeRenderer::StoreLongSet(u64 hash, u64 check, vk::DescriptorSetLayout l
 }
 
 bool NativeRenderer::HoldsDroppedSampler(std::span<const u64> handles) {
-    if (samplers_dropped.load(std::memory_order_acquire) == 0) {
+    if (SamplersDropped() == 0) {
         return false; // none ever dropped (the usual case: the table far from its budget)
     }
     std::scoped_lock lock{sampler_mutex};
@@ -2439,7 +2440,7 @@ NativeRenderer::BindInputs NativeRenderer::TakeBindInputs(Stream& s, const DrawB
     BindInputs inputs;
     inputs.generation = registry->Generation() + unmap_generation.load(std::memory_order_acquire) +
                         buffer_generation +
-                        samplers_dropped.load(std::memory_order_acquire); // FIX-GTS-503
+                        SamplersDropped(); // FIX-GTS-503
     inputs.pipeline_epoch = s.pipelines.InvalidationEpoch();
     inputs.invalidate = std::exchange(s.binding_commands_stale, false);
     inputs.push = b.push;
@@ -2518,7 +2519,8 @@ void NativeRenderer::PushBindings(const Pipeline& pipeline, vk::PipelineBindPoin
 namespace {
 // FEAT-SGT-079 (ordered1, SHADGT_RECORDER_B_LOCKTIME=1; counting only): each set's resolved slots
 // (buffer, offset, range / sampler, view, layout, from the set's descriptor key) against the same
-// set of the previous push on this recorder thread, graphics and compute apart.
+// set of the previous push on this thread (a recorder, or the binder thread that pushes for it),
+// graphics and compute apart.
 struct RepeatPush {
     bool on = false, timed = false, all_same = true;
     u32 sets = 0;
@@ -2678,7 +2680,7 @@ void NativeRenderer::PushBindingsWith(const Pipeline& pipeline, vk::PipelineBind
     u32 alloc_misses = 0;
     if (alloc_diag && descriptor_alloc_owner != this) { descriptor_alloc_metrics = {}; std::fill_n(descriptor_bind_sets, 2, 0); std::fill_n(descriptor_bind_runs, 2, 0); std::fill_n(descriptor_bind_multi, 2, 0); descriptor_alloc_owner = this; }
     RepeatPush repeat_push; // FEAT-SGT-079 (ordered1)
-    if (Native::LockTime::On() && Native::LockTime::t_state.in_job) {
+    if (Native::LockTime::On()) { // FEAT-SGT-079 (views1): on the binder thread too (in no job there)
         repeat_push.on = true;
         repeat_push.timed = (++Native::LockTime::t_state.repeat_seq & 63) == 0;
     }

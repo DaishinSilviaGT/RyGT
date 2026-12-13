@@ -130,6 +130,7 @@ void NativeRenderer::GpuWrote(VAddr address, u64 size, const std::array<u32, 2>*
     }
     for (auto* entry : it->second) {
         entry->stencil_clear_pending = true;
+        Native::NoteState(entry, Native::StateStencil); // FEAT-SGT-079 (views2)
         Native::LockTime::NoteOrdered(Native::LockTime::OrdPicture); // FEAT-SGT-079 (ordered1)
         entry->stencil_clear_value = static_cast<u8>(lo);
         entry->rewrite_clock = std::max(entry->rewrite_clock, clock);
@@ -373,6 +374,7 @@ void NativeRenderer::ApplyRewrite(Native::ImageEntry& entry) {
     };
     if (!claim.valid) {
         entry.rewrite = Rewrite::Upload;
+        Native::NoteState(entry, Native::StateRewrite); // FEAT-SGT-079 (views2)
         Native::LockTime::NoteOrdered(Native::LockTime::OrdPicture); // FEAT-SGT-079 (ordered1)
     }
     const auto& info = entry.info;
@@ -402,6 +404,8 @@ void NativeRenderer::ApplyRewrite(Native::ImageEntry& entry) {
     const Rewrite rewrite = std::exchange(entry.rewrite, Rewrite::None);
     const bool stencil = std::exchange(entry.stencil_clear_pending, false) &&
                          info.props.has_stencil && entry.image;
+    if (rewrite != Rewrite::None) Native::NoteState(entry, Native::StateRewrite); // FEAT-SGT-079 (views2)
+    if (stencil) Native::NoteState(entry, Native::StateStencil); // FEAT-SGT-079 (views2)
     const u32 lo = entry.rewrite_pattern[0];
     const u32 hi = entry.rewrite_pattern[1];
     const bool partial = rewrite == Rewrite::Clear && entry.rewrite_bytes < info.guest_size;
@@ -458,6 +462,7 @@ void NativeRenderer::ApplyRewrite(Native::ImageEntry& entry) {
             fill_pending = ++entry.volume_fill_failures < VolumeFillAttempts;
             if (fill_pending) {
                 entry.rewrite = Rewrite::Clear;
+                Native::NoteState(entry, Native::StateRewrite); // FEAT-SGT-079 (views2)
                 Native::LockTime::NoteOrdered(Native::LockTime::OrdPicture); // FEAT-SGT-079 (ordered1)
             } else {
                 entry.volume_fill_failures = 0; // dropped, as before
