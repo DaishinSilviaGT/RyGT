@@ -611,7 +611,10 @@ NativeRenderer::NativeRenderer(Rasterizer& rasterizer)
             region && address >= region->begin && address + size <= region->end &&
             (address - region->begin) % r.instance.StorageMinAlignment() == 0) {
             trace.Next(1);
-            RefreshRegion(*region, address, size);
+            {
+                ChurnScope churn_use{ChurnTextureSource}; // FEAT-SGT-079 (SHADGT_RECORDER_B_CHURN=1)
+                RefreshRegion(*region, address, size);
+            }
             // RefreshRegion may record transfer writes after FlushUploads' initial barrier.
             // The upload or untiling dispatch must read those refreshed bytes (FIX-196).
             // SHADGT_NATIVE_UPLOAD_BARRIER=0: no barrier, as before FIX-196 (diagnosis only:
@@ -776,6 +779,7 @@ NativeRenderer::NativeRenderer(Rasterizer& rasterizer)
                     const VAddr begin = std::max(address, region.begin);
                     const VAddr end = std::min(address + size, region.end);
                     if (begin < end) {
+                        ChurnScope churn_use{ChurnTextureSource}; // FEAT-SGT-079 (CHURN)
                         RefreshRegion(region, begin, end - begin);
                     }
                 }
@@ -833,6 +837,13 @@ NativeRenderer::NativeRenderer(Rasterizer& rasterizer)
         // (their pages hold the data the game rewrites every frame: watched, every one of those
         // writes faulted, 170,000-257,000 times in 10 s of a race).
         const u64 size = std::max<u64>(entry.info.guest_size, 1);
+        if (ChurnOn()) [[unlikely]] { // FEAT-SGT-079 (SHADGT_RECORDER_B_CHURN=1): counted only
+            // Its bytes compared only where the CPU reads them anyway: no GPU-written backing, no
+            // region over it (the renderer does not read those on the CPU).
+            ChurnTextureDue(entry, PolledFrameTexture(entry.info.guest_address, size),
+                            !entry.gpu_backing_written.load(std::memory_order_relaxed) &&
+                                !RegionOver(entry.info.guest_address, size));
+        }
         if (PolledFrameTexture(entry.info.guest_address, size)) {
             std::scoped_lock lock{polled_mutex};
             polled_textures.emplace_back(entry.info.guest_address, size);

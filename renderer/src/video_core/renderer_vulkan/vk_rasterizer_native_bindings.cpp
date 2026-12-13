@@ -139,6 +139,7 @@ void NativeRenderer::BindBuffers(const Shader::Info& stage, const AmdGpu::Regs& 
     u32 index = 0;
     for (const auto& desc : stage.buffers) {
         const u32 buffer_index = index++;
+        ChurnScope churn_use{desc.is_written ? ChurnShaderWrite : ChurnShaderRead}; // FEAT-SGT-079 (CHURN)
         vk::DescriptorBufferInfo info{VK_NULL_HANDLE, 0, VK_WHOLE_SIZE};
         if (desc.IsSpecial()) {
             switch (desc.buffer_type) {

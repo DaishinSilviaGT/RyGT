@@ -659,7 +659,7 @@ bool NativeRenderer::QueueCommit(CommitKind kind, void* target, VAddr address, u
         c.registry_generation = registry->Generation();
         c.unmap_generation = unmap_generation.load(std::memory_order_relaxed);
     }
-    c.ops.push_back({kind, target, address, size});
+    c.ops.push_back({kind, target, address, size, ChurnOn() ? ChurnUseNow() : u8{0}}); // FEAT-SGT-079
     return true;
 }
 
@@ -706,6 +706,8 @@ void NativeRenderer::BindStagesCommitted(std::span<const Shader::Info* const> st
             ok = false;
             break;
         }
+        // FEAT-SGT-079 (SHADGT_RECORDER_B_CHURN=1): the bind kind it was queued under (else "queued").
+        ChurnScope churn_use{op.churn_use != ChurnOther ? op.churn_use : u8{ChurnCommit}};
         switch (op.kind) {
         case CommitKind::RefreshRegion:
             RefreshRegion(*static_cast<Region*>(op.target), op.address, op.size);

@@ -379,6 +379,7 @@ void NativeRenderer::EvictImages() {
             registry->Invalidate(address, size, Native::ImageRegistry::Stale::CpuWrite);
         }
     }
+    ChurnFrame(); // FEAT-SGT-079 (SHADGT_RECORDER_B_CHURN=1): a frame counted; the 10 s lines
     // NAT-108: images not used for two seconds go (GT Sport's scratch pool holds render
     // targets of ever-changing sizes: the UI's blur panels, effects).
     constexpr u64 KeepFrames = 120;

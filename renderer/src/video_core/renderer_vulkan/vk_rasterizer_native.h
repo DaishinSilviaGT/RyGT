@@ -2261,6 +2261,7 @@ private:
             void* target;
             VAddr address;
             u64 size;
+            u8 churn_use = 0; ///< FEAT-SGT-079 (SHADGT_RECORDER_B_CHURN=1): the bind kind queued
         };
         struct BindCommit {
             bool queueing = false;
@@ -3288,6 +3289,46 @@ private:
     void S9Use(bool mirror, VAddr begin, VAddr end);
     void S9Left(bool mirror, u32 reason);
     void ReportS9();
+    /// FEAT-SGT-079 (SHADGT_RECORDER_B_CHURN=1, counting only): what the region and mirror page
+    /// copies and the texture uploads copy, by entry, with who dirtied the pages, what bound them
+    /// and whether the bytes differ from the last copy (vk_rasterizer_native_map.cpp). Off: no hook
+    /// does anything and nothing is allocated.
+    enum ChurnUse : u8 {
+        ChurnOther, ChurnVertex, ChurnIndex, ChurnShaderRead, ChurnShaderWrite, ChurnTextureSource,
+        ChurnWorkWrite, ChurnCommit, ChurnUses
+    };
+    /// Region page facts handed by RefreshRegion, per page.
+    enum ChurnFact : u8 {
+        ChurnDownloads = 1, ChurnRemapped = 2, ChurnAhead = 4, ChurnSnapshot = 8, ChurnWholeDownload = 16
+    };
+    static bool ChurnOn() {
+        static const bool on = [] { // one parse; inline, so a hook's test costs a load when off
+            const char* env = std::getenv("SHADGT_RECORDER_B_CHURN");
+            return env && env[0] == '1';
+        }();
+        return on;
+    }
+    static u8 ChurnSetUse(u8 use);
+    static u8 ChurnUseNow(); ///< what binds the range now (a queued commit keeps it)
+    struct ChurnScope {
+        bool on;
+        u8 old{};
+        explicit ChurnScope(u8 use) : on(ChurnOn()) {
+            if (on) [[unlikely]] old = ChurnSetUse(use);
+        }
+        ~ChurnScope() {
+            if (on) [[unlikely]] ChurnSetUse(old);
+        }
+        ChurnScope(const ChurnScope&) = delete;
+        ChurnScope& operator=(const ChurnScope&) = delete;
+    };
+    void ChurnMarks(bool mirror, bool flush, std::span<const VAddr> pages);
+    void ChurnPicture(VAddr address, u64 size, u64 region_pages, u64 mirror_pages, u64 remarks);
+    void ChurnRegionTake(VAddr begin, VAddr end, std::span<const VAddr> pages,
+                         std::span<const u8> facts, const u8* cpu_copy);
+    void ChurnMirrorTake(VAddr begin, VAddr end, std::span<const VAddr> pages);
+    void ChurnTextureDue(const Native::ImageEntry& entry, bool polled, bool compare);
+    void ChurnFrame();
     void MapEmit(std::shared_ptr<MapEvent> event);
     /// Reads, checked for jobs that could start ahead.
     void MapReadStructure(VAddr begin, VAddr end) {

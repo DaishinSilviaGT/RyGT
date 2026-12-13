@@ -196,6 +196,7 @@ void NativeRenderer::WritebacksBefore(DrawBindings& b) {
     }
     for (const auto& [address, size] : b.gpu_writes) {
         if (Region* region = RegionOver(address, size)) {
+            ChurnScope churn_use{ChurnWorkWrite}; // FEAT-SGT-079 (SHADGT_RECORDER_B_CHURN=1)
             RefreshRegion(*region, address, size);
         }
     }
@@ -251,6 +252,7 @@ void NativeRenderer::FlushWritebacks() {
     // FEAT-SGT-079 (SHADGT_RECORDER_B_MAP=1): map reads from here are the flush's (shape).
     MapScope map_route{map_count, MapSetRoute, MapViaFlush};
     MapScope map_use{map_count, MapSetUse, MapShape};
+    const bool churn = ChurnOn(); // FEAT-SGT-079 (SHADGT_RECORDER_B_CHURN=1): the flush's marks
     // FEAT-SGT-079 (SHADGT_RECORDER_B_GATE2): this context's own queue joins the shared one here;
     // pictures drawn by a later job stay queued (put back when this returns).
     std::vector<Native::ImageEntry*> held;
@@ -629,6 +631,8 @@ void NativeRenderer::FlushWritebacks() {
             // FEAT-SGT-079 (SHADGT_RECORDER_B_MAP=1): the marks, handed on with no lock held.
             std::vector<VAddr> map_region_pages, map_mirror_pages;
             std::vector<std::array<VAddr, 3>> map_marks;
+            std::vector<VAddr> churn_region, churn_mirror; // FEAT-SGT-079 (SHADGT_RECORDER_B_CHURN=1)
+            u64 churn_remarks = 0;
             MapReadStructure(address, address + size);
             try {
               std::scoped_lock books{write_books_mutex}; // FEAT-SGT-079: before region_dirty_mutex
@@ -642,6 +646,10 @@ void NativeRenderer::FlushWritebacks() {
                         Region& region = it->second;
                         const VAddr begin = std::max(from, region.begin), end = std::min(to, region.end);
                         for (VAddr page = Common::AlignDown(begin, 4096); begin < end && page < end; page += 4096) {
+                            if (churn) { // FEAT-SGT-079 (CHURN): already pending from an earlier mark
+                                churn_region.push_back(page);
+                                churn_remarks += downloaded_ranges.contains(page) ? 1 : 0;
+                            }
                             region.MarkDownloadPage(page, dedup_download_pages);
                             diag_region_marks[3].fetch_add(1, std::memory_order_relaxed); // DIAG-GTS-411
                             Native::AddPageDownloadRange(downloaded_ranges[page], std::max(begin, page),
@@ -663,6 +671,7 @@ void NativeRenderer::FlushWritebacks() {
                              page < std::min(to, mirror.end); page += 4096) {
                             mirror.dirty_pages.push_back(page);
                             if (map_count) map_mirror_pages.push_back(page); // FEAT-SGT-079
+                            if (churn) churn_mirror.push_back(page); // FEAT-SGT-079 (CHURN)
                         }
                         mirror.dirty_any.Set(!mirror.dirty_pages.empty()); // FEAT-SGT-079
                     }
@@ -675,6 +684,11 @@ void NativeRenderer::FlushWritebacks() {
                 MapDownloadsSet(std::move(map_marks));
                 MapPagesSet(MapRegionDirty, std::move(map_region_pages));
                 MapPagesSet(MapMirrorDirty, std::move(map_mirror_pages));
+            }
+            if (churn) { // FEAT-SGT-079 (SHADGT_RECORDER_B_CHURN=1)
+                ChurnMarks(false, true, churn_region);
+                ChurnMarks(true, true, churn_mirror);
+                ChurnPicture(address, size, churn_region.size(), churn_mirror.size(), churn_remarks);
             }
             NATIVE_DIAGNOSTIC(++stats.writebacks);
             if (s5) s5_copied.push_back(S5Id(entry)); // FEAT-SGT-079 (S5)
@@ -723,6 +737,8 @@ void NativeRenderer::FlushWritebacks() {
         // FEAT-SGT-079 (SHADGT_RECORDER_B_MAP=1): the marks, handed on with no lock held.
         std::vector<VAddr> map_region_pages, map_mirror_pages;
         std::vector<std::array<VAddr, 3>> map_marks;
+        std::vector<VAddr> churn_region, churn_mirror; // FEAT-SGT-079 (SHADGT_RECORDER_B_CHURN=1)
+        u64 churn_remarks = 0;
         if (registry->RecordDownload(*s.list, *entry, *plan.out, plan.offset,
                                      use_batch ? &batch : nullptr)) {
             // PERF-SGT-179: re-tiled in the batch's scratch buffer: its bytes are there too.
@@ -761,6 +777,10 @@ void NativeRenderer::FlushWritebacks() {
                     const VAddr from = std::max(address, region.begin);
                     const VAddr to = std::min(address + size, region.end);
                     for (VAddr page = Common::AlignDown(from, 4096); from < to && page < to; page += 4096) {
+                        if (churn) { // FEAT-SGT-079 (CHURN): already pending from an earlier mark
+                            churn_region.push_back(page);
+                            churn_remarks += downloaded_ranges.contains(page) ? 1 : 0;
+                        }
                         region.MarkDownloadPage(page, dedup_download_pages);
                         diag_region_marks[4].fetch_add(1, std::memory_order_relaxed); // DIAG-GTS-411
                         Native::AddPageDownloadRange(downloaded_ranges[page], std::max(from, page),
@@ -780,6 +800,7 @@ void NativeRenderer::FlushWritebacks() {
                      page < std::min<VAddr>(address + size, mirror.end); page += 4096) {
                     mirror.dirty_pages.push_back(page);
                     if (map_count) map_mirror_pages.push_back(page); // FEAT-SGT-079
+                    if (churn) churn_mirror.push_back(page); // FEAT-SGT-079 (CHURN)
                 }
                 mirror.dirty_any.Set(!mirror.dirty_pages.empty()); // FEAT-SGT-079
             }
@@ -790,6 +811,11 @@ void NativeRenderer::FlushWritebacks() {
             MapDownloadsSet(std::move(map_marks));
             MapPagesSet(MapRegionDirty, std::move(map_region_pages));
             MapPagesSet(MapMirrorDirty, std::move(map_mirror_pages));
+        }
+        if (churn) { // FEAT-SGT-079 (SHADGT_RECORDER_B_CHURN=1)
+            ChurnMarks(false, true, churn_region);
+            ChurnMarks(true, true, churn_mirror);
+            ChurnPicture(address, size, churn_region.size(), churn_mirror.size(), churn_remarks);
         }
         s.keep.push_back(std::move(plan.out));
         for (auto& part : plan.imports) s.imported_view_leases.push_back(std::move(part.lease));

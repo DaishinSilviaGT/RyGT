@@ -269,6 +269,8 @@ void NativeRenderer::SortRegionWrites() {
     // FEAT-SGT-079 (SHADGT_RECORDER_B_MAP=1): the pages filed, counted and handed to the shadow
     // with no lock held (before a mirror drop here, and at the end).
     std::vector<VAddr> map_region_pages, map_mirror_pages;
+    const bool churn = ChurnOn(); // FEAT-SGT-079 (SHADGT_RECORDER_B_CHURN=1): the CPU's marks
+    std::vector<VAddr> churn_region, churn_mirror;
     const auto map_flush = [&] {
         MapPagesSet(MapRegionDirty, std::move(map_region_pages));
         MapPagesSet(MapMirrorDirty, std::move(map_mirror_pages));
@@ -294,6 +296,7 @@ void NativeRenderer::SortRegionWrites() {
                      page += 4096) {
                     region.dirty_pages.push_back(page);
                     if (map_count) map_region_pages.push_back(page); // FEAT-SGT-079
+                    if (churn) churn_region.push_back(page); // FEAT-SGT-079 (CHURN)
                 }
                 diag_region_marks[5].fetch_add(
                     (std::min(end, region.end) - std::max(begin, region.begin) + 4095) / 4096,
@@ -391,6 +394,7 @@ void NativeRenderer::SortRegionWrites() {
             for (VAddr page = from; page < to; page += 4096) {
                 mirror.dirty_pages.push_back(page);
                 if (map_count) map_mirror_pages.push_back(page); // FEAT-SGT-079
+                if (churn) churn_mirror.push_back(page); // FEAT-SGT-079 (CHURN)
             }
             mirror.dirty_any.Set(!mirror.dirty_pages.empty()); // FEAT-SGT-079
             ++it;
@@ -401,6 +405,8 @@ void NativeRenderer::SortRegionWrites() {
     }
     books.unlock();
     if (map_count) map_flush(); // FEAT-SGT-079 (SHADGT_RECORDER_B_MAP=1)
+    ChurnMarks(false, false, churn_region); // FEAT-SGT-079 (SHADGT_RECORDER_B_CHURN=1)
+    ChurnMarks(true, false, churn_mirror);
     if (StopRuleOn() && !turn_stop && stack_retirements.empty()) {
         stop_sort_skipped.fetch_add(1, std::memory_order_relaxed); // FEAT-SGT-079
     }
@@ -683,6 +689,12 @@ bool NativeRenderer::RefreshMirror(Mirror& mirror) {
         } else {
             MapTakeDone(std::move(note));
         }
+    }
+    if (ChurnOn()) [[unlikely]] { // FEAT-SGT-079 (SHADGT_RECORDER_B_CHURN=1): before the flush in
+        std::vector<VAddr> taken(pages); // GlobalBarrier marks pages for the next take
+        std::ranges::sort(taken);
+        taken.erase(std::unique(taken.begin(), taken.end()), taken.end());
+        ChurnMirrorTake(mirror_begin, mirror_end, taken);
     }
     GlobalBarrier();
     const bool copied = CopiedMirrors(); // PERF-SGT-265
@@ -1973,6 +1985,16 @@ void NativeRenderer::RefreshRegion(Region& region, VAddr address, u64 size) {
         }
         if (!refresh[i].download_only)
             std::memcpy(refresh[i].mapped, cpu_copy.get() + i * 4096, bytes); // PERF-GTS-390
+    }
+    if (ChurnOn()) [[unlikely]] { // FEAT-SGT-079 (SHADGT_RECORDER_B_CHURN=1): counted only
+        std::vector<u8> churn_facts(pages.size());
+        for (size_t i = 0; i < pages.size(); ++i) {
+            churn_facts[i] = u8((downloads[i].empty() ? 0 : ChurnDownloads) |
+                                (refresh[i].remapped ? ChurnRemapped : 0) |
+                                (opened_ahead[i] ? ChurnAhead : 0) | (snapshots[i] ? ChurnSnapshot : 0) |
+                                (refresh[i].download_only ? ChurnWholeDownload : 0));
+        }
+        ChurnRegionTake(region.begin, region.end, pages, churn_facts, cpu_copy.get());
     }
     for (auto& page : refresh) {
         for (auto& part : page.whole) s.imported_view_leases.push_back(part.lease);

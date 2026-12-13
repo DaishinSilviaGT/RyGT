@@ -3,9 +3,14 @@
 // the switch off no hook calls in here. At SHADGT_RECORDER_B_DOWNSTREAM=9 (S9) the page books
 // kept here are the sequencer's own: it places and records region and mirror page copies from them.
 #include "video_core/renderer_vulkan/vk_rasterizer_native_internal.h"
+#include "core/guest_hash.h" // FEAT-SGT-079 (SHADGT_RECORDER_B_CHURN=1)
+#include <cstring>
 #include <map>
+#include <mutex>
 #include <set>
+#include <unordered_map>
 #include <unordered_set>
+#include <xxhash.h>
 
 namespace Vulkan {
 
@@ -1124,6 +1129,482 @@ void NativeRenderer::ReportMap() {
                 B::Take(b.kind_pages), B::Take(b.model_differs), B::Take(b.takes[1]),
                 B::Take(b.take_pages[1]), B::Take(b.set_differs[1]), B::Take(b.would_skip[1]),
                 B::Take(b.would_add[1]), B::Take(b.slot_skips[1]), B::Take(b.shadow_ns) / 1000);
+}
+
+// FEAT-SGT-079 (SHADGT_RECORDER_B_CHURN=1, counting only): what the region and mirror page copies
+// and the texture uploads copy, by entry (a region or mirror by its start, a texture by its
+// address, a written-back picture by its address): bytes and pages, distinct pages, takes a
+// frame, who dirtied the pages, what bound them, whether the bytes differ from the last copy and
+// whether the lowest page copied moves from frame to frame. Nothing kept here is read by anything
+// but the 10 s lines; with the switch off the hooks return at once and nothing is allocated.
+// Addresses, sizes, counts and bind kinds only.
+namespace {
+thread_local u8 t_churn_use = 0;
+constexpr size_t ChurnTopN = 16;
+constexpr size_t ChurnDistinctCap = size_t{1} << 16;
+constexpr u32 ChurnUseCount = 8;
+constexpr u64 ChurnTextureCompareMax = 4ull << 20; // larger textures are not compared
+/// Region and mirror pages compared with their last copy: one page in four, by address (the same
+/// pages every time, so each is compared with its own last copy), at most ChurnKeptPages of each
+/// kind kept (16 MiB each); the rest of the sampled pages are counted as not compared.
+bool ChurnSampled(VAddr page) {
+    return ((page >> 12) & 3) == 0;
+}
+constexpr size_t ChurnKeptPages = 4096;
+constexpr u64 ChurnPiece = 64; // the compare's piece: how much of a page differs
+/// Page dirtiers: 0 the write-back flush only, 1 a CPU write fault only, 2 both, 3 a new mapping,
+/// 4 unwatched ahead of a fault (its writes unseen), 5 none seen by these books (a region: pages
+/// carried over a region merge or put back; a mirror: FIX-176's changed-with-no-write check, or
+/// pages put back when the mirror could not be copied).
+constexpr u32 ChurnClasses = 6;
+constexpr u8 ChurnBitFlush = 1, ChurnBitCpu = 2;
+using ChurnPage = std::array<u8, 4096>;
+struct ChurnKept { // a sampled page's last copy, and the frame it was seen (old ones go when full)
+    std::unique_ptr<ChurnPage> bytes;
+    u64 frame = 0;
+};
+struct ChurnCmp { // compares, as totals
+    u64 sampled = 0, differ = 0, pieces = 0, pieces_differ = 0;
+};
+
+struct ChurnPages { // a region or a mirror, by its start
+    VAddr end = 0;
+    u64 takes = 0, pages = 0, bytes = 0, frames = 0, last_frame = ~u64{0};
+    u64 sampled = 0, differ = 0, not_kept = 0, pieces = 0, pieces_differ = 0, first_moves = 0;
+    u64 whole_downloads = 0; // region pages wholly downloaded (PERF-SGT-221: no CPU part copied)
+    VAddr frame_first = ~VAddr{0}, prev_first = ~VAddr{0};
+    std::array<u64, ChurnClasses> by{};
+    std::array<u64, ChurnUseCount> use{};
+    std::unordered_set<VAddr> distinct;
+};
+struct ChurnTex { // a texture, by its address
+    u64 size = 0, uploads = 0, frames = 0, last_frame = ~u64{0};
+    u32 format = 0, width = 0, height = 0;
+    bool tiled = false, polled = false;
+    std::array<u64, 4> stale{}; // CPU write (or the per-frame poll), unmap, GPU write, none recorded
+    u64 compared = 0, blocks = 0, blocks_differ = 0, all_same = 0, moved = 0, wb_hit = 0, gpu_backing = 0;
+    u64 last_whole = 0;
+    std::vector<u64> hashes; // the last upload's, a 4 KiB block each
+};
+struct ChurnPic { // a written-back picture, by its address
+    u64 size = 0, count = 0, frames = 0, last_frame = ~u64{0};
+    u64 region_pages = 0, mirror_pages = 0, remarks = 0;
+};
+struct ChurnBooks {
+    std::mutex mutex;
+    std::unordered_map<VAddr, ChurnPages> regions, mirrors;
+    std::unordered_map<VAddr, u8> region_bits, mirror_bits; // page: who dirtied it since its copy
+    std::unordered_map<VAddr, ChurnKept> region_prev, mirror_prev; // sampled pages
+    std::array<ChurnCmp, ChurnClasses> region_cmp{}, mirror_cmp{}; // by dirtier
+    u64 region_whole_downloads = 0, textures_not_compared = 0;
+    std::unordered_map<VAddr, ChurnTex> textures;
+    std::unordered_map<u64, std::pair<VAddr, u64>> recent_whole; // texture bytes: address, frame
+    std::unordered_map<VAddr, ChurnPic> pictures;
+    std::vector<std::array<u64, 3>> wb_ranges; // begin, end, frame (the last few frames)
+    std::chrono::steady_clock::time_point since = std::chrono::steady_clock::now();
+    u64 ns = 0, frames = 0, last_frame = ~u64{0};
+    std::array<u64, ChurnClasses> region_by{}, mirror_by{};
+    u64 marks[2][2]{}; // [mirror][flush]
+};
+ChurnBooks& Churn() {
+    static ChurnBooks* const books = new ChurnBooks(); // made at the first hook with the switch on
+    return *books;
+}
+struct ChurnClock {
+    ChurnBooks& b;
+    std::chrono::steady_clock::time_point start = std::chrono::steady_clock::now();
+    ~ChurnClock() { // under b.mutex
+        b.ns += u64(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                        std::chrono::steady_clock::now() - start).count());
+    }
+};
+void ChurnNoteTake(ChurnPages& e, VAddr begin, VAddr end, u64 frame, VAddr first, u8 use) {
+    e.end = end;
+    if (e.last_frame != frame) {
+        if (e.frame_first != ~VAddr{0}) {
+            if (e.prev_first != ~VAddr{0} && e.prev_first != e.frame_first) ++e.first_moves;
+            e.prev_first = e.frame_first;
+        }
+        e.frame_first = ~VAddr{0};
+        e.last_frame = frame;
+        ++e.frames;
+    }
+    e.frame_first = std::min(e.frame_first, first);
+    ++e.takes;
+    ++e.use[std::min<u32>(use, ChurnUseCount - 1)];
+    (void)begin;
+}
+/// A sampled page's bytes against its last copy's, in 64-byte pieces; then kept as the last copy.
+void ChurnCompare(ChurnPages& e, ChurnCmp& total, std::unordered_map<VAddr, ChurnKept>& kept,
+                  VAddr page, const u8* now, u64 bytes, u64 frame) {
+    auto it = kept.find(page);
+    if (it == kept.end()) {
+        if (kept.size() >= ChurnKeptPages) {
+            ++e.not_kept;
+            return;
+        }
+        it = kept.emplace(page, ChurnKept{std::make_unique<ChurnPage>(), frame}).first;
+        std::memcpy(it->second.bytes->data(), now, bytes);
+        return; // the first copy seen: nothing to compare with
+    }
+    it->second.frame = frame;
+    u8* before = it->second.bytes->data();
+    u64 differ = 0, pieces = 0;
+    for (u64 at = 0; at < bytes; at += ChurnPiece, ++pieces) {
+        const u64 n = std::min<u64>(ChurnPiece, bytes - at);
+        differ += std::memcmp(before + at, now + at, n) != 0 ? 1 : 0;
+    }
+    ++e.sampled;
+    e.differ += differ ? 1 : 0;
+    e.pieces += pieces;
+    e.pieces_differ += differ;
+    ++total.sampled;
+    total.differ += differ ? 1 : 0;
+    total.pieces += pieces;
+    total.pieces_differ += differ;
+    std::memcpy(before, now, bytes);
+}
+/// Kept pages not seen for a second go when the store is three quarters full.
+void ChurnEvict(std::unordered_map<VAddr, ChurnKept>& kept, u64 frame) {
+    if (kept.size() < ChurnKeptPages * 3 / 4) return;
+    std::erase_if(kept, [&](const auto& kv) { return kv.second.frame + 60 < frame; });
+}
+} // namespace
+
+u8 NativeRenderer::ChurnSetUse(u8 use) {
+    return std::exchange(t_churn_use, use);
+}
+
+u8 NativeRenderer::ChurnUseNow() {
+    return t_churn_use;
+}
+
+void NativeRenderer::ChurnMarks(bool mirror, bool flush, std::span<const VAddr> pages) {
+    if (!ChurnOn() || pages.empty()) return;
+    ChurnBooks& b = Churn();
+    std::scoped_lock lock{b.mutex};
+    ChurnClock clock{b};
+    auto& bits = mirror ? b.mirror_bits : b.region_bits;
+    for (const VAddr page : pages) bits[Common::AlignDown(page, 4096)] |= flush ? ChurnBitFlush : ChurnBitCpu;
+    b.marks[mirror ? 1 : 0][flush ? 1 : 0] += pages.size();
+}
+
+void NativeRenderer::ChurnPicture(VAddr address, u64 size, u64 region_pages, u64 mirror_pages,
+                                  u64 remarks) {
+    if (!ChurnOn()) return;
+    ChurnBooks& b = Churn();
+    std::scoped_lock lock{b.mutex};
+    ChurnClock clock{b};
+    ChurnPic& p = b.pictures[address];
+    p.size = size;
+    ++p.count;
+    if (p.last_frame != frame) {
+        p.last_frame = frame;
+        ++p.frames;
+    }
+    p.region_pages += region_pages;
+    p.mirror_pages += mirror_pages;
+    p.remarks += remarks;
+    b.wb_ranges.push_back({address, address + size, frame});
+}
+
+void NativeRenderer::ChurnRegionTake(VAddr begin, VAddr end, std::span<const VAddr> pages,
+                                     std::span<const u8> facts, const u8* cpu_copy) {
+    if (!ChurnOn() || pages.empty()) return;
+    ChurnBooks& b = Churn();
+    std::scoped_lock lock{b.mutex};
+    ChurnClock clock{b};
+    ChurnPages& e = b.regions[begin];
+    ChurnNoteTake(e, begin, end, frame, pages.front(), t_churn_use);
+    for (size_t i = 0; i < pages.size(); ++i) {
+        const VAddr page = pages[i];
+        const u64 bytes = std::min<u64>(4096, end - page);
+        const u8 fact = i < facts.size() ? facts[i] : 0;
+        u8 bits = 0;
+        if (const auto it = b.region_bits.find(page); it != b.region_bits.end()) {
+            bits = it->second;
+            b.region_bits.erase(it);
+        }
+        // Pages unwatched ahead of a fault are filed as the CPU's too: the fact goes first.
+        const bool flush = (fact & ChurnDownloads) || (bits & ChurnBitFlush);
+        const bool cpu = (fact & ChurnSnapshot) || (bits & ChurnBitCpu);
+        const u32 c = (fact & ChurnRemapped)                     ? 3
+                      : flush && (cpu || (fact & ChurnAhead))    ? 2
+                      : flush                                    ? 0
+                      : (fact & ChurnAhead) && !(fact & ChurnSnapshot) ? 4
+                      : cpu                                      ? 1
+                                                                 : 5;
+        ++e.by[c];
+        ++b.region_by[c];
+        ++e.pages;
+        e.bytes += bytes;
+        if (e.distinct.size() < ChurnDistinctCap) e.distinct.insert(page);
+        // The CPU's copy RefreshRegion read (a remapped page is not read). Downloads land after
+        // that read, so a download shows in the compare one copy later.
+        if (fact & ChurnWholeDownload) {
+            ++e.whole_downloads;
+            ++b.region_whole_downloads;
+        }
+        if (cpu_copy && !(fact & ChurnRemapped) && ChurnSampled(page)) {
+            ChurnCompare(e, b.region_cmp[c], b.region_prev, page, cpu_copy + i * 4096, bytes, frame);
+        }
+    }
+}
+
+void NativeRenderer::ChurnMirrorTake(VAddr begin, VAddr end, std::span<const VAddr> pages) {
+    if (!ChurnOn() || pages.empty()) return;
+    ChurnBooks& b = Churn();
+    std::scoped_lock lock{b.mutex};
+    ChurnClock clock{b};
+    ChurnPages& e = b.mirrors[begin];
+    ChurnNoteTake(e, begin, end, frame, pages.front(), t_churn_use);
+    for (const VAddr page : pages) {
+        if (page < begin || page >= end) continue;
+        const u64 bytes = std::min<u64>(4096, end - page);
+        u8 bits = 0;
+        if (const auto it = b.mirror_bits.find(Common::AlignDown(page, 4096)); it != b.mirror_bits.end()) {
+            bits = it->second;
+            b.mirror_bits.erase(it);
+        }
+        const u32 c = (bits & ChurnBitFlush) && (bits & ChurnBitCpu) ? 2
+                      : (bits & ChurnBitFlush)                       ? 0
+                      : (bits & ChurnBitCpu)                         ? 1
+                                                                     : 5;
+        ++e.by[c];
+        ++b.mirror_by[c];
+        ++e.pages;
+        e.bytes += bytes;
+        if (e.distinct.size() < ChurnDistinctCap) e.distinct.insert(page);
+        if (ChurnSampled(page)) { // a guarded read of its own (the mirror's copy is the GPU's)
+            ChurnPage now;
+            if (Core::RytyMemory::GuardedCopy(now.data(), reinterpret_cast<const void*>(page), bytes)) {
+                ChurnCompare(e, b.mirror_cmp[c], b.mirror_prev, page, now.data(), bytes, frame);
+            }
+        }
+    }
+}
+
+void NativeRenderer::ChurnTextureDue(const Native::ImageEntry& entry, bool polled, bool compare) {
+    if (!ChurnOn()) return;
+    ChurnBooks& b = Churn();
+    std::scoped_lock lock{b.mutex};
+    ChurnClock clock{b};
+    const VideoCore::ImageInfo& info = entry.info;
+    const VAddr address = info.guest_address;
+    const u64 size = info.guest_size;
+    ChurnTex& t = b.textures[address];
+    const u64 last_frame = t.last_frame;
+    t.size = size;
+    t.format = u32(info.pixel_format);
+    t.width = info.size.width;
+    t.height = info.size.height;
+    t.tiled = info.props.is_tiled;
+    t.polled = polled;
+    ++t.uploads;
+    if (t.last_frame != frame) {
+        t.last_frame = frame;
+        ++t.frames;
+    }
+    ++t.stale[entry.last_stale < 3 ? entry.last_stale : 3];
+    if (entry.gpu_backing_written.load(std::memory_order_relaxed)) ++t.gpu_backing;
+    // A write-back over its range since its last upload (the ranges kept are a few frames').
+    const bool wb = std::ranges::any_of(b.wb_ranges, [&](const auto& r) {
+        return r[0] < address + size && address < r[1] &&
+               (last_frame == ~u64{0} || r[2] >= last_frame);
+    });
+    if (wb) ++t.wb_hit;
+    if (!compare || size == 0 || size > ChurnTextureCompareMax) {
+        ++b.textures_not_compared;
+        return;
+    }
+    // Its bytes, a 4 KiB block at a time, against its last upload's (a read of its own).
+    const u64 blocks = (size + 4095) / 4096;
+    std::vector<u64> hashes(blocks);
+    for (u64 i = 0; i < blocks; ++i) {
+        hashes[i] = Core::HashGuestBytes(address + i * 4096, std::min<u64>(4096, size - i * 4096));
+    }
+    const u64 whole = XXH3_64bits(hashes.data(), hashes.size() * sizeof(u64));
+    if (t.hashes.size() == blocks) {
+        ++t.compared;
+        t.blocks += blocks;
+        u64 differ = 0;
+        for (u64 i = 0; i < blocks; ++i) differ += hashes[i] != t.hashes[i] ? 1 : 0;
+        t.blocks_differ += differ;
+        if (differ == 0) ++t.all_same;
+    }
+    // The same bytes at another address in this frame or the last (a ring moving them).
+    if (const auto it = b.recent_whole.find(whole); it != b.recent_whole.end() &&
+        it->second.first != address && it->second.second + 1 >= frame) {
+        ++t.moved;
+    }
+    b.recent_whole[whole] = {address, frame};
+    t.hashes = std::move(hashes);
+    t.last_whole = whole;
+}
+
+void NativeRenderer::ChurnFrame() {
+    if (!ChurnOn()) return;
+    ChurnBooks& b = Churn();
+    std::unique_lock lock{b.mutex};
+    if (b.last_frame != frame) {
+        b.last_frame = frame;
+        ++b.frames;
+        std::erase_if(b.wb_ranges, [&](const auto& r) { return r[2] + 4 < frame; });
+        if (b.recent_whole.size() > 65536) {
+            std::erase_if(b.recent_whole, [&](const auto& kv) { return kv.second.second + 2 < frame; });
+        }
+        ChurnEvict(b.region_prev, frame);
+        ChurnEvict(b.mirror_prev, frame);
+    }
+    const auto now = std::chrono::steady_clock::now();
+    if (now - b.since < std::chrono::seconds(10)) return;
+    b.since = now;
+    const auto classes = [](const std::array<u64, ChurnClasses>& by) {
+        return fmt::format("write-back flush {}, CPU fault {}, both {}, new mapping {}, unwatched ahead {}, "
+                           "none seen {}", by[0], by[1], by[2], by[3], by[4], by[5]);
+    };
+    const auto uses = [](const std::array<u64, ChurnUseCount>& u) {
+        return fmt::format("vertex {}, index {}, shader read {}, shader write {}, texture source {}, "
+                           "work-written {}, queued commit {}, other {}",
+                           u[1], u[2], u[3], u[4], u[5], u[6], u[7], u[0]);
+    };
+    // One line a table head and one an entry (a line of 16 entries would be several KB).
+    const auto pages_table = [&](const char* what, std::unordered_map<VAddr, ChurnPages>& map) {
+        std::vector<std::pair<VAddr, const ChurnPages*>> order;
+        u64 total = 0;
+        for (const auto& [key, e] : map) {
+            if (e.takes) order.emplace_back(key, &e);
+            total += e.bytes;
+        }
+        std::ranges::sort(order, [](const auto& x, const auto& y) { return x.second->bytes > y.second->bytes; });
+        LOG_WARNING(Render_Vulkan, "FEAT-SGT-079 churn {} in 10 s: {} copied from, {} KiB; the top {} by bytes:",
+                    what, order.size(), total / 1024, ChurnTopN);
+        for (size_t i = 0; i < std::min(order.size(), ChurnTopN); ++i) {
+            const ChurnPages& e = *order[i].second;
+            LOG_WARNING(Render_Vulkan,
+                        "FEAT-SGT-079 churn {} #{} {:#x}-{:#x} ({} KiB): {} KiB in {} pages, {} distinct, "
+                        "{} takes in {} frames; sampled pages compared {}, differing {}, 64-byte pieces "
+                        "differing {}/{}, not kept {}; lowest page copied moved in {} frames; dirtied by "
+                        "{} (wholly downloaded {}); bound as {}",
+                        what, i + 1, order[i].first, e.end, (e.end - order[i].first) / 1024, e.bytes / 1024,
+                        e.pages, e.distinct.size(), e.takes, e.frames, e.sampled, e.differ,
+                        e.pieces_differ, e.pieces, e.not_kept, e.first_moves, classes(e.by),
+                        e.whole_downloads, uses(e.use));
+        }
+    };
+    const auto compares = [](const std::array<ChurnCmp, ChurnClasses>& by) {
+        static constexpr const char* names[ChurnClasses] = {"write-back flush", "CPU fault", "both",
+                                                             "new mapping", "unwatched ahead", "none seen"};
+        std::string out;
+        for (u32 c = 0; c < ChurnClasses; ++c) {
+            out += fmt::format("{}{} {} pages ({} differing, 64-byte pieces {}/{})", c ? ", " : "",
+                               names[c], by[c].sampled, by[c].differ, by[c].pieces_differ, by[c].pieces);
+        }
+        return out;
+    };
+    LOG_WARNING(Render_Vulkan,
+                "FEAT-SGT-079 churn in 10 s: {} frames; page marks: region CPU {} flush {}, mirror CPU "
+                "{} flush {}; region pages copied by dirtier: {}; of them wholly downloaded (no CPU part "
+                "copied) {}; mirror pages: {}; counting cost {} us (its compares and reads add to the "
+                "recorder's time; lock waits not included)",
+                b.frames, b.marks[0][0], b.marks[0][1], b.marks[1][0], b.marks[1][1],
+                classes(b.region_by), b.region_whole_downloads, classes(b.mirror_by), b.ns / 1000);
+    LOG_WARNING(Render_Vulkan,
+                "FEAT-SGT-079 churn compares in 10 s (one page in four, against its last copy), regions: "
+                "{}; mirrors: {}",
+                compares(b.region_cmp), compares(b.mirror_cmp));
+    pages_table("regions", b.regions);
+    pages_table("mirrors", b.mirrors);
+    {
+        std::vector<std::pair<VAddr, const ChurnTex*>> order;
+        u64 total = 0, uploads = 0;
+        u64 polled = 0, wb_hit = 0, moved = 0, gpu_backing = 0, compared = 0, blocks = 0, blocks_differ = 0,
+            all_same = 0;
+        std::array<u64, 4> stale{};
+        for (const auto& [key, t] : b.textures) {
+            if (!t.uploads) continue;
+            order.emplace_back(key, &t);
+            total += t.size * t.uploads;
+            uploads += t.uploads;
+            polled += t.polled ? t.uploads : 0;
+            wb_hit += t.wb_hit;
+            moved += t.moved;
+            gpu_backing += t.gpu_backing;
+            compared += t.compared;
+            blocks += t.blocks;
+            blocks_differ += t.blocks_differ;
+            all_same += t.all_same;
+            for (u32 s = 0; s < 4; ++s) stale[s] += t.stale[s];
+        }
+        LOG_WARNING(Render_Vulkan,
+                    "FEAT-SGT-079 churn textures in 10 s, all: found due {} ({} of polled textures); stale by "
+                    "a CPU write or the per-frame poll {}, unmap {}, GPU write {}, none recorded {}; "
+                    "GPU-written backing {}; a write-back over it since its last upload {}; the same bytes "
+                    "at another address a frame before {}; compared {} (not compared: GPU-backed, under a "
+                    "region or over 4 MiB {}): 4 KiB blocks differing {}/{}, all the same {}",
+                    uploads, polled, stale[0], stale[1], stale[2], stale[3], gpu_backing, wb_hit, moved,
+                    compared, b.textures_not_compared, blocks_differ, blocks, all_same);
+        std::ranges::sort(order, [](const auto& x, const auto& y) {
+            return x.second->size * x.second->uploads > y.second->size * y.second->uploads;
+        });
+        LOG_WARNING(Render_Vulkan,
+                    "FEAT-SGT-079 churn textures in 10 s: {} textures found due {} times, {} KiB; the top "
+                    "{} by bytes (compared: guest memory's bytes, not what an upload from a region reads):",
+                    order.size(), uploads, total / 1024, ChurnTopN);
+        for (size_t i = 0; i < std::min(order.size(), ChurnTopN); ++i) {
+            const ChurnTex& t = *order[i].second;
+            LOG_WARNING(Render_Vulkan,
+                        "FEAT-SGT-079 churn texture #{} {:#x} ({} KiB, {}x{}, format {}{}{}): due {} in {} "
+                        "frames; stale by a CPU write or the per-frame poll {}, unmap {}, GPU write {}, none "
+                        "recorded {}; GPU-written backing {}; a write-back over it since its last upload {}; "
+                        "compared {}: 4 KiB blocks differing {}/{}, all the same {}; the same bytes at "
+                        "another address a frame before {}",
+                        i + 1, order[i].first, t.size / 1024, t.width, t.height, t.format,
+                        t.tiled ? ", tiled" : "", t.polled ? ", polled per frame" : "", t.uploads, t.frames,
+                        t.stale[0], t.stale[1], t.stale[2], t.stale[3], t.gpu_backing, t.wb_hit, t.compared,
+                        t.blocks_differ, t.blocks, t.all_same, t.moved);
+        }
+    }
+    {
+        std::vector<std::pair<VAddr, const ChurnPic*>> order;
+        for (const auto& [key, p] : b.pictures) {
+            if (p.count) order.emplace_back(key, &p);
+        }
+        std::ranges::sort(order, [](const auto& x, const auto& y) {
+            return x.second->region_pages + x.second->mirror_pages > y.second->region_pages + y.second->mirror_pages;
+        });
+        LOG_WARNING(Render_Vulkan, "FEAT-SGT-079 churn write-backs in 10 s: {} pictures; the top {} by pages marked:",
+                    order.size(), ChurnTopN);
+        for (size_t i = 0; i < std::min(order.size(), ChurnTopN); ++i) {
+            const ChurnPic& p = *order[i].second;
+            LOG_WARNING(Render_Vulkan,
+                        "FEAT-SGT-079 churn write-back #{} {:#x} ({} KiB): written back {} times in {} frames, "
+                        "region pages marked {} (already pending {}), mirror pages marked {}",
+                        i + 1, order[i].first, p.size / 1024, p.count, p.frames, p.region_pages, p.remarks,
+                        p.mirror_pages);
+        }
+    }
+    // The next 10 s start from nothing (the per-page books of the last copy stay).
+    b.regions.clear();
+    b.mirrors.clear();
+    for (auto& [key, t] : b.textures) {
+        const u64 keep_frame = t.last_frame;
+        auto hashes = std::move(t.hashes);
+        t = ChurnTex{};
+        t.last_frame = keep_frame;
+        t.hashes = std::move(hashes);
+    }
+    std::erase_if(b.textures, [&](const auto& kv) { return kv.second.last_frame + 600 < frame; });
+    b.pictures.clear();
+    b.frames = 0;
+    b.ns = 0;
+    b.region_by = {};
+    b.mirror_by = {};
+    b.region_cmp = {};
+    b.mirror_cmp = {};
+    b.region_whole_downloads = 0;
+    b.textures_not_compared = 0;
+    std::memset(b.marks, 0, sizeof(b.marks));
 }
 
 } // namespace Vulkan

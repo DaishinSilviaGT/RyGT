@@ -100,6 +100,7 @@ void NativeRenderer::ResolveVertexBuffers(const GraphicsPipeline& pipeline,
             NATIVE_DIAGNOSTIC(++stats.vertex_near);
         } else if (base != 0 && sharp_size > 0 && r.memory->MappedAreaEnd(base, base + 1) != 0) {
             size = r.memory->ClampRangeSize(base, sharp_size);
+            ChurnScope churn_use{ChurnVertex}; // FEAT-SGT-079 (SHADGT_RECORDER_B_CHURN=1)
             found = GuestBuffer(base, size, false, MirrorKind('v')); // FIX-177
             if (sampled) {
                 in_place.Note(BoundKind(0), base, size); // NAT-142
@@ -485,8 +486,10 @@ bool NativeRenderer::ResolveIndices(const AmdGpu::Regs& regs, bool is_indexed, u
     }
     const VAddr address =
         regs.index_base_address.Address<VAddr>() + u64(index_offset) * index_size;
-    const auto found =
-        GuestBuffer(address, u64(regs.num_indices) * index_size, false, MirrorKind('i')); // FIX-177
+    const auto found = [&] {
+        ChurnScope churn_use{ChurnIndex}; // FEAT-SGT-079 (SHADGT_RECORDER_B_CHURN=1)
+        return GuestBuffer(address, u64(regs.num_indices) * index_size, false, MirrorKind('i')); // FIX-177
+    }();
     if (!found) {
         return false;
     }
