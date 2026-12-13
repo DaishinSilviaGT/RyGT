@@ -799,7 +799,7 @@ std::optional<std::pair<vk::Buffer, u64>> NativeRenderer::MirrorBuffer(VAddr add
             g_mirror_miss = 2;
             return std::nullopt;
         }
-        mirror->used_frame = frame;
+        MirrorStamp(*mirror); // FEAT-SGT-079 (stamps1)
         NATIVE_DIAGNOSTIC(++stats.mirror_binds);
         Ctx().memo_kind = MemoKind::Mirror; // OPT-003
         Ctx().memo_mirror = mirror;
@@ -1297,7 +1297,7 @@ void NativeRenderer::MakePendingMirrors() {
             }
             std::unique_lock map_lock{buffer_map_mutex}; // OPT-010
             for (auto it = mirrors.begin(); it != mirrors.end();) {
-                if (it->second.used_frame + 120 < frame &&
+                if (MirrorUsedBefore(it->second, StampIdleMirror(frame, 120), Native::StampMirrorSweep) && // FEAT-SGT-079 (stamps1)
                     !(it->second.begin < end && it->second.end > begin)) {
                     mirror_bytes -= it->second.end - it->second.begin;
                     ChunkGateChange(it->second.begin, it->second.end); // FEAT-SGT-079

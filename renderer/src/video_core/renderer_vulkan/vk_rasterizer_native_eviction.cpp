@@ -129,8 +129,7 @@ void NativeRenderer::SeqBind(const Native::ImageEntry& entry, const AmdGpu::Imag
     if (stamp_sampled && !storage && !entry.from_cpu && OneOffTrackOn()) {
         // DIAG-GT7-008, PERF-GT7-023: a picture the GPU drew, sampled.
         Native::LockTime::NoteOrdered(Native::LockTime::OrdStamp); // FEAT-SGT-079 (ordered1)
-        const_cast<Native::ImageEntry&>(entry).sampled_frame.store(frame,
-                                                                   std::memory_order_relaxed);
+        Native::StampUse(const_cast<Native::ImageEntry&>(entry), frame, 2); // FEAT-SGT-079 (stamps1)
     }
 #ifdef SHADGT_DIAGNOSTICS
     if (!storage) {
@@ -362,6 +361,10 @@ void NativeRenderer::ProbeWatchedPictures() {
 
 void NativeRenderer::EvictImages() {
     HitReaderCheck(); // FEAT-SGT-079 (HITS): reads the last-use stamps
+    if (Native::g_stamp_record.load(std::memory_order_relaxed)) [[unlikely]] { // FEAT-SGT-079 (stamps1): where it runs
+        const u32 at = !t_ctx ? 0 : AmdGpu::DrawPipe::JobItem() ? 1 : AmdGpu::DrawPipe::JobNumber() == 0 ? 2 : 3;
+        Native::g_stamp_evict_where[at].fetch_add(1, std::memory_order_relaxed);
+    }
     TurnStop turn_stop{*this, 6}; // FEAT-SGT-079: before any lock
     DrainBinder(); // FEAT-SGT-022: no set the binder keeps names a view dropped here
     ReleaseFeedbackHold(Ctx().stream); // PERF-SGT-448: no held picture is dropped
@@ -408,7 +411,7 @@ void NativeRenderer::EvictImages() {
     if (frame % 30 == 0) {
         std::shared_lock map_lock{buffer_map_mutex};
         for (const auto& [base, mirror] : mirrors) {
-            if (frame > mirror.used_frame && frame - mirror.used_frame > MirrorIdleFrames) {
+            if (MirrorUsedBefore(mirror, StampIdleMirror(frame, MirrorIdleFrames), Native::StampMirrorIdle)) { // FEAT-SGT-079 (stamps1)
                 cold_mirrors.emplace_back(mirror.begin, mirror.end - mirror.begin);
             }
         }
@@ -523,8 +526,8 @@ void NativeRenderer::EvictImages() {
                 registry->ForEachOverlapping(0, ~VAddr{0}, [&](Native::ImageEntry& other) {
                     if (&other != &entry && other.kept.load(std::memory_order_relaxed) &&
                         KeptShadowMapImage(other.info) &&
-                        (!oldest || other.last_use.load(std::memory_order_relaxed) <
-                                        oldest->last_use.load(std::memory_order_relaxed))) {
+                        (!oldest || Native::UseSeen(other, Native::StampOldest) < // FEAT-SGT-079 (stamps1)
+                                        Native::UseSeen(*oldest, Native::StampOldest))) {
                         oldest = &other;
                     }
                 });
@@ -569,7 +572,7 @@ void NativeRenderer::EvictImages() {
             }
             return true;
         }
-        if ((!volume && entry.last_use.load(std::memory_order_relaxed) < entry.made_frame + 60) ||
+        if ((!volume && Native::UseBefore(entry, entry.made_frame + 60, Native::StampYoung)) || // FEAT-SGT-079 (stamps1)
             kept_bytes + size > KeptBudget || !registry->MemoryUnchanged(entry)) {
             return false;
         }
@@ -684,7 +687,7 @@ void NativeRenderer::EvictImages() {
         const u32 shards = Native::ImageRegistry::ShardCount();
         for (u32 i = 0; i < KeptShardsPerFrame && kept_texture_shard < shards; ++i) {
             registry->ForEachImageInShard(kept_texture_shard++, [&](Native::ImageEntry& entry) {
-                const u64 last_use = entry.last_use.load(std::memory_order_relaxed);
+                const u64 last_use = Native::UseSeen(entry, Native::StampKeptScan); // FEAT-SGT-079 (stamps1)
                 if (entry.from_cpu && entry.image && last_use < frame - KeepFrames &&
                     loaded_texture(entry)) {
                     kept_texture_scan.push_back({&entry, last_use,
@@ -863,7 +866,7 @@ void NativeRenderer::EvictImages() {
         frame - (pressure ? PressureIdleFrames : KeepFrames), on_evict,
         [&](Native::ImageEntry& entry) {
             if (pressure && !entry.from_cpu && // FIX-SGT-140: drawn pictures keep KeepFrames
-                entry.last_use.load(std::memory_order_relaxed) >= frame - KeepFrames) {
+                !Native::UseBefore(entry, frame - KeepFrames, Native::StampKeepFrames)) { // FEAT-SGT-079 (stamps1)
                 return true;
             }
             return kept_textures.contains(&entry) || keep(entry) || keep_new_texture(entry);
@@ -884,7 +887,7 @@ void NativeRenderer::EvictImages() {
         {
             std::scoped_lock lock{views_mutex};
             for (const auto* entry : recycle_live) {
-                if (entry->last_use.load(std::memory_order_relaxed) + RecycleIdleFrames < frame) {
+                if (Native::UseBefore(*entry, Native::StampIdle(frame, RecycleIdleFrames), Native::StampRecycle)) { // FEAT-SGT-079 (stamps1)
                     idle.push_back(entry);
                 }
             }

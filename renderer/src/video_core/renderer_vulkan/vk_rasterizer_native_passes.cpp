@@ -2516,6 +2516,7 @@ void NativeRenderer::GlobalBarrierWith(std::span<const vk::ImageMemoryBarrier2> 
     CommandRing* const ring = s.cmd.Ring();
     const bool repeat = skip_repeats && images.empty() && ring && s.full_barrier_ring == ring &&
                         s.full_barrier_mark == ring->Recorded();
+    Native::LockTime::NoteGlobalBarrier(!repeat); // FEAT-SGT-079 (stamps1): entered vs recorded
     if (!repeat) {
         const vk::MemoryBarrier2 barrier{
             .srcStageMask = vk::PipelineStageFlagBits2::eAllCommands,

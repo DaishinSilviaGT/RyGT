@@ -419,7 +419,7 @@ ImageEntry* ImageRegistry::Find(const VideoCore::ImageInfo& info, bool render_ta
                     if (exact) MarkReused(*exact);
                 }
                 Native::LockTime::NoteOrdered(Native::LockTime::OrdStamp); // FEAT-SGT-079 (ordered1)
-                largest->last_use.store(frame, std::memory_order_relaxed);
+                Native::StampUse(*largest, frame); // FEAT-SGT-079 (stamps1)
                 return largest;
             }
         }
@@ -429,7 +429,7 @@ ImageEntry* ImageRegistry::Find(const VideoCore::ImageInfo& info, bool render_ta
             ++stats.hits;
 #endif
             Native::LockTime::NoteOrdered(Native::LockTime::OrdStamp); // FEAT-SGT-079 (ordered1)
-            exact->last_use.store(frame, std::memory_order_relaxed);
+            Native::StampUse(*exact, frame); // FEAT-SGT-079 (stamps1)
             return exact;
         }
         if (!render_target && (info.props.is_depth || Vulkan::LiverpoolToVK::IsFormatDepthCompatible(
@@ -485,7 +485,7 @@ ImageEntry* ImageRegistry::Find(const VideoCore::ImageInfo& info, bool render_ta
                 ++stats.hits;
 #endif
                 Native::LockTime::NoteOrdered(Native::LockTime::OrdStamp); // FEAT-SGT-079 (ordered1)
-                depth->last_use.store(frame, std::memory_order_relaxed);
+                Native::StampUse(*depth, frame); // FEAT-SGT-079 (stamps1)
                 return depth;
             }
         }
@@ -523,7 +523,7 @@ ImageEntry* ImageRegistry::Find(const VideoCore::ImageInfo& info, bool render_ta
                 ++stats.hits;
 #endif
                 Native::LockTime::NoteOrdered(Native::LockTime::OrdStamp); // FEAT-SGT-079 (ordered1)
-                layered->last_use.store(frame, std::memory_order_relaxed);
+                Native::StampUse(*layered, frame); // FEAT-SGT-079 (stamps1)
                 return layered;
             }
         }
@@ -554,7 +554,7 @@ ImageEntry* ImageRegistry::Find(const VideoCore::ImageInfo& info, bool render_ta
             ++stats.hits;
 #endif
             Native::LockTime::NoteOrdered(Native::LockTime::OrdStamp); // FEAT-SGT-079 (ordered1)
-            exact->last_use.store(frame, std::memory_order_relaxed);
+            Native::StampUse(*exact, frame); // FEAT-SGT-079 (stamps1)
             return exact;
         }
         if (render_target) {
@@ -593,7 +593,7 @@ ImageEntry* ImageRegistry::Find(const VideoCore::ImageInfo& info, bool render_ta
 #ifndef NDEBUG
                 ++stats.reused_larger;
 #endif
-                best->last_use.store(frame, std::memory_order_relaxed);
+                Native::StampUse(*best, frame); // FEAT-SGT-079 (stamps1)
                 Native::LockTime::NoteOrdered(Native::LockTime::OrdStamp); // FEAT-SGT-079 (ordered1)
                 return best;
             }
@@ -635,7 +635,7 @@ ImageEntry* ImageRegistry::Find(const VideoCore::ImageInfo& info, bool render_ta
         return nullptr;
     }
     Native::LockTime::NoteOrdered(Native::LockTime::OrdStamp); // FEAT-SGT-079 (ordered1)
-    entry->last_use.store(frame, std::memory_order_relaxed);
+    Native::StampUse(*entry, frame); // FEAT-SGT-079 (stamps1)
     ImageEntry* result;
     bool remembered = false;
     // A CPU invalidation must see either the journal entry or the fully indexed target.
@@ -934,7 +934,7 @@ ImageEntry* ImageRegistry::FindExisting(VAddr address,
         }
         const auto priority = [&](const ImageEntry& entry) {
             return prefer_written ? entry.write_version.load(std::memory_order_relaxed)
-                                  : entry.last_use.load(std::memory_order_relaxed);
+                                  : Native::UseSeen(entry, Native::StampFindExisting); // FEAT-SGT-079 (stamps1)
         };
         if (!best || priority(candidate) > priority(*best)) {
             best = &candidate;
@@ -1447,7 +1447,7 @@ u32 ImageRegistry::Evict(u64 before, const std::function<void(ImageEntry&)>& on_
         Shard& shard = shards[(first + i) % NumShards];
         std::shared_lock lock{shard.mutex};
         for (const auto& [base, entry] : shard.images) {
-            if (entry->last_use.load(std::memory_order_relaxed) < before) {
+            if (Native::UseBefore(*entry, before, Native::StampEvict)) { // FEAT-SGT-079 (stamps1)
                 candidates.push_back(entry.get());
             }
         }
@@ -1471,7 +1471,7 @@ u32 ImageRegistry::Evict(u64 before, const std::function<void(ImageEntry&)>& on_
         for (auto it = shard.images.begin(); it != shard.images.end();) {
             // OPT-010: one a job thread found since the scan stays.
             if (gone.contains(it->second.get()) &&
-                it->second->last_use.load(std::memory_order_relaxed) < before) {
+                Native::UseBefore(*it->second, before, Native::StampEvict)) { // FEAT-SGT-079 (stamps1)
                 taken.push_back(std::move(it->second));
                 it = shard.images.erase(it);
             } else {
@@ -1506,7 +1506,7 @@ u32 ImageRegistry::EvictSuperseded(u64 frame, const std::function<void(ImageEntr
         const auto [first, last] = shard.images.equal_range(item.address);
         for (auto it = first; it != last; ++it) {
             if (it->second.get() != item.entry) continue;
-            if (it->second->last_use.load(std::memory_order_relaxed) + IdleFrames < frame) {
+            if (Native::UseBefore(*it->second, Native::StampIdle(frame, IdleFrames), Native::StampSuperseded)) { // FEAT-SGT-079 (stamps1)
                 taken.push_back(std::move(it->second));
                 shard.images.erase(it);
             } else if (item.noted + WatchFrames >= frame) {
@@ -1532,7 +1532,7 @@ u32 ImageRegistry::EvictListed(std::span<const ImageEntry* const> listed, u64 be
         for (auto it = first; it != last; ++it) {
             if (it->second.get() != wanted) continue;
             // OPT-010: one a job thread found since stays.
-            if (wanted->last_use.load(std::memory_order_relaxed) < before) {
+            if (Native::UseBefore(*wanted, before, Native::StampListed)) { // FEAT-SGT-079 (stamps1)
                 taken.push_back(std::move(it->second));
                 shard.images.erase(it);
             }

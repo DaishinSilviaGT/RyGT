@@ -253,6 +253,10 @@ public:
     /// FEAT-SGT-079 (SHADGT_RECORDER_B_DOWNSTREAM=16, views2): the job that last wrote its picture
     /// state (rewrite, stencil clear, depth twin, sources dirty, upload due; NoteState), 0: none.
     std::atomic<u64> state_job{0};
+    /// FEAT-SGT-079 (stamps1, HITS=2): the highest last-use and sampled-frame stamps recorded for
+    /// the sequencer (the check's shadow of the old in-place store; see StampUse).
+    std::atomic<u64> last_use_sent{0};
+    std::atomic<u64> sampled_sent{0};
 #ifdef SHADGT_DIAGNOSTICS
     /// DIAG-SGT-071 (diagnostics builds only): the last frame a draw or dispatch sampled it,
     /// through the recorder's binds or a prepared draw's commit, whatever SHADGT_ONE_OFF_LEARN
@@ -289,16 +293,95 @@ private:
 /// writer ran in a recorder's job. g_state_job (null: off) gives the calling thread's job, 0 none.
 enum StateField : u8 { StateRewrite, StateStencil, StateTwin, StateSources, StateUpload, StateFields };
 inline std::atomic<u64 (*)()> g_state_job{nullptr};
-inline std::array<std::array<std::atomic<u64>, 2>, StateFields> g_state_writes{}; ///< [field][in a job]
+/// stamps1: g_state_job's top two bits say where a write outside a job ran (StateWhere).
+enum StateWhere : u8 { StateInJob, StateRecorderNoJob, StateJobItem, StateNoRecorder, StateWheres };
+inline std::array<std::array<std::atomic<u64>, StateWheres>, StateFields> g_state_writes{}; ///< [field][where]
 inline void NoteState(ImageEntry& entry, StateField field) {
     if (const auto job_of = g_state_job.load(std::memory_order_relaxed)) [[unlikely]] {
-        const u64 job = job_of();
-        g_state_writes[field][job != 0 ? 1 : 0].fetch_add(1, std::memory_order_relaxed);
+        const u64 at = job_of();
+        const u64 job = at & ~(u64{3} << 62);
+        g_state_writes[field][job != 0 ? StateInJob : at >> 62].fetch_add(1, std::memory_order_relaxed);
         if (job != 0) entry.state_job.store(job, std::memory_order_release);
     }
 }
 inline void NoteState(ImageEntry* entry, StateField field) {
     if (entry) NoteState(*entry, field);
+}
+
+/// FEAT-SGT-079 (stamps1, SHADGT_RECORDER_B_HITS=2 with KEEPS, test; off by default): a picture's
+/// last-use or sampled-frame stamp made by a recorder in a job is a record on that recorder's own
+/// ring; the sequencer stores it when it replays the list (NativeRenderer::StampsApply). The
+/// record hook (null: off, stores in place as before) returns false where it cannot record (not a
+/// recorder in a job, or no own ring open): stored in place then, counted. `*_sent` is the check's
+/// shadow, the highest stamp recorded (what the old in-place store left); a stamp reader decides
+/// with the larger of the two, so no decision is made on a staler stamp than before, and counts
+/// where the stored stamp alone (the free-jobs value) would have decided otherwise.
+enum StampReader : u8 {
+    StampFindExisting,   ///< ImageRegistry::FindExisting: the newest candidate
+    StampEvict,          ///< ImageRegistry::Evict: idle shards
+    StampSuperseded,     ///< ImageRegistry::EvictSuperseded
+    StampListed,         ///< ImageRegistry::EvictListed
+    StampOldest,         ///< EvictImages: the oldest of an address's pictures
+    StampYoung,          ///< EvictImages: a superseded picture's use since it was made
+    StampKeptScan,       ///< EvictImages: the kept-texture scan
+    StampKeepFrames,     ///< EvictImages: in use within KeepFrames
+    StampRecycle,        ///< EvictImages: the recycled list
+    StampOneOff,         ///< CheckOneOffs: sampled_frame
+    StampDisplay,        ///< FindDisplay: a display candidate's use
+    StampSmall,          ///< CheckSmallTextures
+    StampMirrorIdle,     ///< EvictImages: idle mirrors
+    StampMirrorSweep,    ///< MakePendingMirrors: idle mirrors
+    StampReaders
+};
+/// [reader]: [0] looked, [1] a record not yet stored by the sequencer (sent > stored), [2] the
+/// decision differs from one made with the stored stamp alone.
+inline std::array<std::array<std::atomic<u64>, 3>, StampReaders> g_stamp_reads{};
+/// Where EvictImages ran (stamps1 on): no recorder, job item, recorder with no job, recorder in a job.
+inline std::array<std::atomic<u64>, 4> g_stamp_evict_where{};
+/// The record hook: (entry, frame, what: 1 last use, 2 sampled frame, 3 both); true: recorded.
+inline std::atomic<bool (*)(ImageEntry&, u64, u8)> g_stamp_record{nullptr};
+inline void StampUse(ImageEntry& entry, u64 frame, u8 what = 1) {
+    if (const auto record = g_stamp_record.load(std::memory_order_relaxed)) [[unlikely]] {
+        if (record(entry, frame, what)) return;
+    }
+    if (what & 1) entry.last_use.store(frame, std::memory_order_relaxed);
+    if (what & 2) entry.sampled_frame.store(frame, std::memory_order_relaxed);
+}
+/// A stamp as a reader decides with it (on: the larger of stored and sent, counted).
+inline u64 StampSeen(const std::atomic<u64>& stored, const std::atomic<u64>& sent, StampReader reader) {
+    const u64 real = stored.load(std::memory_order_relaxed);
+    if (!g_stamp_record.load(std::memory_order_relaxed)) [[likely]] return real;
+    const u64 shadow = sent.load(std::memory_order_relaxed);
+    g_stamp_reads[reader][0].fetch_add(1, std::memory_order_relaxed);
+    if (shadow <= real) return real;
+    g_stamp_reads[reader][1].fetch_add(1, std::memory_order_relaxed);
+    return shadow;
+}
+/// The check's decision: older than before with the larger of stored and sent (counted).
+inline bool StampDecide(u64 real, u64 shadow, u64 before, StampReader reader) {
+    g_stamp_reads[reader][0].fetch_add(1, std::memory_order_relaxed);
+    if (shadow <= real) return real < before;
+    g_stamp_reads[reader][1].fetch_add(1, std::memory_order_relaxed);
+    if ((real < before) != (shadow < before)) g_stamp_reads[reader][2].fetch_add(1, std::memory_order_relaxed);
+    return shadow < before;
+}
+/// Whether the stamp is older than `before` (on: decided with the larger, a differing decision
+/// with the stored stamp alone counted).
+inline bool StampBefore(const std::atomic<u64>& stored, const std::atomic<u64>& sent, u64 before,
+                        StampReader reader) {
+    const u64 real = stored.load(std::memory_order_relaxed);
+    if (!g_stamp_record.load(std::memory_order_relaxed)) [[likely]] return real < before;
+    return StampDecide(real, sent.load(std::memory_order_relaxed), before, reader);
+}
+inline u64 UseSeen(const ImageEntry& e, StampReader reader) {
+    return StampSeen(e.last_use, e.last_use_sent, reader);
+}
+inline bool UseBefore(const ImageEntry& e, u64 before, StampReader reader) {
+    return StampBefore(e.last_use, e.last_use_sent, before, reader);
+}
+/// `frame - idle` for "stamp + idle < frame" (0 while frame <= idle: never older).
+constexpr u64 StampIdle(u64 frame, u64 idle) {
+    return frame > idle ? frame - idle : 0;
 }
 
 /// FIX-153 (diagnosis): SHADGT_NATIVE_WATCH_TEXTURE=<hex address>[,<hex address>...]: whether

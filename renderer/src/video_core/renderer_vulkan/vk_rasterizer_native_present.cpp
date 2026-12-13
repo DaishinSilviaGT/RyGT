@@ -1633,9 +1633,10 @@ static void ReportOrderedWork(u32 slots, double per, double ticks_per_ns, double
     std::array<u64, L::Repeats> repeat_now{};
     for (u32 r = 0; r < L::Repeats; ++r) repeat_now[r] = L::g_repeat[r].load(std::memory_order_relaxed);
     // FEAT-SGT-079 (views2): where each job's first hard bit and first book bit were set (global).
-    constexpr u32 FH = 2 * (L::Phases + 1) * 2, FB = 2 * L::OrdBits, FE = 2 * L::kSlots;
-    static std::array<u64, FH + FB + FE> first_seen{};
-    std::array<u64, FH + FB + FE> first_now{};
+    constexpr u32 FH = 2 * (L::Phases + 1) * 2, FB = 2 * L::OrdBits, FE = 2 * L::kSlots, FG = 2;
+    static std::array<u64, FH + FB + FE + FG> first_seen{};
+    std::array<u64, FH + FB + FE + FG> first_now{};
+    for (u32 i = 0; i < FG; ++i) first_now[FH + FB + FE + i] = L::g_global_barrier[i].load(std::memory_order_relaxed); // stamps1
     for (u32 i = 0; i < FH; ++i) first_now[i] = L::g_first_hard[i].load(std::memory_order_relaxed);
     for (u32 i = 0; i < FB; ++i) first_now[FH + i] = L::g_first_bit[i].load(std::memory_order_relaxed);
     for (u32 i = 0; i < FE; ++i) first_now[FH + FB + i] = L::g_job_emit[i / 2][i % 2].load(std::memory_order_relaxed);
@@ -1792,8 +1793,8 @@ static void ReportOrderedWork(u32 slots, double per, double ticks_per_ns, double
     // FEAT-SGT-079 (views2): for the free-jobs build: in which phase a job's first hard bit (and
     // first book bit: a hard bit that is no copy or barrier) was set, and whether the job had
     // recorded a command into its own ring by then (a fall-back there needs a rewind).
-    std::array<u64, FH + FB + FE> fd{};
-    for (u32 i = 0; i < FH + FB + FE; ++i) fd[i] = first_now[i] - first_seen[i];
+    std::array<u64, FH + FB + FE + FG> fd{};
+    for (u32 i = 0; i < FH + FB + FE + FG; ++i) fd[i] = first_now[i] - first_seen[i];
     std::string emit_by_slot; // jobs that recorded a command into their own ring, by recorder slot
     for (u32 i = 0; i < L::kSlots; ++i) {
         const u64 no = fd[FH + FB + 2 * i], yes = fd[FH + FB + 2 * i + 1];
@@ -1828,11 +1829,13 @@ static void ReportOrderedWork(u32 slots, double per, double ticks_per_ns, double
                 "FEAT-SGT-079 views2 first hard work, all recorders (jobs a frame): first hard bit {:.1f} "
                 "(no command recorded before it {:.1f}, some {:.1f}): {} || first book bit (hard, not a copy "
                 "or barrier) {:.1f} (no command before {:.1f}, some {:.1f}): {} || jobs that recorded any command into "
-                "their own ring, by recorder (0 of N: no watch there, its 'no' void): {}",
+                "their own ring, by recorder (0 of N: no watch there, its 'no' void): {} || global barriers in a "
+                "job: entered {:.1f}, recorded {:.1f}, skipped as a repeat {:.1f}",
                 fr(first_sum[0][0] + first_sum[0][1]), fr(first_sum[0][0]), fr(first_sum[0][1]),
                 first_text[0].empty() ? "none" : first_text[0], fr(first_sum[1][0] + first_sum[1][1]),
                 fr(first_sum[1][0]), fr(first_sum[1][1]), first_text[1].empty() ? "none" : first_text[1],
-                emit_by_slot.empty() ? "none" : emit_by_slot);
+                emit_by_slot.empty() ? "none" : emit_by_slot, fr(fd[FH + FB + FE] + fd[FH + FB + FE + 1]),
+                fr(fd[FH + FB + FE + 1]), fr(fd[FH + FB + FE]));
 }
 
 // FEAT-SGT-079 (SHADGT_RECORDER_B_LOCKTIME=1): the 10 s lines of lock_time.h, one per thread with a
@@ -2421,7 +2424,7 @@ std::optional<NativeRenderer::Display> NativeRenderer::FindDisplay(const VideoCo
         const VAddr hi = reupload == 2 ? 0x208000000 : ~VAddr{0};
         registry->ForEachOverlapping(lo, hi, [&](Native::ImageEntry& texture) {
             if (!texture.from_cpu || texture.info.guest_address < lo ||
-                texture.last_use.load(std::memory_order_relaxed) + 2 < frame) {
+                Native::UseBefore(texture, Native::StampIdle(frame, 2), Native::StampDisplay)) { // FEAT-SGT-079 (stamps1)
                 return;
             }
             {

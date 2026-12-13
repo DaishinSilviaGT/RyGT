@@ -82,6 +82,21 @@ enum HitCount : u32 {
     HitSharedLearning,  ///< a route hit told the direct-read learning (PERF-GTS-479)
     HitSharedSort,      ///< a fresh GuestBuffer hit that met CPU writes to sort (run as before)
     HitSharedMirrorAsk, ///< a view hit's first bind of a frame asked MirrorBuffer (run as before)
+    // FEAT-SGT-079 (stamps1, HITS=2)
+    StampRecUse,        ///< a last-use stamp recorded (a recorder in a job), hit or in-place site
+    StampRecSampled,    ///< a sampled-frame stamp recorded
+    StampRecMirror,     ///< a mirror used-frame stamp recorded
+    StampSame,          ///< a stamp site whose stamp was stored or recorded already (nothing to send)
+    StampSends,         ///< marker records sent down an own ring
+    StampSent,          ///< records in them
+    StampSentLater,     ///< ... sent in a later job than the first record's (they waited for a send point)
+    StampNoRing,        ///< records stored in place: no own ring open at the send point (a recorder in a job)
+    StampSendNs,        ///< the recorders' send time
+    StampApplied,       ///< sequencer: records stored
+    StampNewerSeq,      ///< sequencer: the stamp there was newer (kept)
+    StampReleased,      ///< sequencer: a record for a released picture or mirror shell (KEEPS)
+    StampApplyNs,       ///< sequencer: its time
+    StampShadowBelow,   ///< sequencer: a record above its shadow (the shadow missed a stamp; must be 0)
     HitCounts
 };
 struct alignas(64) HitSlot {
@@ -97,9 +112,28 @@ struct HitRecords {
     u64 compute_lookups = 0, compute_bindings = 0;
     u32 depth = 0;
     HitSlot* slot = nullptr;
+    u64 first_job = 0; ///< FEAT-SGT-079 (stamps1): the job of the oldest record waiting
 };
 thread_local HitRecords t_hits;
 constexpr u64 HitSampledBit = u64{1} << 63;
+/// FEAT-SGT-079 (stamps1): stores in place by reason, from any thread (not the per-thread slots:
+/// every thread that stamps would claim one): no recorder, job item, recorder with no job.
+std::array<std::atomic<u64>, 3> g_stamp_in_place{};
+NativeRenderer* g_stamp_renderer = nullptr; ///< set when stamps1 goes in force
+constexpr u64 HitNoUseBit = u64{1} << 62; ///< FEAT-SGT-079 (stamps1): a sampled-frame stamp only
+constexpr u64 HitFrameMask = HitNoUseBit - 1;
+/// FEAT-SGT-079 (stamps1): raises a shadow to at least v.
+void StampRaise(std::atomic<u64>& a, u64 v) {
+    u64 c = a.load(std::memory_order_relaxed);
+    while (c < v && !a.compare_exchange_weak(c, v, std::memory_order_relaxed)) {
+    }
+}
+void StampRaise(u64& plain, u64 v) {
+    std::atomic_ref<u64> a{plain};
+    u64 c = a.load(std::memory_order_relaxed);
+    while (c < v && !a.compare_exchange_weak(c, v, std::memory_order_relaxed)) {
+    }
+}
 
 HitSlot& OwnHitSlot() {
     HitRecords& h = t_hits;
@@ -118,9 +152,102 @@ void HitAdd(HitCount which, u64 n = 1) {
 bool NativeRenderer::HitsOn() {
     static const bool on = [] {
         const char* env = std::getenv("SHADGT_RECORDER_B_HITS");
-        return env && env[0] == '1';
+        return env && (env[0] == '1' || env[0] == '2'); // FEAT-SGT-079 (stamps1): 2 is 1 and more
     }();
     return on;
+}
+
+bool NativeRenderer::StampsWanted() {
+    static const bool on = [] {
+        const char* env = std::getenv("SHADGT_RECORDER_B_HITS");
+        return env && env[0] == '2';
+    }();
+    return on;
+}
+
+// FEAT-SGT-079 (stamps1): a stamp of a recorder in a job becomes a record (the shadow raised
+// at once, so a reader anywhere decides as before); elsewhere it is stored in place, counted.
+bool NativeRenderer::StampRecord(Native::ImageEntry& entry, u64 at, u8 what) {
+    const u32 out = !t_ctx ? 0 : AmdGpu::DrawPipe::JobItem() ? 1 : AmdGpu::DrawPipe::JobNumber() == 0 ? 2 : 3;
+    if (out < 3) return g_stamp_in_place[out].fetch_add(1, std::memory_order_relaxed), false;
+    const bool use = (what & 1) && std::max(entry.last_use.load(std::memory_order_relaxed),
+                                            entry.last_use_sent.load(std::memory_order_relaxed)) < at;
+    const bool sampled = (what & 2) && std::max(entry.sampled_frame.load(std::memory_order_relaxed),
+                                                entry.sampled_sent.load(std::memory_order_relaxed)) < at;
+    if (!use && !sampled) return HitAdd(StampSame), true;
+    if (use) StampRaise(entry.last_use_sent, at), HitAdd(StampRecUse);
+    if (sampled) StampRaise(entry.sampled_sent, at), HitAdd(StampRecSampled);
+    HitRecords& h = t_hits;
+    if (h.textures.empty() && h.mirrors.empty()) h.first_job = AmdGpu::DrawPipe::JobNumber();
+    h.textures.emplace_back(&entry, at | (sampled ? HitSampledBit : 0) | (use ? 0 : HitNoUseBit));
+    // Out of a hit run (an in-place site): sent now, so no record waits past its job.
+    if (h.depth == 0) g_stamp_renderer->HitApply();
+    return true;
+}
+
+bool NativeRenderer::StampRecordMirror(Mirror& mirror, u64 at) {
+    const u32 out = !t_ctx ? 0 : AmdGpu::DrawPipe::JobItem() ? 1 : AmdGpu::DrawPipe::JobNumber() == 0 ? 2 : 3;
+    if (out < 3) return g_stamp_in_place[out].fetch_add(1, std::memory_order_relaxed), false;
+    if (std::max(std::atomic_ref<u64>(mirror.used_frame).load(std::memory_order_relaxed),
+                 std::atomic_ref<u64>(mirror.used_sent).load(std::memory_order_relaxed)) >= at) {
+        return HitAdd(StampSame), true;
+    }
+    StampRaise(mirror.used_sent, at);
+    HitAdd(StampRecMirror);
+    HitRecords& h = t_hits;
+    if (h.textures.empty() && h.mirrors.empty()) h.first_job = AmdGpu::DrawPipe::JobNumber();
+    h.mirrors.emplace_back(&mirror, at);
+    if (h.depth == 0) g_stamp_renderer->HitApply(); // out of a hit run: sent now
+    return true;
+}
+
+// The sequencer, replaying a recorder's list: its stamp records stored as a raise (an in-place
+// store made since, outside a job, is never moved back; counted as newer).
+void NativeRenderer::StampsApply(const std::vector<std::pair<Native::ImageEntry*, u64>>& textures,
+                                 const std::vector<std::pair<void*, u64>>& mirrors) {
+    const u64 from = Native::LockTime::Ticks();
+    u64 newer = 0, released = 0, below = 0;
+    const auto store = [&](std::atomic<u64>& a, const std::atomic<u64>& sent, u64 at) {
+        if (sent.load(std::memory_order_relaxed) < at) ++below;
+        if (a.load(std::memory_order_relaxed) > at) ++newer;
+        StampRaise(a, at);
+    };
+    for (const auto& [entry, stamp] : textures) {
+        const u64 at = stamp & HitFrameMask;
+        if (entry->keep_state.load(std::memory_order_relaxed) == 2) ++released;
+        if (!(stamp & HitNoUseBit)) store(entry->last_use, entry->last_use_sent, at);
+        if (stamp & HitSampledBit) store(entry->sampled_frame, entry->sampled_sent, at);
+    }
+    for (const auto& [pointer, at] : mirrors) {
+        Mirror& mirror = *static_cast<Mirror*>(pointer);
+        if (std::atomic_ref<u8>(mirror.keep_state).load(std::memory_order_relaxed) == 2) ++released;
+        if (std::atomic_ref<u64>(mirror.used_sent).load(std::memory_order_relaxed) < at) ++below;
+        if (std::atomic_ref<u64>(mirror.used_frame).load(std::memory_order_relaxed) > at) ++newer;
+        StampRaise(mirror.used_frame, at);
+    }
+    HitAdd(StampApplied, textures.size() + mirrors.size());
+    if (newer) HitAdd(StampNewerSeq, newer);
+    if (released) HitAdd(StampReleased, released);
+    if (below) HitAdd(StampShadowBelow, below);
+    HitAdd(StampApplyNs, Native::LockTime::Ticks() - from);
+}
+
+// A recorder in a job: its records as one marker on its own ring (no new channel: the ring the
+// sequencer replays in job order). The vectors are taken.
+bool NativeRenderer::StampsSend(std::vector<std::pair<Native::ImageEntry*, u64>>& textures,
+                                std::vector<std::pair<void*, u64>>& mirrors) {
+    Stream* const s = t_ctx ? &t_ctx->stream : nullptr;
+    CommandRing* const ring = s && s->list ? s->cmd.Ring() : nullptr;
+    if (!ring || (ring != a_ring.get() && ring != b_ring.get())) return false;
+    const u64 before = ring->Recorded();
+    ring->RecordMarker([t = std::move(textures), m = std::move(mirrors)](Scheduler&) { StampsApply(t, m); });
+    // PERF-SGT-447: a marker is no command; a full barrier right before it is still the last.
+    if (s->full_barrier_ring == ring && s->full_barrier_mark == before) {
+        s->full_barrier_mark = ring->Recorded();
+    }
+    textures.clear();
+    mirrors.clear();
+    return true;
 }
 
 bool NativeRenderer::HitRunOpen() {
@@ -140,6 +267,14 @@ NativeRenderer::HitRun::~HitRun() {
 
 void NativeRenderer::HitStampTexture(Native::ImageEntry& entry, bool sampled) {
     if (KeepsOn()) KeepTouch(entry); // FEAT-SGT-079 (KEEPS): a hit on a kept or released picture
+    if (Native::g_stamp_record.load(std::memory_order_relaxed)) { // FEAT-SGT-079 (stamps1)
+        const u8 what = u8(1 | (sampled ? 2 : 0));
+        if (!StampRecord(entry, frame, what)) { // stored in place (counted there)
+            entry.last_use.store(frame, std::memory_order_relaxed);
+            if (what & 2) entry.sampled_frame.store(frame, std::memory_order_relaxed);
+        }
+        return;
+    }
     const bool use = entry.last_use.load(std::memory_order_relaxed) != frame;
     sampled = sampled && entry.sampled_frame.load(std::memory_order_relaxed) != frame;
     if (use || sampled) {
@@ -153,6 +288,10 @@ void NativeRenderer::HitStampTexture(Native::ImageEntry& entry, bool sampled) {
 
 void NativeRenderer::HitStampMirror(Mirror& mirror) {
     if (KeepsOn()) KeepTouchMirror(mirror); // FEAT-SGT-079 (KEEPS)
+    if (Native::g_stamp_record.load(std::memory_order_relaxed)) { // FEAT-SGT-079 (stamps1)
+        MirrorStamp(mirror);
+        return;
+    }
     if (mirror.used_frame != frame) {
         t_hits.mirrors.emplace_back(&mirror, frame);
         HitAdd(HitMirrorRecorded);
@@ -184,11 +323,24 @@ void NativeRenderer::HitApply() {
         return;
     }
     const auto start = std::chrono::steady_clock::now();
+    if (Native::g_stamp_record.load(std::memory_order_relaxed)) { // FEAT-SGT-079 (stamps1)
+        const u64 n = h.textures.size() + h.mirrors.size();
+        if (AmdGpu::DrawPipe::JobNumber() != h.first_job) HitAdd(StampSentLater, n);
+        const u64 from = Native::LockTime::Ticks();
+        if (StampsSend(h.textures, h.mirrors)) {
+            HitAdd(StampSends);
+            HitAdd(StampSent, n);
+            HitAdd(StampSendNs, Native::LockTime::Ticks() - from);
+            return;
+        }
+        HitAdd(StampNoRing, n); // stored in place below, as HITS=1
+    }
     u64 newer = 0;
     for (const auto& [entry, stamp] : h.textures) {
-        const u64 at = stamp & ~HitSampledBit;
+        const u64 at = stamp & HitFrameMask;
         if (KeepsOn()) KeepTouch(*entry); // FEAT-SGT-079 (KEEPS)
-        if (entry->last_use.load(std::memory_order_relaxed) > at) {
+        if (stamp & HitNoUseBit) {
+        } else if (entry->last_use.load(std::memory_order_relaxed) > at) {
             ++newer;
         } else {
             entry->last_use.store(at, std::memory_order_relaxed);
@@ -235,6 +387,22 @@ void NativeRenderer::HitReaderCheck() {
 // Every 10 s (the thread that counts the frame): per frame, the records and the hits that needed
 // none, the applies and their cost, and the checks (must be 0).
 void NativeRenderer::ReportHits() {
+    // FEAT-SGT-079 (stamps1): in force once an own ring exists (looked at here, each frame, until then).
+    static bool stamps_noted = false;
+    if (!stamps_noted && StampsWanted()) {
+        if (!KeepsOn()) {
+            stamps_noted = true;
+            LOG_WARNING(Render_Vulkan, "FEAT-SGT-079 stamps1: not in force (SHADGT_RECORDER_B_HITS=2 needs "
+                                       "SHADGT_RECORDER_B_KEEPS=1: a record names a picture until the "
+                                       "sequencer meets it); HITS=1 behaviour");
+        } else if (a_ring || b_ring) {
+            stamps_noted = true;
+            g_stamp_renderer = this;
+            Native::g_stamp_record.store(&NativeRenderer::StampRecord, std::memory_order_release);
+            LOG_INFO(Render_Vulkan, "FEAT-SGT-079 stamps1: in force from frame {}: a recorder's stamps in a "
+                                    "job go to the sequencer down its own ring", frame);
+        }
+    }
     static std::array<u64, HitCounts> seen{};
     static std::chrono::steady_clock::time_point since{};
     static u64 frames = 0;
@@ -276,6 +444,64 @@ void NativeRenderer::ReportHits() {
                 double(d[HitSharedLearning]) / per, double(d[HitSharedSort]) / per,
                 double(d[HitSharedMirrorAsk]) / per, d[HitNewer],
                 d[HitReaderPending]);
+    if (Native::g_stamp_record.load(std::memory_order_relaxed)) { // FEAT-SGT-079 (stamps1)
+        // TSC ticks to us over the period (the steady clock's rate).
+        static u64 tick_from = 0;
+        static auto clock_from = now;
+        const u64 tick_now = Native::LockTime::Ticks();
+        const double period_us = std::chrono::duration<double, std::micro>(now - clock_from).count();
+        const double tick_us = tick_from && tick_now > tick_from && period_us > 0
+                                   ? double(tick_now - tick_from) / period_us : 0.0;
+        tick_from = tick_now, clock_from = now;
+        const auto us = [&](u64 ticks) { return tick_us > 0 ? double(ticks) / tick_us * (10.0 / secs) : 0.0; };
+        std::string readers;
+        static constexpr std::array<const char*, Native::StampReaders> names{
+            "find existing", "evict", "superseded", "listed", "oldest kept shadow", "young", "kept scan",
+            "keep frames", "recycle", "one-off", "display", "small", "mirror idle", "mirror sweep"};
+        static std::array<std::array<u64, 3>, Native::StampReaders> reads_seen{};
+        for (u32 r = 0; r < Native::StampReaders; ++r) {
+            std::array<u64, 3> v{};
+            for (u32 k = 0; k < 3; ++k) {
+                const u64 now_k = Native::g_stamp_reads[r][k].load(std::memory_order_relaxed);
+                v[k] = now_k - reads_seen[r][k];
+                reads_seen[r][k] = now_k;
+            }
+            if (v[0]) readers += fmt::format("{}{} {}/{}/{}", readers.empty() ? "" : ", ", names[r], v[0], v[1], v[2]);
+        }
+        static std::array<u64, 3> in_place_seen{};
+        std::array<u64, 3> in_place{};
+        for (u32 k = 0; k < 3; ++k) {
+            const u64 v = g_stamp_in_place[k].load(std::memory_order_relaxed);
+            in_place[k] = v - in_place_seen[k];
+            in_place_seen[k] = v;
+        }
+        static std::array<u64, 4> evict_seen{};
+        std::array<u64, 4> evict{};
+        for (u32 k = 0; k < 4; ++k) {
+            const u64 v = Native::g_stamp_evict_where[k].load(std::memory_order_relaxed);
+            evict[k] = v - evict_seen[k];
+            evict_seen[k] = v;
+        }
+        constexpr double RecordBytes = 16.0; // a record: a pointer and a frame
+        LOG_WARNING(Render_Vulkan,
+                    "FEAT-SGT-079 stamps1 in {:.1f} s (a frame): recorded last use {:.1f}, sampled {:.1f}, "
+                    "mirror {:.1f}; already stored or recorded {:.1f}; stored in place: no recorder {:.1f}, "
+                    "job item {:.1f}, recorder with no job {:.1f}, no own ring at the send {:.1f} | sent "
+                    "{:.1f} markers with {:.1f} records ({:.0f} ring bytes a frame), {:.1f} sent in a later job (must be 0); "
+                    "sequencer stored {:.1f} (must equal sent over time), kept a newer stamp {:.1f}, released shells {} "
+                    "(must be 0), a record above its shadow {} (must be 0) | cost: recorders' "
+                    "sends {:.1f} us, sequencer {:.1f} us a 10 s | readers (looked / a record not yet stored / "
+                    "decision differs from the stored stamp alone; decided with the larger): {} | EvictImages ran on: no "
+                    "recorder {}, a job item {}, a recorder with no job {}, a recorder in a job {}",
+                    secs, double(d[StampRecUse]) / per, double(d[StampRecSampled]) / per,
+                    double(d[StampRecMirror]) / per, double(d[StampSame]) / per, double(in_place[0]) / per,
+                    double(in_place[1]) / per, double(in_place[2]) / per, double(d[StampNoRing]) / per,
+                    double(d[StampSends]) / per, double(d[StampSent]) / per,
+                    (double(d[StampSent]) * RecordBytes + double(d[StampSends]) * 64.0) / per,
+                    double(d[StampSentLater]) / per, double(d[StampApplied]) / per,
+                    double(d[StampNewerSeq]) / per, d[StampReleased], d[StampShadowBelow], us(d[StampSendNs]), us(d[StampApplyNs]),
+                    readers.empty() ? std::string{"none"} : readers, evict[0], evict[1], evict[2], evict[3]);
+    }
     since = now;
     frames = 0;
 }
@@ -1503,7 +1729,7 @@ void NativeRenderer::BindTextures(const Shader::Info& stage, const AmdGpu::Regs&
                 } else {
                     HitApply();
                     Native::LockTime::NoteOrdered(Native::LockTime::OrdStamp); // FEAT-SGT-079 (ordered1)
-                    entry->last_use.store(frame, std::memory_order_relaxed);
+                    Native::StampUse(*entry, frame); // FEAT-SGT-079 (stamps1)
                 }
 #if !defined(NDEBUG)
                 if (Native::WatchedTexture(entry->info.guest_address,

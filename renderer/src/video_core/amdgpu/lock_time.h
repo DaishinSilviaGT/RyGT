@@ -435,6 +435,13 @@ private:
 /// command recorded into its own ring before it in the job].
 inline std::array<std::atomic<std::uint64_t>, 2 * (Phases + 1) * 2> g_first_hard{};
 inline std::array<std::atomic<std::uint64_t>, 2 * OrdBits> g_first_bit{}; ///< [book][bit]
+/// FEAT-SGT-079 (stamps1): GlobalBarrierWith in a job: [0] skipped as a repeat (PERF-SGT-447), [1]
+/// recorded. The ordered1 bit is set on entry either way.
+inline std::array<std::atomic<std::uint64_t>, 2> g_global_barrier{};
+inline void NoteGlobalBarrier(bool recorded) {
+    if (!On() || !t_state.in_job) return;
+    g_global_barrier[recorded ? 1 : 0].fetch_add(1, std::memory_order_relaxed);
+}
 /// FEAT-SGT-079 (views2): the recorders' rings' emit watch (set with the switch on): a command
 /// recorded in this job.
 inline void NoteEmit() {

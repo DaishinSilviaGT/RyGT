@@ -96,7 +96,7 @@ void NativeRenderer::ResolveUiDisplay(VAddr address, bool keep) {
         }
     }
     Native::LockTime::NoteOrdered(Native::LockTime::OrdStamp); // FEAT-SGT-079 (ordered1)
-    entry->last_use.store(frame, std::memory_order_relaxed);
+    Native::StampUse(*entry, frame); // FEAT-SGT-079 (stamps1)
 }
 
 void NativeRenderer::SyncUiReads(std::span<const Shader::Info* const> stages) {
@@ -339,7 +339,7 @@ bool NativeRenderer::TargetsFromMemo(const AmdGpu::Regs& regs, const GraphicsPip
             continue;
         }
         Native::LockTime::NoteOrdered(Native::LockTime::OrdStamp); // FEAT-SGT-079 (ordered1)
-        entry->last_use.store(frame, std::memory_order_relaxed);
+        Native::StampUse(*entry, frame); // FEAT-SGT-079 (stamps1)
         ApplyRewrite(*entry); // NAT-120
         auto& attachment = out.state.color_attachments[cb];
         const bool is_clear = m.cmasks[cb] != 0 && TakeClearedMeta(m.cmasks[cb]);
@@ -350,7 +350,7 @@ bool NativeRenderer::TargetsFromMemo(const AmdGpu::Regs& regs, const GraphicsPip
     }
     if (auto* entry = const_cast<Native::ImageEntry*>(out.depth)) {
         Native::LockTime::NoteOrdered(Native::LockTime::OrdStamp); // FEAT-SGT-079 (ordered1)
-        entry->last_use.store(frame, std::memory_order_relaxed);
+        Native::StampUse(*entry, frame); // FEAT-SGT-079 (stamps1)
         ApplyRewrite(*entry); // NAT-120
         SyncDepthTwin(*entry); // FIX-212
         bool meta_clear = false;

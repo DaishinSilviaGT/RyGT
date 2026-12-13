@@ -1137,6 +1137,7 @@ private:
         std::vector<VAddr> dirty_pages; ///< written by the CPU (or written back) since copied
         DirtyFlag dirty_any; ///< FEAT-SGT-079: !dirty_pages.empty(), read with no lock
         u64 used_frame = 0;
+        u64 used_sent = 0; ///< FEAT-SGT-079 (stamps1): the highest used frame recorded (atomic_ref)
         std::vector<u64> hashes; ///< FIX-176: guest memory per 64 KB granule when last verified
         /// FEAT-SGT-079 (KEEPS): as ImageEntry::keep_state (0 in the map, 1 kept, 2 released);
         /// read and written through std::atomic_ref.
@@ -1503,6 +1504,39 @@ private:
         HitRun& operator=(const HitRun&) = delete;
     };
     void ReportHits();
+    /// FEAT-SGT-079 (stamps1, SHADGT_RECORDER_B_HITS=2, needs SHADGT_RECORDER_B_KEEPS=1; test, off by
+    /// default): HITS=1, and the stamps (a picture's last use and sampled frame, a mirror's used
+    /// frame) a recorder makes in a job, its hits' records and the in-place sites alike, go down its
+    /// own ring as records the sequencer stores when it replays the list (StampsApply); nothing in
+    /// a recorder's job stores them. See Native::StampUse. Readers decide with the larger of stored
+    /// and recorded (the check's shadow), counting where the stored stamp alone differs.
+    static bool StampsWanted();
+    /// The record hook (Native::g_stamp_record): true when recorded.
+    static bool StampRecord(Native::ImageEntry& entry, u64 at, u8 what);
+    /// A mirror's used frame, stored as before or (stamps1, a recorder in a job) recorded.
+    void MirrorStamp(Mirror& mirror) {
+        if (Native::g_stamp_record.load(std::memory_order_relaxed)) [[unlikely]] {
+            if (StampRecordMirror(mirror, frame)) return;
+        }
+        mirror.used_frame = frame;
+    }
+    static bool StampRecordMirror(Mirror& mirror, u64 at);
+    /// A mirror's used frame as a reader decides with it (see Native::StampBefore).
+    static bool MirrorUsedBefore(const Mirror& mirror, u64 before, Native::StampReader reader) {
+        if (!Native::g_stamp_record.load(std::memory_order_relaxed)) [[likely]] return mirror.used_frame < before;
+        return Native::StampDecide(std::atomic_ref<u64>(const_cast<u64&>(mirror.used_frame)).load(std::memory_order_relaxed),
+                                   std::atomic_ref<u64>(const_cast<u64&>(mirror.used_sent)).load(std::memory_order_relaxed),
+                                   before, reader);
+    }
+    static constexpr u64 StampIdleMirror(u64 at, u64 idle) {
+        return Native::StampIdle(at, idle);
+    }
+    /// The sequencer: a list's stamp records stored (max with what is there), counted.
+    static void StampsApply(const std::vector<std::pair<Native::ImageEntry*, u64>>& textures,
+                            const std::vector<std::pair<void*, u64>>& mirrors);
+    /// Sends this thread's records down its own ring (false: no own ring open here).
+    bool StampsSend(std::vector<std::pair<Native::ImageEntry*, u64>>& textures,
+                    std::vector<std::pair<void*, u64>>& mirrors);
     /// FEAT-SGT-079 (KEEPS, SHADGT_RECORDER_B_KEEPS=1, test; off by default): a mirror or picture
     /// taken out of its map is retired as before (index, books, generation, watch ranges) but its
     /// object, buffer or image and views are kept, so a recorder that still names one never

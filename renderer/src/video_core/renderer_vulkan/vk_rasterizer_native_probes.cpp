@@ -1306,7 +1306,7 @@ void NativeRenderer::CheckSmallTextures() {
     registry->ForEachOverlapping(0, ~VAddr{0}, [&](Native::ImageEntry& entry) {
         if (!entry.from_cpu || entry.info.guest_size > 64_KB || entry.content_hash == 0 ||
             entry.needs_upload.load(std::memory_order_relaxed) ||
-            entry.last_use.load(std::memory_order_relaxed) + 2 < frame) {
+            Native::UseBefore(entry, Native::StampIdle(frame, 2), Native::StampSmall)) { // FEAT-SGT-079 (stamps1)
             return;
         }
         ++checked;

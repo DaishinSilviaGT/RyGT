@@ -211,7 +211,8 @@ struct V1GenBook {
     std::atomic<u64> version{0}, logged{0};
     std::array<std::atomic<u64>, V1GenKinds> bumps_job{}, bumps_free{}, reads{}, checks{};
     std::atomic<u64> folded{}, fold_unsure{}, outside{}, differs{}, off_reads{}, rebuilds{}, filtered{};
-    std::atomic<u64> ns{}, seq_ns{}, log_over{};
+    std::atomic<u64> ns{}, seq_ns{}, log_over{}, fast{}, kept{};
+    std::atomic<u64> max_job{0}; ///< stamps1: the highest job in the log (0: none), under m to write
     /// How far live is ahead of job's value, under m; left: some is.
     u64 Ahead(u8 which, u64 job, bool* left = nullptr) const {
         u64 ahead = 0;
@@ -228,7 +229,7 @@ struct V1GenThread {
     std::array<bool, V1GenKinds> filtered{};
     bool off = false;
     std::array<u64, V1GenKinds> reads{}, checks{};
-    u64 outside = 0, differs = 0, off_reads = 0;
+    u64 outside = 0, differs = 0, off_reads = 0, fast = 0, kept = 0;
 };
 thread_local V1GenThread t_v1_gen;
 void V1GenFlush(V1GenThread& t) {
@@ -238,6 +239,7 @@ void V1GenFlush(V1GenThread& t) {
     };
     for (u32 k = 0; k < V1GenKinds; ++k) add(g.reads[k], t.reads[k]), add(g.checks[k], t.checks[k]);
     add(g.outside, t.outside), add(g.differs, t.differs), add(g.off_reads, t.off_reads);
+    add(g.fast, t.fast), add(g.kept, t.kept);
 }
 } // namespace
 
@@ -588,7 +590,10 @@ struct NativeRenderer::MapBooks {
                 it = g.log.erase(it);
                 g.folded.fetch_add(1, std::memory_order_relaxed);
             }
-            if (g.logged.exchange(g.log.size(), std::memory_order_relaxed) != g.log.size()) {
+            u64 top = 0;
+            for (const auto& [seq, e] : g.log) top = std::max(top, e.job);
+            g.max_job.store(top, std::memory_order_release);
+            if (g.logged.exchange(g.log.size(), std::memory_order_release) != g.log.size()) {
                 g.version.fetch_add(1, std::memory_order_release);
             }
         }
@@ -2500,7 +2505,35 @@ u64 NativeRenderer::V1GenRead(const std::atomic<u64>& value, u8 which) {
         if ((++t.off_reads & 63) == 0) V1GenFlush(t);
         return value.load(std::memory_order_acquire);
     }
-    if (g.version.load(std::memory_order_acquire) != t.version[which] || job != t.job[which]) {
+    // FEAT-SGT-079 (stamps1): nothing logged: every job's value is the live one (a bump logs before
+    // it adds, so a live value that has a logged bump in it is never read with an empty log).
+    const u64 version_before = g.version.load(std::memory_order_acquire);
+    if (const u64 live = value.load(std::memory_order_acquire); g.logged.load(std::memory_order_acquire) == 0) {
+        ++t.reads[which];
+        if ((++t.fast & 63) == 0 || S11FullCheck()) { // checked: the book unmoved has nothing logged
+            ++t.checks[which];
+            bool bad = false;
+            {
+                std::scoped_lock lock{g.m};
+                bad = g.version.load(std::memory_order_relaxed) == version_before &&
+                      (g.Ahead(which, job) != 0 || value.load(std::memory_order_relaxed) != live);
+            }
+            if (bad) ++t.differs;
+            if ((t.fast & 63) == 0) V1GenFlush(t);
+        }
+        return live;
+    }
+    // FEAT-SGT-079 (stamps1): another job, the same book, and no logged bump after either job: the
+    // value held is this job's too (no lock, no rebuild).
+    const u64 version_now = g.version.load(std::memory_order_acquire);
+    if (version_now == t.version[which] && job != t.job[which] && !t.off) {
+        const u64 top = g.max_job.load(std::memory_order_acquire);
+        if (job >= top && t.job[which] >= top) {
+            t.job[which] = job;
+            ++t.kept;
+        }
+    }
+    if (version_now != t.version[which] || job != t.job[which]) {
         const auto from = std::chrono::steady_clock::now();
         if (job != t.job[which]) t.off = false;
         {
@@ -2554,8 +2587,8 @@ void NativeRenderer::V1GenBump(std::atomic<u64>& value, u8 which, u64 n) {
     which &= V1GenKinds - 1;
     const u64 job = MapBooks::Writer().job;
     std::scoped_lock lock{g.m};
-    value.fetch_add(n, std::memory_order_acq_rel);
     if (job == 0) {
+        value.fetch_add(n, std::memory_order_acq_rel);
         g.bumps_free[which].fetch_add(1, std::memory_order_relaxed); // seen by every job
     } else {
         if (g.log.size() >= 4096) { // a cap: the log is cleared (every job then sees every bump), counted
@@ -2563,8 +2596,11 @@ void NativeRenderer::V1GenBump(std::atomic<u64>& value, u8 which, u64 n) {
             g.log_over.fetch_add(1, std::memory_order_relaxed);
         }
         g.log.emplace(++g.next_seq, V1GenEntry{job, n, which});
-        g.logged.store(g.log.size(), std::memory_order_relaxed);
+        g.logged.store(g.log.size(), std::memory_order_release);
+        if (job > g.max_job.load(std::memory_order_relaxed)) g.max_job.store(job, std::memory_order_release);
         g.bumps_job[which].fetch_add(1, std::memory_order_relaxed);
+        // FEAT-SGT-079 (stamps1): logged first, then added (the read's fast path relies on it).
+        value.fetch_add(n, std::memory_order_acq_rel);
     }
     g.version.fetch_add(1, std::memory_order_release);
 }
@@ -2575,7 +2611,10 @@ void NativeRenderer::V1GenBump(std::atomic<u64>& value, u8 which, u64 n) {
 // could not see in time. Per hit, and per job (a job's reasons are added when the thread meets
 // its next job).
 namespace {
-enum V2Reason : u32 { V2Later, V2EarlierPending, V2Pending, V2RewriteSeen, V2LayerCheck, V2Reasons };
+// stamps1: the layer check split: due with the change flag clear (a read only, free) or set (the
+// clear and MarkStale: ordered). Every reason but the first is one that makes the job hard.
+enum V2Reason : u32 { V2Later, V2EarlierPending, V2Pending, V2RewriteSeen, V2LayerSet, V2LayerRead, V2Reasons };
+constexpr u32 V2Hard = ~(1u << V2LayerRead) & ((1u << V2Reasons) - 1);
 struct V2Books {
     std::array<std::atomic<u64>, V2Reasons> hits{}, jobs{};
     std::atomic<u64> hits_all{}, hits_free{}, outside{}, jobs_all{}, jobs_any{}, ns{};
@@ -2584,7 +2623,7 @@ V2Books g_v2;
 struct V2Thread {
     u64 job = 0;
     u32 reasons = 0;
-    bool any = false;
+    bool any = false, sampled = false; ///< stamps1: one job in 16 classified (all its hits)
     std::array<u64, V2Reasons> hits{};
     u64 hits_all = 0, hits_free = 0, outside = 0, seq = 0, ns = 0; ///< added at the job change
 };
@@ -2598,7 +2637,7 @@ void V2FlushJob(V2Thread& t) {
     add(g_v2.ns, t.ns);
     if (!t.any) return;
     g_v2.jobs_all.fetch_add(1, std::memory_order_relaxed);
-    if (t.reasons) g_v2.jobs_any.fetch_add(1, std::memory_order_relaxed);
+    if (t.reasons & V2Hard) g_v2.jobs_any.fetch_add(1, std::memory_order_relaxed);
     for (u32 r = t.reasons; r != 0; r &= r - 1) g_v2.jobs[std::countr_zero(r)].fetch_add(1, std::memory_order_relaxed);
     t.any = false;
     t.reasons = 0;
@@ -2620,13 +2659,15 @@ void NativeRenderer::V2ClassifyHit(const Native::ImageEntry& e) {
         if ((++t.outside & 63) == 0) V2FlushJob(t);
         return;
     }
-    const bool timed = (++t.seq & 63) == 0; // one in 64 timed (ns scaled by 64)
-    const auto from = timed ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
     const u64 job = MapPipe::JobNumber();
     if (t.job != job) {
         V2FlushJob(t);
         t.job = job;
+        t.sampled = ((job * 0x9E3779B97F4A7C15ull) >> 60) == 0; // stamps1: one job in 16 by hash (counts scaled by 16)
     }
+    if (!t.sampled) return;
+    const bool timed = (++t.seq & 63) == 0; // one in 64 timed (ticks scaled by 64; stamps1: the TSC)
+    const u64 from = timed ? Native::LockTime::Ticks() : 0;
     u32 reasons = 0;
     const u64 sj = e.state_job.load(std::memory_order_acquire);
     if (sj > job) {
@@ -2644,14 +2685,15 @@ void NativeRenderer::V2ClassifyHit(const Native::ImageEntry& e) {
         reasons |= 1u << V2RewriteSeen;
     }
     if (e.from_cpu && e.info.resources.layers >= 16 && e.info.guest_size > (4ull << 20)) {
-        reasons |= 1u << V2LayerCheck;
+        const bool set = e.layer_hash && e.layer_hash->changed.load(std::memory_order_relaxed);
+        reasons |= 1u << (set ? V2LayerSet : V2LayerRead);
     }
     ++t.hits_all;
-    t.hits_free += reasons == 0;
+    t.hits_free += (reasons & V2Hard) == 0;
     for (u32 r = reasons; r != 0; r &= r - 1) ++t.hits[std::countr_zero(r)];
     t.any = true;
     t.reasons |= reasons;
-    if (timed) t.ns += 64 * MapNs(from);
+    if (timed) t.ns += 64 * (Native::LockTime::Ticks() - from); // ticks, made ns in the report
 }
 
 // FEAT-SGT-079 (S16, views2): the generations go through the book from the first time S16 is
@@ -2665,7 +2707,13 @@ void NativeRenderer::V1GenStart() {
         Native::ImageRegistry::g_gen_bump.store(&NativeRenderer::V1GenBump, std::memory_order_relaxed);
         Native::ImageRegistry::g_gen_read.store(&NativeRenderer::V1GenRead, std::memory_order_relaxed);
         // picture-state versions: the writer's job (a recorder in a job), else 0
-        Native::g_state_job.store(+[]() -> u64 { return t_ctx && !MapPipe::JobItem() ? MapPipe::JobNumber() : 0; },
+        // stamps1: outside a job, where (top two bits): a recorder context with no job, a job item, or no recorder context
+        Native::g_state_job.store(+[]() -> u64 {
+            if (!t_ctx) return u64{Native::StateNoRecorder} << 62;
+            if (MapPipe::JobItem()) return u64{Native::StateJobItem} << 62;
+            const u64 job = MapPipe::JobNumber();
+            return job != 0 ? job : u64{Native::StateRecorderNoJob} << 62;
+        },
                                   std::memory_order_relaxed);
         g_v1_generations.store(true, std::memory_order_release);
         LOG_INFO(Render_Vulkan, "FEAT-SGT-079 S16: the generations are read as of the job from here");
@@ -2718,12 +2766,12 @@ void NativeRenderer::ReportV1() {
                 "FEAT-SGT-079 downstream S16 generations in 10 s (read as of the job on a recorder in a "
                 "job; each as buffer/hard/registry/samplers dropped; book {}): bumps in a job {}, with no "
                 "job {}; dropped by the sequencer {} (job books unable to say {}); reads as of the job {}, "
-                "outside a job (live) {}, off (live) {}; checked {}{}, differs {} (must be 0); values "
+                "outside a job (live) {}, off (live) {}; of the reads, with nothing logged (no lock) {}, value kept across jobs {}; checked {}{}, differs {} (must be 0); values "
                 "rebuilt {}, a later job's bump left out {} (0 in turn); now logged {}, log over its cap {} (must "
                 "be 0); recorders {} us, sequencer {} us",
                 g_v1_generations.load(std::memory_order_relaxed) ? "on" : "NOT STARTED", four(g.bumps_job),
                 four(g.bumps_free), take(g.folded), take(g.fold_unsure), four(g.reads), take(g.outside),
-                take(g.off_reads), four(g.checks), S11FullCheck() ? " (every read)" : " (one in 64)",
+                take(g.off_reads), take(g.fast), take(g.kept), four(g.checks), S11FullCheck() ? " (every read)" : " (one in 64)",
                 take(g.differs), take(g.rebuilds), take(g.filtered), gen_log, take(g.log_over), take(g.ns) / 1000,
                 take(g.seq_ns) / 1000);
     // FEAT-SGT-079 (views2): the texture memo hits by what would make their job hard without the
@@ -2733,24 +2781,37 @@ void NativeRenderer::ReportV1() {
                                                                        "depth twin", "sources dirty",
                                                                        "upload due"};
     for (u32 f = 0; f < Native::StateFields; ++f) {
-        writes += fmt::format("{}{} {} in a job, {} not", f ? ", " : "", fields[f],
-                              take(Native::g_state_writes[f][1]), take(Native::g_state_writes[f][0]));
+        writes += fmt::format("{}{} {} in a job, not: on a recorder with no job {}, in a job item {}, on no "
+                              "recorder (guest CPU write / map / presenter threads) {}", f ? ", " : "", fields[f],
+                              take(Native::g_state_writes[f][Native::StateInJob]),
+                              take(Native::g_state_writes[f][Native::StateRecorderNoJob]),
+                              take(Native::g_state_writes[f][Native::StateJobItem]),
+                              take(Native::g_state_writes[f][Native::StateNoRecorder]));
     }
+    // stamps1: the classify is timed in TSC ticks; their rate from the steady clock over the period.
+    static u64 tick_from = Native::LockTime::Ticks();
+    static auto clock_from = std::chrono::steady_clock::now();
+    const u64 tick_now = Native::LockTime::Ticks();
+    const auto clock_now = std::chrono::steady_clock::now();
+    const double period_ns = double(std::chrono::duration_cast<std::chrono::nanoseconds>(clock_now - clock_from).count());
+    const double tick_ns = period_ns > 0 && tick_now > tick_from ? double(tick_now - tick_from) / period_ns : 1.0;
+    tick_from = tick_now, clock_from = clock_now;
     const auto reason = [&](std::array<std::atomic<u64>, V2Reasons>& c) {
         std::array<u64, V2Reasons> v{};
-        for (u32 r = 0; r < V2Reasons; ++r) v[r] = take(c[r]);
+        for (u32 r = 0; r < V2Reasons; ++r) v[r] = 16 * take(c[r]); // one job in 16
         return fmt::format("written by a later job {}, by an earlier job not yet recorded {}, picture work "
                            "pending (rewrite, stencil clear, sources, upload, twin) {}, rewrite_seen behind {}, "
-                           "layer check due {}",
-                           v[0], v[1], v[2], v[3], v[4]);
+                           "layer check due with the change flag set (ordered) {}; not a reason: layer check due, "
+                           "flag clear (a read) {}",
+                           v[0], v[1], v[2], v[3], v[4], v[5]);
     };
     LOG_WARNING(Render_Vulkan,
                 "FEAT-SGT-079 downstream S16 pictures in 10 s (texture memo hits on a recorder in a job; "
-                "counted only): hits {}, none of the reasons {}, outside a job {}; hits by reason: {} | "
+                "counted only; stamps1: one job in 16 classified, counts scaled by 16): hits {}, none of the hard reasons {}, outside a job {}; hits by reason: {} | "
                 "jobs with a texture memo hit {}, with a reason {}; jobs by reason: {} | picture-state "
                 "writes: {}; {} us",
-                take(g_v2.hits_all), take(g_v2.hits_free), take(g_v2.outside), reason(g_v2.hits),
-                take(g_v2.jobs_all), take(g_v2.jobs_any), reason(g_v2.jobs), writes, take(g_v2.ns) / 1000);
+                16 * take(g_v2.hits_all), 16 * take(g_v2.hits_free), take(g_v2.outside), reason(g_v2.hits),
+                16 * take(g_v2.jobs_all), 16 * take(g_v2.jobs_any), reason(g_v2.jobs), writes, u64(double(take(g_v2.ns)) / tick_ns / 1000));
 }
 
 void NativeRenderer::MapReadPages(MapBook book, VAddr begin, VAddr end, u8 use) {

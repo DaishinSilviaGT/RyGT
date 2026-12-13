@@ -347,7 +347,7 @@ std::optional<std::pair<vk::Buffer, u64>> NativeRenderer::GuestBuffer(VAddr addr
                 if (HitRunOpen()) {
                     HitStampMirror(*memo_m); // FEAT-SGT-079 (HITS): applied before any other work
                 } else {
-                    memo_m->used_frame = frame;
+                    MirrorStamp(*memo_m); // FEAT-SGT-079 (stamps1)
                 }
             }
             Ctx().last_bound = memo.BoundAs();
