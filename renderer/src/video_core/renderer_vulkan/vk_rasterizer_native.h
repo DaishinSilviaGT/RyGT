@@ -115,12 +115,12 @@ class ComputePipeline;
 
 /// FEAT-SGT-079: SHADGT_RECORDER_B_DOWNSTREAM's level (0 off, 1-DownstreamTop). The one parse:
 /// every reader takes the level from here, so a new level cannot be half accepted.
-inline constexpr int DownstreamTop = 13;
+inline constexpr int DownstreamTop = 14;
 inline int DownstreamEnvLevel() {
     const char* env = std::getenv("SHADGT_RECORDER_B_DOWNSTREAM");
-    // FEAT-SGT-079 (S10-S13): "10" to "13" (and no further digit) are levels 10 to 13; the rest
-    // as before (one digit: "14" to "19" stay level 1).
-    if (env && env[0] == '1' && env[1] >= '0' && env[1] <= '3' && !(env[2] >= '0' && env[2] <= '9')) {
+    // FEAT-SGT-079 (S10-S14): "10" to "14" (and no further digit) are levels 10 to 14; the rest
+    // as before (one digit: "15" to "19" stay level 1).
+    if (env && env[0] == '1' && env[1] >= '0' && env[1] <= '4' && !(env[2] >= '0' && env[2] <= '9')) {
         return 10 + (env[1] - '0');
     }
     return env && env[0] >= '1' && env[0] <= '9' ? env[0] - '0' : 0;
@@ -825,6 +825,12 @@ private:
     std::vector<Region*> region_ptrs;
     void RebuildRegionIndex();
     u64 regions_taken_in{}; ///< recorder: incremented whenever region storage is replaced
+    /// FEAT-SGT-079 (S14): regions_taken_in as this recorder's view counts it (in a job at
+    /// SHADGT_RECORDER_B_DOWNSTREAM=14); regions_taken_in elsewhere. Equal in turn.
+    u64 TakenInNow() const {
+        if (region_writers) [[unlikely]] return const_cast<NativeRenderer*>(this)->S14TakenIn();
+        return regions_taken_in;
+    }
     std::mutex region_dirty_mutex;   ///< pending_region_writes (CPU write faults: any thread)
     std::vector<std::pair<VAddr, VAddr>> pending_region_writes;
     std::vector<std::pair<VAddr, VAddr>> pending_stack_retirements;
@@ -2778,6 +2784,33 @@ private:
     /// The view's regions over [begin, end) (true), or false: read the live map.
     bool S13Over(VAddr begin, VAddr end, u8 kind, RegionList& out);
     void ReportS13();
+    /// FEAT-SGT-079 (SHADGT_RECORDER_B_DOWNSTREAM=14, S14): as S13, and on a recorder in a job the
+    /// region-map writers (a make's plan, a drop's, the per-frame drop scan) plan from the view
+    /// too and are compared with the live plan (the live map is still the one changed); the
+    /// take-in count write-back plans are checked against is the view's; CPU write faults are
+    /// filed into the kept regions over them as well (vk_rasterizer_native_map.cpp).
+    bool S14() const {
+        return DownstreamLevel() >= 14 && S13();
+    }
+    u64 S14TakenIn();
+    struct S14Extent {
+        VAddr begin = 0, end = 0;
+    };
+    using S14Extents = std::vector<std::pair<VAddr, S14Extent>>;
+    enum S14Writer : u8 { S14Make, S14Drop, S14PerFrame, S14Writers };
+    /// The view's regions for a writer's plan (a recorder in a job, its view on and whole;
+    /// one in 4 (every per-frame scan), or all with SHADGT_RECORDER_B_VIEW_CHECK=1): false when
+    /// not planned from it.
+    bool S14ViewExtents(S14Extents& out, u8 writer);
+    /// A plan from the view against the live one (`ns`: planning from the view took).
+    void S14Planned(u8 writer, bool same, VAddr begin, VAddr end, u64 ns);
+    static u64 S14Since(std::chrono::steady_clock::time_point from) {
+        return u64(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - from).count());
+    }
+    /// CPU writes over [begin, end) for the kept regions (write_books_mutex held): pages filed.
+    u64 S14FileKept(VAddr begin, VAddr end);
+    void S14NoRegion(u64 writes);
+    void ReportS14();
     enum S5Kind : u32 {
         S5UploadDone = 1, S5UploadUse, S5InitDone, S5InitUse, S5WbDeferred, S5WbPulled, S5WbCopied, S5Kinds
     };
@@ -3285,6 +3318,8 @@ private:
     const bool region_view = DownstreamLevel() >= 11;
     /// FEAT-SGT-079 (S13): the other region readers may read the view (checked first there).
     const bool region_readers = DownstreamLevel() >= 13;
+    /// FEAT-SGT-079 (S14): the writers' plans, the take-in count and write faults (see S14).
+    const bool region_writers = DownstreamLevel() >= 14;
     struct MapBooks;
     struct MapEvent;
     static MapBooks& Map();

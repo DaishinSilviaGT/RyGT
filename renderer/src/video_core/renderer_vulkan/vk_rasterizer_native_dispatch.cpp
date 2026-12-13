@@ -1154,14 +1154,14 @@ void NativeRenderer::DispatchIndirect(VAddr address, u32 offset, u32 size) {
     DrawBindings& b = NextBindings();
     b.Clear();
     b.push = UserData(regs);
-    const u64 indirect_region_before = regions_taken_in;
+    const u64 indirect_region_before = TakenInNow(); // FEAT-SGT-079 (S14)
     BindStagesStable(pipeline->GetStages(), regs, true, b);
     if (b.failed) {
         NATIVE_DIAGNOSTIC(++stats.skipped);
         return;
     }
     NoteSkippedReads(b, &pipeline->GetStage(Shader::SwStage::Compute)); // FIX-SGT-048
-    if (regions_taken_in != indirect_region_before) {
+    if (TakenInNow() != indirect_region_before) {
         args = GuestBuffer(address + offset, std::max<u32>(size, 12), false);
         if (!args) {
             NATIVE_DIAGNOSTIC(++stats.skipped);

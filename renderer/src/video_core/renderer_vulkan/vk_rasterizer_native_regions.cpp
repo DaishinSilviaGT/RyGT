@@ -96,13 +96,14 @@ NativeRenderer::Region* NativeRenderer::MakeRegion(VAddr address, u64 size, bool
         const char* env = std::getenv("SHADGT_REGION_AVOID_LISTED");
         return !(env && env[0] == '0');
     }();
-    const auto takes_listed = [&](VAddr from, VAddr to) {
+    // FEAT-SGT-079 (S14): over the live map, or the view's extents (a plan from the view).
+    const auto takes_listed_in = [&](const auto& map, VAddr from, VAddr to) {
         if (!avoid_listed) return false;
         for (const auto& [listed_begin, listed_end] : NativeInplaceRanges()) {
             if (from >= listed_end || to <= listed_begin) continue;
             if (address < listed_end && address + size > listed_begin) continue; // asked for
             bool held = false;
-            for (const auto& [base, other] : regions) {
+            for (const auto& [base, other] : map) {
                 if (other.begin < listed_end && other.end > listed_begin && other.begin < to &&
                     other.end > from) {
                     held = true;
@@ -113,6 +114,37 @@ NativeRenderer::Region* NativeRenderer::MakeRegion(VAddr address, u64 size, bool
         }
         return false;
     };
+    const auto takes_listed = [&](VAddr from, VAddr to) { return takes_listed_in(regions, from, to); };
+    // FEAT-SGT-079 (S14): on a recorder in a job (sampled), the make planned from the view as
+    // well (the same planning, over its extents; nothing made or taken in) and compared with the
+    // live plan below, which is the one done (in turn: the same).
+    S14Extents s14_view;
+    const auto s14_from = region_writers ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+    const bool s14_plan = region_writers && S14ViewExtents(s14_view, S14Make);
+    VAddr s14_begin = begin, s14_end = end;
+    bool s14_replace = false, live_replace = false;
+    std::vector<VAddr> s14_taken, live_taken;
+    u64 s14_ns = 0;
+    if (s14_plan) {
+        Native::ReplaceOverlappingRegions(
+            s14_view, s14_begin, s14_end, write, size, 1_GB,
+            [&](VAddr from, VAddr to) {
+                return direct && to - from <= 1_GB && r.IsMappedStart(from) &&
+                       r.memory->IsValidGpuMapping(from, to - from) &&
+                       !takes_listed_in(s14_view, from, to);
+            },
+            [&](VAddr, VAddr) {
+                s14_replace = true;
+                return false; // planned only
+            },
+            [](S14Extent&&) {}, RegionGrowSlack());
+        if (s14_replace) {
+            for (const auto& [base, extent] : s14_view) {
+                if (extent.begin < s14_end && extent.end > s14_begin) s14_taken.push_back(extent.begin);
+            }
+        }
+        s14_ns = S14Since(s14_from);
+    }
     {
         std::unique_lock map_lock{buffer_map_mutex}; // OPT-010
         const auto action = Native::ReplaceOverlappingRegions(
@@ -122,6 +154,7 @@ NativeRenderer::Region* NativeRenderer::MakeRegion(VAddr address, u64 size, bool
                        r.memory->IsValidGpuMapping(from, to - from) &&
                        !takes_listed(from, to); // FIX-SGT-012
             }, [&](VAddr from, VAddr to) {
+            live_replace = true; // FEAT-SGT-079 (S14)
             region.begin = from;
             region.end = to;
             // NativeRenderer::mutex serializes region map writers; only hold the
@@ -145,7 +178,15 @@ NativeRenderer::Region* NativeRenderer::MakeRegion(VAddr address, u64 size, bool
                     merged.push_back(std::move(old));
                 }
                 ++regions_taken_in;
+                if (s14_plan) live_taken.push_back(old.begin); // FEAT-SGT-079 (S14)
         }, RegionGrowSlack());
+        if (s14_plan) { // FEAT-SGT-079 (S14)
+            // A buffer not made (the live make refused after planning) is not a difference.
+            const bool not_made = live_replace && !region.buffer;
+            S14Planned(S14Make, not_made || (s14_replace == live_replace && s14_taken == live_taken &&
+                                             (!live_replace || (s14_begin == begin && s14_end == end))),
+                       begin, end, s14_ns);
+        }
         NoteOwnedMapChange(); // PERF-GT7-133: regions may have been taken out
         RebuildRegionIndex(); // PERF-SGT-046
         if (action == Native::RegionMergeDisposition::Preserve) return nullptr;
@@ -346,6 +387,10 @@ void NativeRenderer::SortRegionWrites() {
                 region.dirty_sorted = false;
                 region.dirty_any.Set(!region.dirty_pages.empty()); // FEAT-SGT-079
             }
+        }
+        if (region_writers) { // FEAT-SGT-079 (S14): and the kept regions over it
+            const bool live = first != regions.end() && first->second.begin < end && first->second.end > begin;
+            if (S14FileKept(begin, end) == 0 && !live) S14NoRegion(1);
         }
         // FIX-173: copies of pages no region holds are not needed.
         if (end - begin <= 64_KB) {
@@ -1279,7 +1324,7 @@ void NativeRenderer::DropMirrors(VAddr address, u64 size, u32 diagnostic_reason)
 bool NativeRenderer::PrepareRegionWriteback(WritebackPlan& plan,
     std::span<const std::pair<VAddr, u64>> writes, bool shader) {
     return Native::PrepareWritebackOperation(plan, writes, [&](auto& candidate, const auto& range) {
-        candidate.region_generation = regions_taken_in;
+        candidate.region_generation = TakenInNow(); // FEAT-SGT-079 (S14)
         return PrepareRegionWritebackRange(candidate, std::span{&range, 1}, shader);
     });
 }
@@ -1459,7 +1504,7 @@ void NativeRenderer::RetainRegionPlan(const std::shared_ptr<WritebackPlan>& plan
 }
 
 bool NativeRenderer::RegionPlanValid(const WritebackPlan& plan) const {
-    if (plan.region_generation != regions_taken_in) return false;
+    if (plan.region_generation != TakenInNow()) return false; // FEAT-SGT-079 (S14)
     for (const auto& part : plan.parts) {
         const Region* found = RegionAt(part.region_begin); // FEAT-SGT-079 (S13)
         if (!found || found->buffer.get() != part.region_buffer) return false;

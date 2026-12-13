@@ -594,7 +594,7 @@ void NativeRenderer::BindStagesStable(std::span<const Shader::Info* const> stage
         BindStages(stages, regs, compute, b);
         return;
     }
-    if (BindRegionsStable([&] { return regions_taken_in; }, [&] {
+    if (BindRegionsStable([&] { return TakenInNow(); }, [&] { // FEAT-SGT-079 (S14)
             BindStages(stages, regs, compute, b);
             return !b.failed;
         }, [&] {

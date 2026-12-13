@@ -84,6 +84,7 @@ struct S10Intent {
     /// FEAT-SGT-079 (S11): the Region of each added extent (carried, never dereferenced here).
     bool s11 = false;
     std::vector<void*> added_ptrs;
+    u64 taken_in = 0; ///< FEAT-SGT-079 (S14): regions_taken_in's rise this intent stands for
 };
 using S10Map = std::map<VAddr, VAddr>; ///< region extents by begin
 /// Takes an extent out: exactly (true), or whatever overlaps it (false: the map had other extents).
@@ -136,6 +137,11 @@ struct S11View {
     u64 version = ~u64{0}, job = 0, max_job = 0;
     bool filtered = false, off = false;
     bool keeps = false; ///< FEAT-SGT-079 (S12): filtered, and may answer with a kept region
+    u64 taken_in = 0; ///< FEAT-SGT-079 (S14): regions_taken_in as this view counts it
+    /// FEAT-SGT-079 (S14): extents left-out (higher jobs') intents put in (filtered views only).
+    std::vector<std::pair<VAddr, VAddr>> unseen_added;
+    u64 missed = 0; ///< reads answered "none" over one of those
+    u64 taken_reads = 0; ///< take-in counts read from it
     std::vector<VAddr> begins, ends;
     std::vector<void*> ptrs;
     u64 lookups = 0, outside = 0, stale = 0, filtered_lookups = 0, checks = 0, differs = 0, off_lookups = 0;
@@ -302,6 +308,20 @@ struct NativeRenderer::MapBooks {
     Counter s11_lookups{}, s11_outside{}, s11_stale{}, s11_filtered_lookups{}, s11_checks{};
     Counter s11_differs{}, s11_builds{}, s11_wholes{}, s11_whole_differs{}, s11_filtered{};
     Counter s11_no_ptr{}, s11_ns{}, s11_off_lookups{};
+    // FEAT-SGT-079 (S14): the take-in count: the publishers' last regions_taken_in (under
+    // buffer_map_mutex held exclusively), the applied total (sequencer) and its snapshot (under
+    // s10_mutex). Counts: reads answered "none" over a region a left-out intent put in (0 in
+    // turn), take-in counts read from a view / differing from regions_taken_in on an unfiltered
+    // view (must be 0); makes and drops (and per-frame scans) planned from the view / differing
+    // from the live plan (must be 0); CPU-written pages filed into kept regions, writes over no
+    // region (live or kept); ns planning and filing.
+    u64 s14_last_taken = 0, s14_applied = 0, s14_taken_snapshot = 0;
+    std::atomic<bool> s14_started{false}; ///< an intent carried a take-in count (S14)
+    Counter s14_missed{}, s14_taken_reads{}, s14_taken_differs{}, s14_taken_checks{};
+    std::array<Counter, 3> s14_plans{}, s14_plan_differs{};
+    std::array<Counter, 4> s14_skips{}; ///< outside a job, view off, filtered, not sampled
+    Counter s14_kept_pages{}, s14_no_region{}, s14_ns{}, s14_file_ns{};
+    std::atomic<u64> s12_kept_count{}; ///< s12_kept's size, read with no lock (S14)
     // FEAT-SGT-079 (S12): regions taken out, kept whole by the intent (seq) that took them out
     // until the sequencer applied it and every job below its job is recorded (under s12_mutex,
     // a leaf); the Regions kept (a view of a lower job may hold one).
@@ -388,6 +408,7 @@ struct NativeRenderer::MapBooks {
                 going.push_back(std::move(it->second));
                 it = s12_kept.erase(it);
             }
+            s12_kept_count.store(s12_kept.size(), std::memory_order_relaxed); // FEAT-SGT-079 (S14)
         }
         going.clear(); // the regions and their buffers (the device frees those once run)
         Add(s12_ns, MapNs(from));
@@ -410,6 +431,7 @@ struct NativeRenderer::MapBooks {
         if (v.checks) Add(s11_checks, std::exchange(v.checks, 0));
         if (v.differs) Add(s11_differs, std::exchange(v.differs, 0));
         if (v.off_lookups) Add(s11_off_lookups, std::exchange(v.off_lookups, 0));
+        if (v.missed) Add(s14_missed, std::exchange(v.missed, 0)); // FEAT-SGT-079 (S14)
     }
 
     /// The extents an intent takes out are all in the sequencer's map.
@@ -482,11 +504,13 @@ struct NativeRenderer::MapBooks {
         Add(s10_applied);
         {
             auto snapshot = std::make_shared<const S10Map>(s10_map);
+            if (in->s11) s14_applied += in->taken_in; // FEAT-SGT-079 (S14)
             auto ptr_snapshot = in->s11 ? std::make_shared<const S11Ptrs>(s11_ptrs) : nullptr;
             std::scoped_lock lock{s10_mutex};
             s10_log.erase(in->seq);
             s10_snapshot = std::move(snapshot);
             if (ptr_snapshot) s11_ptr_snapshot = std::move(ptr_snapshot); // FEAT-SGT-079 (S11)
+            s14_taken_snapshot = s14_applied; // FEAT-SGT-079 (S14)
             s10_version.fetch_add(1, std::memory_order_release);
         }
         if (in->s11 && !in->removed.empty()) S12Applied(in->seq); // FEAT-SGT-079 (S12)
@@ -1330,6 +1354,11 @@ void NativeRenderer::S10Rebuilt() {
         in->s11 = true;
         b.s11_started.store(true, std::memory_order_relaxed);
         in->added_ptrs.reserve(in->added.size());
+        if (S14()) { // FEAT-SGT-079 (S14): the take-ins since the last intent (a make's, if any)
+            in->taken_in = regions_taken_in - b.s14_last_taken;
+            b.s14_last_taken = regions_taken_in;
+            b.s14_started.store(true, std::memory_order_relaxed);
+        }
         for (const auto& extent : in->added) {
             const auto at = std::ranges::lower_bound(region_begins, extent.first) - region_begins.begin();
             in->added_ptrs.push_back(size_t(at) < region_ptrs.size() ? region_ptrs[size_t(at)] : nullptr);
@@ -1534,7 +1563,16 @@ bool NativeRenderer::S11Over(VAddr address, u64 size, Region*& found) {
         if (sample) b.S11Flush(v);
         return false;
     }
-    if (v.filtered) ++v.filtered_lookups;
+    if (v.filtered) {
+        ++v.filtered_lookups;
+        // FEAT-SGT-079 (S14): "none" over a region a higher job put in: kept (in job order it did
+        // not exist yet), counted.
+        if (!hit && std::ranges::any_of(v.unseen_added, [&](const auto& e) {
+                return e.first < address + size && e.second > address;
+            })) {
+            ++v.missed;
+        }
+    }
     // FEAT-SGT-079 (S12): a view that keeps a lower job's region differs from the live index by
     // design (counted as filtered lookups); not checked against it.
     if ((sample || S11FullCheck()) && !v.keeps) {
@@ -1605,6 +1643,12 @@ bool NativeRenderer::S13Over(VAddr begin, VAddr end, u8 kind, RegionList& out) {
         }
         out.push_back(static_cast<Region*>(v.ptrs[i]));
     }
+    if (v.filtered && std::ranges::any_of(v.unseen_added, [&](const auto& e) { // FEAT-SGT-079 (S14)
+            return e.first < end && e.second > begin &&
+                   std::ranges::none_of(out, [&](const Region* r) { return r->begin < e.second && r->end > e.first; });
+        })) {
+        ++v.missed;
+    }
     // Any filtered view (a higher job's intent left out) may differ from the live map by design.
     const bool sample = ((t.events[kind] + 1) & (S11Sample - 1)) == 0;
     if ((sample || S11FullCheck()) && !v.filtered) {
@@ -1652,8 +1696,142 @@ void NativeRenderer::ReportS13() {
                 S11FullCheck() ? ", every read checked" : ", one in 64 checked", kinds);
 }
 
-void NativeRenderer::S11Build(u64 job) {
+// FEAT-SGT-079 (S14): the take-in count a recorder in a job checks its write-back plans against:
+// the applied total, with the intents its view holds (its own job's and lower ones'), so a higher
+// job's make does not change it (RegionPlanValid would refuse, or the plan made again). It is
+// counted even with the view off (its extents differ from the live map): a plan stamped from it
+// is checked against it in the same job. regions_taken_in outside a job, or when the log lost an
+// intent. In turn the two are equal (checked with every whole view).
+u64 NativeRenderer::S14TakenIn() {
+    if (!t_ctx || MapPipe::JobItem() || MapPipe::JobNumber() == 0) {
+        return regions_taken_in;
+    }
+    const u64 job = MapPipe::JobNumber();
+    S11View& v = t_s11_view;
+    MapBooks& b = Map();
+    if (v.version != b.s10_version.load(std::memory_order_acquire) ||
+        (v.filtered ? job != v.job : job < v.max_job)) {
+        S11Build(job);
+    }
+    // Before the first counted intent the count has no base yet (take-ins before it are in it).
+    if (!S11() || b.s11_poisoned.load(std::memory_order_relaxed) ||
+        !b.s14_started.load(std::memory_order_relaxed)) {
+        return regions_taken_in;
+    }
+    if ((++v.taken_reads & (S11Sample - 1)) == 0) MapBooks::Add(b.s14_taken_reads, S11Sample);
+    return v.taken_in;
+}
+
+// FEAT-SGT-079 (S14): a writer's plan from the view. The live map is still the one changed (the
+// regions a make takes in and a drop takes out are its nodes): the plan from the view is made
+// beside the live one and compared (in turn: the same). Only a whole view (no higher job's intent
+// left out) can be compared; a filtered one is counted.
+bool NativeRenderer::S14ViewExtents(S14Extents& out, u8 writer) {
+    MapBooks& b = Map();
+    if (!t_ctx || MapPipe::JobItem() || MapPipe::JobNumber() == 0) {
+        MapBooks::Add(b.s14_skips[0]);
+        return false;
+    }
+    const u64 job = MapPipe::JobNumber();
+    S11View& v = t_s11_view;
+    if (v.version != b.s10_version.load(std::memory_order_acquire) ||
+        (v.filtered ? job != v.job : job < v.max_job)) {
+        S11Build(job);
+    }
+    if (v.off || v.filtered) {
+        MapBooks::Add(b.s14_skips[v.off ? 1 : 2]);
+        return false;
+    }
+    // One in 4 of each writer's plans made twice (each per-frame scan: at most 32 a session).
+    static std::array<std::atomic<u32>, S14Writers> turns{};
+    if (!S11FullCheck() && writer != S14PerFrame &&
+        (turns[writer].fetch_add(1, std::memory_order_relaxed) & 3) != 0) {
+        MapBooks::Add(b.s14_skips[3]);
+        return false;
+    }
+    out.clear();
+    out.reserve(v.begins.size());
+    for (size_t i = 0; i < v.begins.size(); ++i) out.push_back({v.begins[i], {v.begins[i], v.ends[i]}});
+    MapBooks::Add(b.s14_plans[writer]);
+    return true;
+}
+
+void NativeRenderer::S14Planned(u8 writer, bool same, VAddr begin, VAddr end, u64 ns) {
+    MapBooks& b = Map();
+    MapBooks::Add(b.s14_ns, ns);
+    if (same) return;
+    MapBooks::Add(b.s14_plan_differs[writer]);
+    static std::atomic<u32> logged{};
+    if (logged.fetch_add(1, std::memory_order_relaxed) < 8) { // the first few, a line each
+        LOG_WARNING(Render_Vulkan,
+                    "FEAT-SGT-079 S14: job {}'s plan from the view ({}) over {:#x}-{:#x} differs from "
+                    "the live map's",
+                    MapPipe::JobNumber(), writer, begin, end);
+    }
+}
+
+// FEAT-SGT-079 (S14): CPU writes are not in job order, so a write is filed into every region it
+// can reach: the live ones (SortRegionWrites) and the kept ones (a region taken out that a lower
+// job's view may still read; in turn none reads it, and it gets the pages it would have had).
+// Under write_books_mutex, then s12_mutex (the sweep cannot free one meanwhile).
+u64 NativeRenderer::S14FileKept(VAddr begin, VAddr end) {
+    MapBooks& b = Map();
+    if (b.s12_kept_count.load(std::memory_order_relaxed) == 0) {
+        return 0;
+    }
     const auto from = std::chrono::steady_clock::now();
+    u64 pages = 0;
+    {
+        std::scoped_lock lock{b.s12_mutex};
+        for (auto& [seq, kept] : b.s12_kept) {
+            for (auto& node : kept.nodes) {
+                Region& region = node.mapped();
+                if (!(region.begin < end && region.end > begin)) continue;
+                for (VAddr page = std::max(begin, region.begin); page < std::min(end, region.end);
+                     page += 4096) {
+                    region.dirty_pages.push_back(page);
+                    ++pages;
+                }
+                region.dirty_sorted = false;
+                region.dirty_any.Set(!region.dirty_pages.empty());
+            }
+        }
+    }
+    if (pages) MapBooks::Add(b.s14_kept_pages, pages);
+    MapBooks::Add(b.s14_file_ns, MapNs(from));
+    return pages;
+}
+
+void NativeRenderer::S14NoRegion(u64 writes) {
+    MapBooks::Add(Map().s14_no_region, writes);
+}
+
+void NativeRenderer::ReportS14() {
+    MapBooks& b = Map();
+    using B = MapBooks;
+    b.S11Flush(t_s11_view);
+    static constexpr std::array<const char*, 3> names{"makes", "drops", "per-frame scans"};
+    std::string writers;
+    for (size_t w = 0; w < names.size(); ++w) {
+        writers += fmt::format("{}{} planned from the view {}, differs {}", w ? "; " : "", names[w],
+                               B::Take(b.s14_plans[w]), B::Take(b.s14_plan_differs[w]));
+    }
+    LOG_INFO(Render_Vulkan,
+             "FEAT-SGT-079 downstream S14 in 10 s (writers' plans from the view{}): {} (differs must "
+             "be 0); not planned from it: outside a job {}, view off {}, view filtered {} (0 in "
+             "turn), not sampled {}; take-in counts from the view {} (counted every 64), checked "
+             "with a whole view {}, differs {} (must be 0); reads answered none over a higher job's "
+             "region {} (0 in turn); CPU-written pages filed into kept regions {}, writes over no "
+             "region live or kept {}; recorder planning {} us, write filing {} us, sequencer 0 "
+             "(one add per intent applied)",
+             S11FullCheck() ? ", every plan" : ", one make and drop in 4, every per-frame scan", writers, B::Take(b.s14_skips[0]),
+             B::Take(b.s14_skips[1]), B::Take(b.s14_skips[2]), B::Take(b.s14_skips[3]),
+             B::Take(b.s14_taken_reads), B::Take(b.s14_taken_checks), B::Take(b.s14_taken_differs),
+             B::Take(b.s14_missed), B::Take(b.s14_kept_pages), B::Take(b.s14_no_region),
+             B::Take(b.s14_ns) / 1000, B::Take(b.s14_file_ns) / 1000);
+}
+
+void NativeRenderer::S11Build(u64 job) {    const auto from = std::chrono::steady_clock::now();
     MapBooks& b = Map();
     S11View& v = t_s11_view;
     b.S11Flush(v);
@@ -1665,11 +1843,12 @@ void NativeRenderer::S11Build(u64 job) {
     std::shared_ptr<const S10Map> snapshot;
     std::shared_ptr<const S11Ptrs> ptr_snapshot;
     std::vector<std::shared_ptr<const S10Intent>> log;
-    u64 version = 0;
+    u64 version = 0, taken_in = 0;
     {
         std::scoped_lock lock{b.s10_mutex};
         snapshot = b.s10_snapshot;
         ptr_snapshot = b.s11_ptr_snapshot;
+        taken_in = b.s14_taken_snapshot; // FEAT-SGT-079 (S14)
         version = b.s10_version.load(std::memory_order_relaxed);
         log.reserve(b.s10_log.size());
         for (const auto& [seq, in] : b.s10_log) log.push_back(in);
@@ -1677,6 +1856,7 @@ void NativeRenderer::S11Build(u64 job) {
     S10Map map = *snapshot;
     S11Ptrs ptrs = *ptr_snapshot;
     std::vector<std::pair<VAddr, VAddr>> unseen; // extents a left-out intent took out
+    v.unseen_added.clear(); // FEAT-SGT-079 (S14)
     u64 max_job = 0;
     bool all = true;
     for (const auto& in : log) { // by seq: in turn, job order
@@ -1684,8 +1864,10 @@ void NativeRenderer::S11Build(u64 job) {
         if (job != 0 && in->job != 0 && in->job > job) {
             all = false; // a higher job's: not seen from here
             unseen.insert(unseen.end(), in->removed.begin(), in->removed.end());
+            if (region_writers) v.unseen_added.insert(v.unseen_added.end(), in->added.begin(), in->added.end()); // (S14)
             continue;
         }
+        taken_in += in->taken_in; // FEAT-SGT-079 (S14)
         for (const auto& [lo, hi] : in->removed) {
             S10Remove(map, lo, hi);
             ptrs.erase(lo);
@@ -1730,6 +1912,7 @@ void NativeRenderer::S11Build(u64 job) {
     v.max_job = max_job;
     v.filtered = !all;
     v.keeps = keeps; // FEAT-SGT-079 (S12)
+    v.taken_in = taken_in; // FEAT-SGT-079 (S14)
     // An intent the log could not keep: the views may miss a change; the live index answers.
     v.off = b.s11_poisoned.load(std::memory_order_relaxed);
     MapBooks::Add(b.s11_builds);
@@ -1740,6 +1923,13 @@ void NativeRenderer::S11Build(u64 job) {
         MapBooks::Add(b.s11_wholes);
         bool same = v.begins == region_begins && v.ends == region_ends && v.ptrs.size() == region_ptrs.size();
         for (size_t i = 0; same && i < v.ptrs.size(); ++i) same = v.ptrs[i] == region_ptrs[i];
+        if (region_writers && b.s14_started.load(std::memory_order_relaxed)) { // FEAT-SGT-079 (S14): the take-in count too
+            MapBooks::Add(b.s14_taken_checks);
+            if (v.taken_in != regions_taken_in) {
+                MapBooks::Add(b.s14_taken_differs);
+                same = false;
+            }
+        }
         if (!same) {
             MapBooks::Add(b.s11_whole_differs);
             v.off = true; // the live index answers until the next rebuild
@@ -1780,6 +1970,7 @@ void NativeRenderer::S12Retire(std::vector<RegionNode>&& nodes, u32 site) {
             b.s12_alive.insert(&node.mapped());
             kept.nodes.push_back(std::move(node));
         }
+        b.s12_kept_count.store(b.s12_kept.size(), std::memory_order_relaxed); // FEAT-SGT-079 (S14)
         b.s12_bytes_now += bytes;
         b.s12_bytes_peak = std::max(b.s12_bytes_peak, b.s12_bytes_now);
     }

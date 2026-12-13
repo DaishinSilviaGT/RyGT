@@ -134,13 +134,13 @@ void NativeRenderer::CopyBuffer(VAddr dst, VAddr src, u32 num_bytes, bool dst_gd
     const vk::Buffer gds_buffer{Handle<VkBuffer_T>(gds->NativeHandle())};
     auto source = src_gds ? std::optional{std::pair{gds_buffer, u64(src)}}
                                 : GuestBuffer(src, num_bytes, false);
-    const u64 before_destination = regions_taken_in;
+    const u64 before_destination = TakenInNow(); // FEAT-SGT-079 (S14)
     const auto dest = dst_gds ? std::optional{std::pair{gds_buffer, u64(dst)}}
                               : GuestBuffer(dst, num_bytes, true);
     // FIX-SGT-042: written in place (a listed range) while a region covers it.
     const bool in_place = !dst_gds && dest && Ctx().last_bound == Bound::InPlace &&
                           !InPlaceDmaWritebackKept() && RegionOver(dst, num_bytes) != nullptr;
-    if (!src_gds && regions_taken_in != before_destination) source = GuestBuffer(src, num_bytes, false);
+    if (!src_gds && TakenInNow() != before_destination) source = GuestBuffer(src, num_bytes, false);
     WritebackPlan candidate;
     const std::pair<VAddr, u64> written{dst, num_bytes};
     if (!dst_gds && !in_place && !PrepareRegionWriteback(candidate, std::span{&written, 1}, false)) {
@@ -341,10 +341,23 @@ u32 NativeRenderer::DropRegionsOver(VAddr address, u64 size, u32 mirror_reason) 
     std::vector<std::pair<VAddr, VAddr>> map_dropped; // FEAT-SGT-079 (SHADGT_RECORDER_B_MAP=1)
     const bool retire = S12(); // FEAT-SGT-079 (S12): dropped regions stay whole until freed
     std::vector<RegionNode> kept;
+    // FEAT-SGT-079 (S14): on a recorder in a job (sampled), the regions to drop found in the view
+    // as well and compared with those the live map drops (in turn: the same).
+    S14Extents s14_view;
+    const auto s14_from = region_writers ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+    const bool s14_plan = region_writers && S14ViewExtents(s14_view, S14Drop);
+    std::vector<VAddr> s14_drops, live_drops;
+    if (s14_plan) {
+        for (const auto& [base, extent] : s14_view) {
+            if (extent.begin < address + size && extent.end > address) s14_drops.push_back(extent.begin);
+        }
+    }
+    const u64 s14_ns = s14_plan ? S14Since(s14_from) : 0;
     {
         std::unique_lock map_lock{buffer_map_mutex}; // OPT-010
         for (auto it = regions.begin(); it != regions.end();) {
             if (it->second.begin < address + size && it->second.end > address) {
+                if (s14_plan) live_drops.push_back(it->second.begin); // FEAT-SGT-079 (S14)
                 buffer_log.Note(it->second.begin, it->second.end);
                 retired_watch_ranges.emplace_back(it->second.begin, it->second.end);
                 ChunkGateChange(it->second.begin, it->second.end); // FEAT-SGT-079
@@ -362,6 +375,7 @@ u32 NativeRenderer::DropRegionsOver(VAddr address, u64 size, u32 mirror_reason) 
                 ++it;
             }
         }
+        if (s14_plan) S14Planned(S14Drop, s14_drops == live_drops, address, address + size, s14_ns);
         if (dropped != 0) RebuildRegionIndex(); // PERF-SGT-046
         if (!kept.empty()) S12Retire(std::move(kept), 1); // FEAT-SGT-079 (S12)
     }

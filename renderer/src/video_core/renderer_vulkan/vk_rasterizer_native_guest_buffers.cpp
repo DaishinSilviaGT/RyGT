@@ -102,6 +102,19 @@ void NativeRenderer::DropDuePerFrameRegions() {
             inside.emplace_back(region.begin, region.end);
         }
     }
+    // FEAT-SGT-079 (S14): on a recorder in a job (sampled), the scan made over the view as well
+    // and compared (in turn: the same); the live scan's regions are the ones dropped.
+    if (region_writers) {
+        S14Extents s14_view;
+        const auto s14_from = std::chrono::steady_clock::now();
+        if (S14ViewExtents(s14_view, S14PerFrame)) {
+            std::vector<std::pair<VAddr, VAddr>> s14_inside;
+            for (const auto& [base, extent] : s14_view) {
+                if (extent.begin >= begin && extent.end <= end) s14_inside.emplace_back(extent.begin, extent.end);
+            }
+            S14Planned(S14PerFrame, s14_inside == inside, begin, end, S14Since(s14_from));
+        }
+    }
     if (inside.empty()) {
         return;
     }
