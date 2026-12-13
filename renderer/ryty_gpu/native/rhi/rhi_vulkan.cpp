@@ -430,6 +430,8 @@ public:
                            std::span<const BufferImageCopy> regions) override;
     void CopyImageToBuffer(const Image* src, const Buffer* dst,
                            std::span<const BufferImageCopy> regions) override;
+    void CopyBufferToNativeImage(const Buffer* src, u64 image,
+                                 std::span<const BufferImageCopy> regions) override;
     void FillBuffer(const Buffer* dst, u64 offset, u64 size, u32 value) override;
     void ClearColorImage(const Image* image, const std::array<float, 4>& color) override;
     void BeginMarker(std::string_view name) override;
@@ -2747,6 +2749,14 @@ void VulkanCommandList::CopyBufferToImage(const Buffer* src, const Image* dst,
     const auto out = ToVkRegions(regions);
     C().copyBufferToImage(static_cast<const VulkanBuffer*>(src)->buffer,
                           static_cast<const VulkanImage*>(dst)->image, vk::ImageLayout::eGeneral,
+                          vk::ArrayProxy<const vk::BufferImageCopy>(out));
+}
+
+void VulkanCommandList::CopyBufferToNativeImage(const Buffer* src, u64 image,
+                                                std::span<const BufferImageCopy> regions) {
+    const auto out = ToVkRegions(regions); // FEAT-SGT-079 (S7)
+    C().copyBufferToImage(static_cast<const VulkanBuffer*>(src)->buffer,
+                          vk::Image{reinterpret_cast<VkImage>(image)}, vk::ImageLayout::eGeneral,
                           vk::ArrayProxy<const vk::BufferImageCopy>(out));
 }
 

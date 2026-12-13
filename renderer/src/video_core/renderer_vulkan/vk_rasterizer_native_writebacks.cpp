@@ -809,7 +809,9 @@ void NativeRenderer::PrepareImages(std::span<const Native::ImageEntry* const> bo
     });
     const bool uploads = bound_stale || registry->HasPendingUploads();
     const bool s5 = s5_books.load(std::memory_order_relaxed) != nullptr; // FEAT-SGT-079 (S5)
-    if (!init && !uploads) {
+    std::vector<std::shared_ptr<Native::UploadTicket>> s7_open; // FEAT-SGT-079 (S7)
+    if (s5 && S7()) [[unlikely]] S7Collect(Ctx().stream, bound, s7_open);
+    if (!init && !uploads && s7_open.empty()) {
         if (s5) [[unlikely]] S5Uses(Ctx().stream, bound);
         return;
     }
@@ -837,6 +839,13 @@ void NativeRenderer::PrepareImages(std::span<const Native::ImageEntry* const> bo
             t_timed);
         s.pipelines.Invalidate(); // the uploads bind their own pipelines
         ForgetBindings(s);            // OPT-014: and their own bindings
+    }
+    if (!s7_open.empty() && s.cmd.Ring()) { // FEAT-SGT-079 (S7): open tickets' points, before the work
+        for (auto& ticket : s7_open) {
+            if (std::ranges::find(s.s7_pointed, ticket) == s.s7_pointed.end()) S7Point(s, std::move(ticket), false);
+        }
+        s.pipelines.Invalidate(); // the command thread may bind the untiling pipeline here
+        ForgetBindings(s);
     }
     if (s5) [[unlikely]] { // FEAT-SGT-079 (S5): after the inits and uploads, before the work
         S5Inited(s, s5_inited);
@@ -897,6 +906,21 @@ struct NativeRenderer::S5Books {
     std::atomic<u64> s6_same{0}, s6_earlier{0}, s6_later{0}, s6_twice{0}, s6_unmatched{0};
     /// Command thread only: init numbers recorded, and those met on one side only so far.
     std::unordered_set<u64> s6_numbers, s6_real_first, s6_would_first;
+    /// FEAT-SGT-079 (S7): points left (at the snapshot, at another user), run; tickets settled:
+    /// uploaded (bytes), replaced by a later upload (bytes not uploaded); settled at the
+    /// snapshot's point or an earlier one, or after it (must be 0); settled twice (must be 0);
+    /// recorders' uploads noted, and tickets they cancelled (no point could go); points after the
+    /// settle; settled in all (never reset, against the tickets made).
+    std::array<std::atomic<u64>, 2> s7_points{};
+    std::atomic<u64> s7_run{0}, s7_uploaded{0}, s7_uploaded_bytes{0}, s7_replaced{0};
+    std::atomic<u64> s7_unused_bytes{0}, s7_same{0}, s7_earlier{0}, s7_later{0};
+    std::atomic<u64> s7_twice{0}, s7_marks{0}, s7_cancelled{0}, s7_after{0}, s7_ct_ns{0};
+    std::atomic<u64> s7_settled_all{0};
+    /// Command thread only: per picture, the last upload it knows of.
+    struct S7Book {
+        u64 gen = 0;
+    };
+    std::unordered_map<u64, S7Book> s7_book;
 
     void Advance(u64 f) {
         if (f > frame) { // the frame ended: what is still deferred goes back at its end
@@ -1028,6 +1052,60 @@ struct NativeRenderer::S5Books {
                 s6_would_first.insert(number);
             }
         }
+        S6Trim();
+    }
+
+    /// FEAT-SGT-079 (S7, command thread): a point of ticket `t` met in replay order. The first
+    /// one settles it: uploaded here unless a later upload of the picture already ran.
+    void S7Settle(Native::ImageRegistry& registry, u64 cmd, Native::UploadTicket& t, bool taker) {
+        const auto from = std::chrono::steady_clock::now();
+        s7_run.fetch_add(1, std::memory_order_relaxed);
+        if (t.settled) {
+            s7_after.fetch_add(1, std::memory_order_relaxed);
+            if (taker) t.taker_ran = true;
+            return;
+        }
+        if (!taker && t.taker_ran) s7_later.fetch_add(1, std::memory_order_relaxed);
+        t.settled = true;
+        if (taker) t.taker_ran = true;
+        if (t.settles.fetch_add(1, std::memory_order_relaxed) != 0) s7_twice.fetch_add(1, std::memory_order_relaxed);
+        if (s7_book.size() > (u64{1} << 20)) s7_book.clear(); // old pictures: their next ticket starts again
+        S7Book& k = s7_book[t.id];
+        bool upload = false;
+        if (t.cancelled.load(std::memory_order_acquire) || t.gen <= k.gen) {
+            s7_replaced.fetch_add(1, std::memory_order_relaxed);
+        } else {
+            upload = true;
+            k.gen = t.gen;
+        }
+        s7_settled_all.fetch_add(1, std::memory_order_relaxed);
+        if (upload) {
+            registry.RecordTicket(cmd, t);
+            s7_uploaded.fetch_add(1, std::memory_order_relaxed);
+            s7_uploaded_bytes.fetch_add(t.size, std::memory_order_relaxed);
+        } else {
+            s7_unused_bytes.fetch_add(t.size, std::memory_order_relaxed);
+        }
+        (taker ? s7_same : s7_earlier).fetch_add(1, std::memory_order_relaxed);
+        t.met.store(true, std::memory_order_release);
+        s7_ct_ns.fetch_add(u64(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                   std::chrono::steady_clock::now() - from).count()),
+                           std::memory_order_relaxed);
+        if (t.s5_serial != 0) { // S5's books: the picture holds this upload's content from here
+            S5Note note{.kind = S5UploadDone, .id = t.id, .a = t.s5_serial, .key = t.key};
+            Run(note);
+        }
+    }
+
+    /// FEAT-SGT-079 (S7, command thread): a recorder recorded an upload of the picture itself.
+    void S7Recorded(u64 id, u64 gen) {
+        s7_run.fetch_add(1, std::memory_order_relaxed);
+        if (s7_book.size() > (u64{1} << 20)) s7_book.clear();
+        S7Book& k = s7_book[id];
+        k.gen = std::max(k.gen, gen);
+    }
+
+    void S6Trim() {
         for (auto* side : {&s6_real_first, &s6_would_first}) {
             if (side->size() > TableSize) { // images given up before both sides met them
                 s6_unmatched.fetch_add(side->size(), std::memory_order_relaxed);
@@ -1053,6 +1131,7 @@ void NativeRenderer::InstallS5() {
 
     g_s5_live.store(true, std::memory_order_relaxed);
     s5_books.store(books, std::memory_order_release);
+    if (S7()) InstallS7(); // FEAT-SGT-079 (S7): its hooks read the books
     LOG_WARNING(Render_Vulkan, "FEAT-SGT-079: S5: uploads, image inits and write-backs are noted by markers "
                                "in each owner's ring; the command thread keeps their books in GPU order "
                                "and checks them (the recorders still record them where they did)");
@@ -1256,6 +1335,155 @@ void NativeRenderer::RecordInits(Stream& s, u32 path, std::vector<u64>* s5_inite
                                           .count()),
                                   std::memory_order_relaxed);
     });
+}
+
+// FEAT-SGT-079 (SHADGT_RECORDER_B_DOWNSTREAM=7, S7): uploads of textures the CPU wrote, recorded
+// by the command thread. The recorder still finds the upload due (as today) and reads guest
+// memory at that use: into upload memory (a ticket), as today's CPU staging does, only for the
+// textures that staging would take the same way (ImageRegistry::S7Reason); an imported texture
+// was read by the GPU when it ran the upload instead. The command thread decides in GPU order
+// where the upload goes and whether a later upload of the picture already replaced it: it
+// records it at the first point of the ticket it replays, the recorder's own point (where it
+// records the upload today) or an earlier one, a point a recorder leaves before every later use
+// while the ticket is open. Books only it touches (S5Books::s7_book); it takes no lock.
+namespace {
+// QueueUploadForUse's textures' open tickets, for this thread's next PrepareImages (S7).
+thread_local std::vector<std::shared_ptr<Native::UploadTicket>> t_s7_used;
+
+std::shared_ptr<Native::UploadTicket> OpenTicket(Native::ImageEntry& entry) {
+    if (!entry.s7_open.load(std::memory_order_acquire)) {
+        return {};
+    }
+    std::scoped_lock lock{entry.sources_mutex};
+    std::shared_ptr<Native::UploadTicket> ticket = entry.s7_ticket;
+    if (ticket && ticket->met.load(std::memory_order_acquire)) {
+        entry.s7_open.store(false, std::memory_order_release);
+        ticket.reset();
+    }
+    return ticket;
+}
+} // namespace
+
+void NativeRenderer::InstallS7() {
+    Native::ImageRegistry::S7Hooks hooks;
+    hooks.where = [this](const Native::ImageEntry& entry) -> u32 {
+        Stream& s = Ctx().stream;
+        if (!s.list || !s.cmd.Ring()) {
+            return 7; // no command thread replays the list
+        }
+        const VAddr address = entry.info.guest_address;
+        const u64 size = entry.info.guest_size;
+        if (RegionOver(address, size) || GridUploadSource(address, size, frame)) {
+            return 5; // its bytes are the GPU's, read in GPU order where the recorder records them
+        }
+        return 0;
+    };
+    hooks.point = [this](Native::ImageEntry& entry, std::shared_ptr<Native::UploadTicket> ticket) {
+        ticket->id = S5Id(&entry);
+        ticket->key = S5Job();
+        if (ticket->s5_serial != 0) { // S5's books: the command thread notes it when it settles it
+            s5_books.load(std::memory_order_relaxed)->written[S5UploadDone].fetch_add(1, std::memory_order_relaxed);
+        }
+        S7Point(Ctx().stream, std::move(ticket), true);
+    };
+    hooks.recorded = [this](Native::ImageEntry& entry) {
+        if (entry.s7_gen.load(std::memory_order_relaxed) == 0) {
+            return; // never had a ticket
+        }
+        S5Books* const books = s5_books.load(std::memory_order_acquire);
+        const u64 gen = entry.s7_gen.fetch_add(1, std::memory_order_relaxed) + 1;
+        Stream& s = Ctx().stream;
+        if (s.cmd.Ring()) {
+            books->s7_marks.fetch_add(1, std::memory_order_relaxed);
+            s.cmd.Run([books, id = S5Id(&entry), gen](vk::CommandBuffer) { books->S7Recorded(id, gen); });
+            return;
+        }
+        // No point can go: an open ticket is dropped (its bytes are older than these).
+        std::scoped_lock lock{entry.sources_mutex};
+        if (entry.s7_ticket && !entry.s7_ticket->met.load(std::memory_order_acquire)) {
+            entry.s7_ticket->cancelled.store(true, std::memory_order_release);
+            books->s7_cancelled.fetch_add(1, std::memory_order_relaxed);
+        }
+    };
+    hooks.use = [](Native::ImageEntry& entry) {
+        if (auto ticket = OpenTicket(entry)) t_s7_used.push_back(std::move(ticket));
+    };
+    registry->SetS7Hooks(std::move(hooks));
+    LOG_WARNING(Render_Vulkan, "FEAT-SGT-079: S7: uploads of textures the CPU wrote are decided and recorded "
+                               "by the command thread (the recorder copies their bytes where it reads them today)");
+}
+
+void NativeRenderer::S7Collect(Stream& s, std::span<const Native::ImageEntry* const> bound,
+                               std::vector<std::shared_ptr<Native::UploadTicket>>& out) {
+    const auto consider = [&](std::shared_ptr<Native::UploadTicket> ticket) {
+        if (!ticket || ticket->met.load(std::memory_order_acquire) ||
+            std::ranges::find(s.s7_pointed, ticket) != s.s7_pointed.end() ||
+            std::ranges::find(out, ticket) != out.end()) {
+            return;
+        }
+        out.push_back(std::move(ticket));
+    };
+    for (const Native::ImageEntry* entry : bound) {
+        if (entry) consider(OpenTicket(const_cast<Native::ImageEntry&>(*entry)));
+    }
+    for (auto& ticket : t_s7_used) {
+        consider(std::move(ticket));
+    }
+    t_s7_used.clear();
+}
+
+void NativeRenderer::S7Point(Stream& s, std::shared_ptr<Native::UploadTicket> ticket, bool taker) {
+    S5Books* const books = s5_books.load(std::memory_order_acquire);
+    s.s7_pointed.push_back(ticket);
+    books->s7_points[taker ? 0 : 1].fetch_add(1, std::memory_order_relaxed);
+    s.cmd.Run([books, registry = registry.get(), ticket = std::move(ticket), taker](vk::CommandBuffer cmd) {
+        books->S7Settle(*registry, reinterpret_cast<u64>(static_cast<VkCommandBuffer>(cmd)), *ticket, taker);
+    });
+}
+
+void NativeRenderer::S7Uses(Stream& s, std::span<const Native::ImageEntry* const> bound) {
+    std::vector<std::shared_ptr<Native::UploadTicket>> open;
+    S7Collect(s, bound, open);
+    if (open.empty() || !s.list || !s.cmd.Ring()) {
+        return;
+    }
+    EndRendering();
+    for (auto& ticket : open) {
+        S7Point(s, std::move(ticket), false);
+    }
+    s.pipelines.Invalidate(); // the command thread may bind the untiling pipeline here
+    ForgetBindings(s);
+}
+
+void NativeRenderer::ReportS7() {
+    S5Books* const b = s5_books.load(std::memory_order_acquire);
+    if (!b) {
+        return;
+    }
+    const auto take = [](std::atomic<u64>& v) { return v.exchange(0, std::memory_order_relaxed); };
+    auto& left = registry->s7_left;
+    const u64 made = registry->s7_tickets_all.load(std::memory_order_relaxed);
+    const u64 settled = b->s7_settled_all.load(std::memory_order_relaxed);
+    LOG_WARNING(Render_Vulkan,
+                "FEAT-SGT-079 downstream S7 in 10 s: tickets (bytes a recorder copied at the use that "
+                "found the texture stale) {} ({} KiB, recorder {} us); unchanged (hash as the last upload, "
+                "nothing recorded, as today) {}; points at the ticket {}, at later users {}, run {}; "
+                "settled by the command thread: uploaded {} ({} KiB), replaced by a later upload {} ({} "
+                "KiB not uploaded); at the ticket's own point {}, at an earlier-replayed user's {}, after "
+                "it (must be 0) {}; points after the settle {}; open now {} | uploads still recorded by a "
+                "recorder: GPU-written or made of targets {}, sanitized or diagnosis {}, large or "
+                "multi-sample {}, layered hashes {}, GPU region or grid {}, no snapshot memory or push "
+                "bindings {}, list not replayed by the command thread {}, not wholly CPU-readable {}; "
+                "noted for the books {}, tickets they cancelled {} | checks (must be 0): a user replayed "
+                "before its upload {}, settled twice {} | command thread on uploads {} us",
+                take(registry->s7_tickets), take(registry->s7_ticket_bytes) >> 10,
+                take(registry->s7_snapshot_ns) / 1000, take(registry->s7_unchanged), take(b->s7_points[0]),
+                take(b->s7_points[1]), take(b->s7_run), take(b->s7_uploaded), take(b->s7_uploaded_bytes) >> 10,
+                take(b->s7_replaced), take(b->s7_unused_bytes) >> 10, take(b->s7_same), take(b->s7_earlier),
+                take(b->s7_later), take(b->s7_after), made > settled ? made - settled : 0, take(left[1]),
+                take(left[2]), take(left[3]), take(left[4]), take(left[5]), take(left[6]), take(left[7]),
+                take(left[8]), take(b->s7_marks), take(b->s7_cancelled), b->use_early.load(std::memory_order_relaxed),
+                take(b->s7_twice), take(b->s7_ct_ns) / 1000);
 }
 
 void NativeRenderer::ReportS6() {

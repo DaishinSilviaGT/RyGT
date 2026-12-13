@@ -2365,6 +2365,171 @@ static void ForgetUploadedHash(ImageEntry& entry) {
     }
 }
 
+// FEAT-SGT-079 (S7): why a due upload stays on the recorder (0: it may go to the command thread).
+// A ticket copies the bytes on the CPU at the use, where an imported or gathered source is read
+// by the GPU when it runs the upload: only textures today's CPU staging takes the same way
+// (PreferCpuTextureStaging's terms: from the CPU, never written by the GPU, made of no target,
+// over no GPU region, wholly CPU-readable) may have one. 1 the GPU wrote the texture's memory or
+// it is made of targets, 2 sanitized or zero (FIX-204) or a diagnosis switch, 3 too large for a
+// snapshot or multi-sample, 4 layered hashes (FIX-221), 5 a GPU region or the occlusion grid
+// holds its bytes (the renderer's answer), 6 upload memory ran out for the snapshot or no push
+// bindings for the untiling, 7 no command thread replays the list, 8 not wholly CPU-readable.
+u32 ImageRegistry::S7Reason(ImageEntry& entry) {
+    const VideoCore::ImageInfo& info = entry.info;
+    if (!entry.from_cpu || entry.force_upload.load(std::memory_order_relaxed) ||
+        entry.gpu_backing_written.load(std::memory_order_acquire) ||
+        entry.write_version.load(std::memory_order_relaxed) != 0 ||
+        entry.foreign_clock.load(std::memory_order_relaxed) != 0 || entry.rewrite_clock != 0) {
+        return 1;
+    }
+    {
+        std::scoped_lock lock{entry.sources_mutex};
+        if (!entry.sources.empty()) return 1;
+    }
+    if (!memory_clamp || memory_clamp(info.guest_address, info.guest_size) != info.guest_size) {
+        return 8;
+    }
+    static const bool diagnosis = Common::DiagEnv("SHADGT_DIAG_ZERO_TEXTURES") ||
+                                  Common::DiagEnv("SHADGT_DIAG_UPLOAD_CPU_SIZE") ||
+                                  std::getenv("SHADGT_NATIVE_SOURCES_AFTER_UPLOAD");
+    if (diagnosis || ImplausibleTinyFloatTexture(entry)) {
+        return 2;
+    }
+    if (info.guest_size > (64ull << 20) || info.num_samples > 1) {
+        return 3;
+    }
+    if (LayerSamplesEnabled() && info.resources.layers >= 16 && info.guest_size > (4ull << 20)) {
+        return 4;
+    }
+    if ((info.props.is_tiled || info.props.is_bgr_packed_float) && device.Caps().max_push_bindings < 3) {
+        return 6; // the command thread's untiling pushes its three bindings
+    }
+    return s7_hooks.where(entry);
+}
+
+// FEAT-SGT-079 (S7): the recorder's part of an upload that goes to the command thread. As today
+// it decides the upload is due (needs_upload, the once-a-frame rule, the hash against its last
+// upload's), watches the pages and reads the bytes at this use, into upload memory (a snapshot);
+// it leaves a point with the ticket in its list. Where the upload goes, and whether a later
+// upload of the picture already replaced it, the command thread decides. false: today's path
+// (no memory for a snapshot); true: a ticket, or unchanged (as today, nothing recorded).
+bool ImageRegistry::TakeTicket(ImageEntry& entry, std::vector<std::unique_ptr<Rhi::Buffer>>& staging) {
+    const auto from = std::chrono::steady_clock::now();
+    const VideoCore::ImageInfo& info = entry.info;
+    const u64 size = info.guest_size;
+    constexpr u64 HashedSize = 4ull << 20;
+    auto ticket = std::make_shared<UploadTicket>();
+    if (size <= HashedSize) { // hashed as today (FIX-160: a safe read; wholly readable, S7Reason)
+        ticket->hash = Core::HashGuestBytes(info.guest_address, size) | 1;
+        if (ticket->hash == entry.content_hash) {
+            s7_unchanged.fetch_add(1, std::memory_order_relaxed);
+            return true; // today's rule: not uploaded again
+        }
+    }
+    auto snapshot = device.CreateBuffer({.size = size,
+                                         .usage = Rhi::BufferUsageStorage | Rhi::BufferUsageTransferSrc,
+                                         .memory = Rhi::MemoryKind::Upload,
+                                         .name = "native upload ticket",
+                                         .recycle = true}); // PERF-GTS-362: kept for the next one
+    if (!snapshot || !snapshot->Mapped()) {
+        s7_left[6].fetch_add(1, std::memory_order_relaxed);
+        entry.content_hash = 0; // its hash was not taken for an upload
+        return false; // today's path tries (and retries) on its own
+    }
+    if (!Core::RytyMemory::GuardedCopy(snapshot->Mapped(), reinterpret_cast<const void*>(info.guest_address),
+                                       size)) {
+        Core::Memory::Instance()->CopySparseMemory(info.guest_address, snapshot->Mapped(), size);
+    }
+    if (info.props.is_tiled || info.props.is_bgr_packed_float) {
+        const Rhi::Pipeline* untile = TilingPipeline(info, false);
+        if (!entry.download_params) {
+            entry.download_params = TilingParamsBuffer(info);
+        }
+        const u64 capacity = UploadScratchCapacity(size);
+        if (capacity && (!upload_scratch || upload_scratch->Size() < size)) {
+            auto larger = device.CreateBuffer({.size = capacity,
+                .usage = Rhi::BufferUsageStorage | Rhi::BufferUsageTransferSrc,
+                .memory = Rhi::MemoryKind::DeviceLocal, .name = "shared upload untile scratch"});
+            if (larger) upload_scratch = std::move(larger);
+        }
+        const Rhi::Buffer* out = nullptr;
+        if (capacity && upload_scratch && upload_scratch->Size() >= size) {
+            out = upload_scratch.get();
+        } else {
+            auto temporary = device.CreateBuffer({.size = size,
+                .usage = Rhi::BufferUsageStorage | Rhi::BufferUsageTransferSrc,
+                .memory = Rhi::MemoryKind::DeviceLocal});
+            out = temporary.get();
+            if (temporary) staging.push_back(std::move(temporary)); // freed with this list
+        }
+        if (!untile || !entry.download_params || !out) {
+            s7_left[6].fetch_add(1, std::memory_order_relaxed);
+            staging.push_back(std::move(snapshot));
+            return false;
+        }
+        ticket->untile = untile;
+        ticket->groups = static_cast<u32>(VideoCore::NativeTilingGroups(size, info.num_bits / 8));
+        ticket->scratch = device.WrapBuffer(out->NativeHandle(), out->Size());
+        ticket->params = device.WrapBuffer(entry.download_params->NativeHandle(), sizeof(TilingParams));
+    }
+    ticket->staging = device.WrapBuffer(snapshot->NativeHandle(), snapshot->Size());
+    ticket->size = size;
+    ticket->image = entry.image->NativeHandle();
+    ticket->copies = MipCopies(info);
+    // Today's books of an upload taken.
+    entry.content_hash = ticket->hash;
+    if (entry.total_uploads.load(std::memory_order_relaxed) == 0) entry.guest_writes_tracked = false;
+    {
+        auto& shared = *entry.layer_hash;
+        std::scoped_lock layer_lock{shared.mutex};
+        shared.state.ClearUpload();
+        shared.generation.fetch_add(1, std::memory_order_acq_rel); // PERF-GTS-452
+        shared.changed.store(false, std::memory_order_release);
+    }
+    ++entry.total_uploads;
+    entry.last_stale = 255;
+    if (uploaded_hook) ticket->s5_serial = entry.s5_uploads.fetch_add(1, std::memory_order_relaxed) + 1;
+    ticket->gen = entry.s7_gen.fetch_add(1, std::memory_order_relaxed) + 1;
+    {
+        std::scoped_lock lock{entry.sources_mutex};
+        entry.s7_ticket = ticket;
+    }
+    entry.s7_open.store(true, std::memory_order_release);
+    staging.push_back(std::move(snapshot)); // freed once the GPU ran this list (every point is before)
+    s7_tickets.fetch_add(1, std::memory_order_relaxed);
+    s7_tickets_all.fetch_add(1, std::memory_order_relaxed);
+    s7_ticket_bytes.fetch_add(size, std::memory_order_relaxed);
+    s7_hooks.point(entry, std::move(ticket));
+    s7_snapshot_ns.fetch_add(u64(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                     std::chrono::steady_clock::now() - from).count()),
+                             std::memory_order_relaxed);
+    return true;
+}
+
+// FEAT-SGT-079 (S7, command thread): a ticket's upload, at the point it is replaying (outside
+// rendering: every point follows an EndRendering). The barriers are those today's path records
+// around an upload (PrepareImages' full barrier before, the untile scratch's, the end one).
+void ImageRegistry::RecordTicket(u64 native_cmdbuf, const UploadTicket& t) {
+    auto list = device.WrapCommandBuffer(native_cmdbuf);
+    list->Barrier(Rhi::ScopeAll, Rhi::ScopeTransfer | Rhi::ScopeCompute);
+    const Rhi::Buffer* linear = t.staging.get();
+    if (t.untile) {
+        list->BindPipeline(t.untile);
+        const std::array<Rhi::Binding, 3> bindings{{
+            {.slot = 0, .type = Rhi::BindingType::StorageBuffer, .buffer = t.staging.get(), .size = t.size},
+            {.slot = 1, .type = Rhi::BindingType::StorageBuffer, .buffer = t.scratch.get(), .size = t.size},
+            {.slot = 2, .type = Rhi::BindingType::UniformBuffer, .buffer = t.params.get(),
+             .size = sizeof(TilingParams)},
+        }};
+        list->PushBindings(bindings);
+        list->Dispatch(t.groups, 1, 1);
+        list->Barrier(Rhi::ScopeCompute, Rhi::ScopeTransfer);
+        linear = t.scratch.get();
+    }
+    list->CopyBufferToNativeImage(linear, t.image, t.copies);
+    list->Barrier(Rhi::ScopeTransfer, Rhi::ScopeDraw | Rhi::ScopeCompute);
+}
+
 u32 ImageRegistry::RecordUploads(Rhi::CommandList& list, std::span<ImageEntry* const> bound,
                                  bool trace_slow_calls) {
     SampleGuestHashCalls hash_sampling{trace_slow_calls};
@@ -2462,6 +2627,13 @@ u32 ImageRegistry::RecordUploads(Rhi::CommandList& list, std::span<ImageEntry* c
         trace.Next(2);
         if (upload_hook && entry->from_cpu) {
             upload_hook(*entry); // NAT-105: CPU writes from here on are seen
+        }
+        if (s7_hooks.where) [[unlikely]] { // FEAT-SGT-079 (S7)
+            const u32 why = S7Reason(*entry);
+            if (why == 0 && TakeTicket(*entry, staging)) {
+                continue; // a ticket, or unchanged as today
+            }
+            s7_left[std::min<u32>(why, u32(s7_left.size() - 1))].fetch_add(1, std::memory_order_relaxed);
         }
         // NAT-109: a small texture whose bytes did not change (a write elsewhere on its page)
         // is not uploaded again; GPU writes to its memory always upload.
@@ -2795,6 +2967,9 @@ u32 ImageRegistry::RecordUploads(Rhi::CommandList& list, std::span<ImageEntry* c
         entry->last_stale = 255;
         if (uploaded_hook) [[unlikely]] {
             uploaded_hook(*entry); // FEAT-SGT-079 (S5)
+        }
+        if (s7_hooks.recorded) [[unlikely]] {
+            s7_hooks.recorded(*entry); // FEAT-SGT-079 (S7): later than its tickets
         }
         ++uploaded;
     }

@@ -85,6 +85,31 @@ struct SourcePlace {
 };
 
 class ImageEntry;
+
+/// FEAT-SGT-079 (SHADGT_RECORDER_B_DOWNSTREAM=7, S7): a texture's bytes as a recorder copied
+/// them at its use (a snapshot in upload memory), with what the command thread needs to upload
+/// them: it decides, in GPU order, whether they are uploaded and at which of the points that
+/// hold the ticket (the first one it replays). Handles only: the picture and its buffers stay
+/// valid until the GPU has run every list recorded before they were given up, and every point
+/// was recorded while the picture was alive.
+struct UploadTicket {
+    u64 id = 0;          ///< the picture's number in the command thread's books (S5Id)
+    u64 gen = 0;         ///< this texture's upload number (later ones replace earlier ones)
+    u64 hash = 0;        ///< the snapshot's hash (0: not hashed)
+    u64 s5_serial = 0;   ///< S5's upload serial
+    u64 key = 0;         ///< the job of the use that took it (S5's books)
+    u64 size = 0;
+    std::unique_ptr<Rhi::Buffer> staging, scratch, params; ///< unowned wrappers
+    const Rhi::Pipeline* untile = nullptr; ///< null: linear, copied as is
+    u32 groups = 0;
+    u64 image = 0; ///< native handle
+    std::vector<Rhi::BufferImageCopy> copies;
+    std::atomic<bool> met{false};       ///< the command thread settled it (a hint for recorders)
+    std::atomic<bool> cancelled{false}; ///< a recorder uploaded the texture where no point could go
+    std::atomic<u32> settles{0};
+    bool settled = false, taker_ran = false; ///< command thread only
+};
+
 /// NAT-111: a render target a texture is made of, and where its picture goes.
 struct SourceLink {
     ImageEntry* source;
@@ -176,6 +201,11 @@ public:
     /// uploads recorded for it so far.
     std::atomic<u64> s5_id{0};
     std::atomic<u64> s5_uploads{0};
+    /// FEAT-SGT-079 (S7): its latest upload ticket (under sources_mutex), whether that may still
+    /// be unsettled (a hint), and its upload numbers so far.
+    std::shared_ptr<UploadTicket> s7_ticket;
+    std::atomic<bool> s7_open{false};
+    std::atomic<u64> s7_gen{0};
 
     /// NAT-120: GPU work rewrote the guest memory of this render target from its first byte
     /// (GT Sport clears depth buffers and pictures with a fill shader). Applied at the
@@ -308,6 +338,27 @@ public:
     void SetUploadHook(std::function<void(ImageEntry&)> hook) {
         upload_hook = std::move(hook);
     }
+    /// FEAT-SGT-079 (S7): `where` says whether a texture's upload may go to the command thread
+    /// (0) or why not (a reason, 1-7); `point` leaves a ticket's point in the list being recorded;
+    /// `recorded` follows an upload a recorder recorded itself.
+    struct S7Hooks {
+        std::function<u32(const ImageEntry&)> where;
+        std::function<void(ImageEntry&, std::shared_ptr<UploadTicket>)> point;
+        std::function<void(ImageEntry&)> recorded;
+        std::function<void(ImageEntry&)> use; ///< QueueUploadForUse's texture is used next
+    };
+    void SetS7Hooks(S7Hooks hooks) {
+        s7_hooks = std::move(hooks);
+    }
+    /// FEAT-SGT-079 (S7, command thread): records a ticket's upload into `native_cmdbuf`.
+    void RecordTicket(u64 native_cmdbuf, const UploadTicket& ticket);
+    /// FEAT-SGT-079 (S7): uploads left on the recorder by reason, tickets made, their bytes, and
+    /// the recorder's time on them (ns).
+    /// Unchanged: its bytes hash as its last upload's (as today, nothing recorded); tickets_all
+    /// is never reset (against the command thread's settled count).
+    std::array<std::atomic<u64>, 10> s7_left{};
+    std::atomic<u64> s7_tickets{0}, s7_ticket_bytes{0}, s7_snapshot_ns{0}, s7_unchanged{0};
+    std::atomic<u64> s7_tickets_all{0};
     /// FEAT-SGT-079 (S5): called by RecordUploads after each upload it recorded.
     void SetUploadedHook(std::function<void(ImageEntry&)> hook) {
         uploaded_hook = std::move(hook);
@@ -432,6 +483,7 @@ public:
     }
     std::atomic<u64> upload_frame_now{0};
     void QueueUploadForUse(ImageEntry& entry) {
+        if (s7_hooks.use) [[unlikely]] s7_hooks.use(entry); // FEAT-SGT-079 (S7): a use
         if (entry.from_cpu && UploadDue(entry)) {
             QueueUpload(&entry);
         }
@@ -561,6 +613,9 @@ private:
     std::function<u64(VAddr, u64)> memory_clamp;
     std::function<void(ImageEntry&)> upload_hook;
     std::function<void(ImageEntry&)> uploaded_hook; ///< FEAT-SGT-079 (S5)
+    S7Hooks s7_hooks; ///< FEAT-SGT-079 (S7)
+    u32 S7Reason(ImageEntry& entry);
+    bool TakeTicket(ImageEntry& entry, std::vector<std::unique_ptr<Rhi::Buffer>>& staging);
     std::function<UploadSource(const ImageEntry&, Rhi::CommandList&)> upload_source;
     UploadStats upload_stats{};
     struct UploadTally {

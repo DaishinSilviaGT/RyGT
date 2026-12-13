@@ -113,7 +113,7 @@ class ComputePipeline;
 
 /// FEAT-SGT-079: SHADGT_RECORDER_B_DOWNSTREAM's level (0 off, 1-DownstreamTop). The one parse:
 /// every reader takes the level from here, so a new level cannot be half accepted.
-inline constexpr int DownstreamTop = 6;
+inline constexpr int DownstreamTop = 7;
 inline int DownstreamEnvLevel() {
     const char* env = std::getenv("SHADGT_RECORDER_B_DOWNSTREAM");
     return env && env[0] >= '1' && env[0] <= '0' + DownstreamTop ? env[0] - '0' : 0;
@@ -369,6 +369,8 @@ private:
         u64 chunk_first = 0, chunk_last = 0; ///< those jobs' chunk numbers
         /// FEAT-SGT-079 (S6): the device's image count at this list's last init point.
         u64 s6_made_seen = 0;
+        /// FEAT-SGT-079 (S7): the upload tickets this list has a point of.
+        std::vector<std::shared_ptr<Native::UploadTicket>> s7_pointed;
         bool rendering = false;
         RenderState render{};
         DynamicState dynamic{};
@@ -2621,6 +2623,23 @@ private:
     /// RecordPendingImageInit.
     void RecordInits(Stream& s, u32 path, std::vector<u64>* s5_inited);
     void ReportS6();
+    /// FEAT-SGT-079 (SHADGT_RECORDER_B_DOWNSTREAM=7, S7): as S6, and the uploads of textures the
+    /// CPU wrote are decided and recorded by the command thread: a recorder copies the bytes (an
+    /// upload ticket) and leaves a point where it would record the upload, and one before every
+    /// later use while the ticket is open; the command thread settles the ticket at the first
+    /// point it replays (writebacks.cpp).
+    bool S7() const {
+        return DownstreamLevel() >= 7 && S6();
+    }
+    void InstallS7();
+    /// The open tickets of `bound` (and of the textures this thread asked uploads for since) this
+    /// list has no point of yet.
+    void S7Collect(Stream& s, std::span<const Native::ImageEntry* const> bound,
+                   std::vector<std::shared_ptr<Native::UploadTicket>>& out);
+    void S7Point(Stream& s, std::shared_ptr<Native::UploadTicket> ticket, bool taker);
+    /// Points for `bound`'s open tickets before work recorded outside PrepareImages (dispatch).
+    void S7Uses(Stream& s, std::span<const Native::ImageEntry* const> bound);
+    void ReportS7();
     enum S5Kind : u32 {
         S5UploadDone = 1, S5UploadUse, S5InitDone, S5InitUse, S5WbDeferred, S5WbPulled, S5WbCopied, S5Kinds
     };

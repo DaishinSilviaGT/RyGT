@@ -464,6 +464,10 @@ public:
                             u64 size) = 0;
     virtual void CopyBufferToImage(const Buffer* src, const Image* dst,
                                    std::span<const BufferImageCopy> regions) = 0;
+    /// FEAT-SGT-079 (S7): the same, into an image named by its native handle (the command
+    /// thread records uploads of pictures it holds no object of).
+    virtual void CopyBufferToNativeImage(const Buffer* src, u64 image,
+                                         std::span<const BufferImageCopy> regions) = 0;
     virtual void CopyImageToBuffer(const Image* src, const Buffer* dst,
                                    std::span<const BufferImageCopy> regions) = 0;
     virtual void FillBuffer(const Buffer* dst, u64 offset, u64 size, u32 value) = 0;

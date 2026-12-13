@@ -714,6 +714,10 @@ void NativeRenderer::DispatchDirect() {
     }
     if (b.region_writeback) ValidateRegionPlan(*b.region_writeback);
     if (s5_books.load(std::memory_order_relaxed)) [[unlikely]] { // FEAT-SGT-079 (S5): the dispatch's users
+        if (S7()) { // FEAT-SGT-079 (S7): open upload tickets' points first
+            S7Uses(Ctx().stream, b.sampled);
+            S7Uses(Ctx().stream, b.stored);
+        }
         S5Uses(Ctx().stream, b.sampled);
         S5Uses(Ctx().stream, b.stored);
     }
@@ -1175,6 +1179,10 @@ void NativeRenderer::DispatchIndirect(VAddr address, u32 offset, u32 size) {
     }
     if (b.region_writeback) ValidateRegionPlan(*b.region_writeback);
     if (s5_books.load(std::memory_order_relaxed)) [[unlikely]] { // FEAT-SGT-079 (S5): the dispatch's users
+        if (S7()) { // FEAT-SGT-079 (S7): open upload tickets' points first
+            S7Uses(Ctx().stream, b.sampled);
+            S7Uses(Ctx().stream, b.stored);
+        }
         S5Uses(Ctx().stream, b.sampled);
         S5Uses(Ctx().stream, b.stored);
     }
