@@ -764,6 +764,7 @@ void NativeRenderer::BindStagesNow(std::span<const Shader::Info* const> stages,
         auto buffer_binding = plans[i].buffers;
         PhaseClock clock{stats.phase_ns[2]};
         PartClock part{compute ? &stats.dispatch_bind_ns[1] : nullptr}; // DIAG-GT7-004
+        Native::LockTime::LookupClock loop_time{Native::LockTime::LoopBuffers}; // FEAT-SGT-079 (LOCKTIME)
         BindBuffers(*stage, regs, compute, buffer_binding, b);
     }
     for (u32 i = 0; i < stages.size(); ++i) {
@@ -771,6 +772,7 @@ void NativeRenderer::BindStagesNow(std::span<const Shader::Info* const> stages,
             auto texture_binding = plans[i].textures;
             PhaseClock clock{stats.phase_ns[3]};
             PartClock part{compute ? &stats.dispatch_bind_ns[2] : nullptr}; // DIAG-GT7-004
+            Native::LockTime::LookupClock loop_time{Native::LockTime::LoopTextures}; // FEAT-SGT-079 (LOCKTIME)
             BindTextures(*stage, regs, texture_binding, b);
         }
     }

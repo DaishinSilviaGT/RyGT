@@ -125,8 +125,8 @@ bool NativeRenderer::SeqTraced(const Native::ImageEntry* entry) const {
 }
 
 void NativeRenderer::SeqBind(const Native::ImageEntry& entry, const AmdGpu::Image& tsharp,
-                             bool storage, u64 program) {
-    if (!storage && !entry.from_cpu && OneOffTrackOn()) {
+                             bool storage, u64 program, bool stamp_sampled) {
+    if (stamp_sampled && !storage && !entry.from_cpu && OneOffTrackOn()) {
         // DIAG-GT7-008, PERF-GT7-023: a picture the GPU drew, sampled.
         const_cast<Native::ImageEntry&>(entry).sampled_frame.store(frame,
                                                                    std::memory_order_relaxed);
@@ -360,6 +360,7 @@ void NativeRenderer::ProbeWatchedPictures() {
 }
 
 void NativeRenderer::EvictImages() {
+    HitReaderCheck(); // FEAT-SGT-079 (HITS): reads the last-use stamps
     TurnStop turn_stop{*this, 6}; // FEAT-SGT-079: before any lock
     DrainBinder(); // FEAT-SGT-022: no set the binder keeps names a view dropped here
     ReleaseFeedbackHold(Ctx().stream); // PERF-SGT-448: no held picture is dropped

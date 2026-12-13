@@ -1428,6 +1428,34 @@ private:
     std::optional<std::pair<vk::Buffer, u64>> GuestBuffer(VAddr address, u64 size, bool write,
                                                           bool mirror = false,
                                                           bool copy_small = false);
+    /// FEAT-SGT-079 (HITS, SHADGT_RECORDER_B_HITS=1, test; off by default): a lookup hit writes
+    /// nothing shared. Inside a hit run (a stage's buffer or texture binds, a draw's vertex
+    /// lookups) the stamps a hit made in place (a picture's last use and sampled frame, a
+    /// mirror's used frame, the compute texture counts) go to this thread's records instead, and
+    /// are applied before any work that is not a hit (a miss, a lookup with work, anything that
+    /// can begin a list, make, drop or evict) and when the run ends: whatever reads them (eviction,
+    /// mirror retirement, the one-off checks) sees what it sees today. See HitApply.
+    static bool HitsOn();
+    /// Whether this thread is in a hit run (records instead of stamps).
+    static bool HitRunOpen();
+    void HitStampTexture(Native::ImageEntry& entry, bool sampled);
+    void HitStampMirror(Mirror& mirror);
+    void HitCountCompute(u32 bindings);
+    /// Applies this thread's records (no-op when there are none).
+    void HitApply();
+    /// A shared write a hit still makes in place (kind: HitShared*), counted in a run.
+    static void HitShared(u32 kind);
+    /// A reader of the stamps: none of this thread's records may be waiting (counted).
+    static void HitReaderCheck();
+    struct HitRun {
+        NativeRenderer& n;
+        bool open = false;
+        explicit HitRun(NativeRenderer& renderer);
+        ~HitRun();
+        HitRun(const HitRun&) = delete;
+        HitRun& operator=(const HitRun&) = delete;
+    };
+    void ReportHits();
 
     /// OPT-013: the targets the previous draw resolved, by the registers that name them, while
     /// the registry made or dropped no picture and no memory was unmapped. Clears, rewrites,
@@ -1651,8 +1679,9 @@ private:
                    bool memo, u64 program);
     /// DIAG-208 (diagnosis): whether the work on this picture is logged in this frame.
     bool SeqTraced(const Native::ImageEntry* entry) const;
+    /// stamp_sampled = false (FEAT-SGT-079, HITS): the sampled frame is recorded by the caller.
     void SeqBind(const Native::ImageEntry& entry, const AmdGpu::Image& tsharp, bool storage,
-                 u64 program);
+                 u64 program, bool stamp_sampled = true);
     struct Probe {
         std::unique_ptr<Native::Rhi::Buffer> buffer;
         u64 tick;

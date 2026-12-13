@@ -1606,6 +1606,7 @@ static void ReportLockTime() {
     static Clock::time_point since;
     static u64 since_ticks = 0, since_frames = 0, since_jobs_overlap = 0, since_wait_overlap = 0;
     static std::array<std::array<u64, N>, L::kSlots> seen{};
+    static std::array<std::array<u64, 3 * L::Lookups>, L::kSlots> seen_look{}; // count, ticks, sampled
     static std::array<u64, 3 * L::Kinds + L::Kinds * L::Kinds> seen_shared{};
     static double read_ns = 0, op_ns = 0;
     const auto now = Clock::now();
@@ -1759,6 +1760,50 @@ static void ReportLockTime() {
                     ms(at(31)), ms(wait_all > behind_known ? wait_all - behind_known : 0), double(at(50)) / per, double(at(48)) / per, double(at(49)) / per,
                     double(at(54)) / per, cpu_ms,
                     wall_ms, counting_ms);
+        // FEAT-SGT-079: the stage lookups by how they were answered: a frame's count and its
+        // estimated ms (the sampled one in 16's mean time times the count; inclusive).
+        std::array<u64, 3 * L::Lookups> look_now{};
+        for (u32 k = 0; k < L::Lookups; ++k) {
+            look_now[k] = L::g_slots[i].look[k].load(std::memory_order_relaxed);
+            look_now[L::Lookups + k] = L::g_slots[i].look_ticks[k].load(std::memory_order_relaxed);
+            look_now[2 * L::Lookups + k] = L::g_slots[i].look_sampled[k].load(std::memory_order_relaxed);
+        }
+        std::string looks;
+        static constexpr std::array<const char*, L::Lookups> look_names{
+            "buffer memo hit", "buffer not memo-eligible", "buffer memo no entry", "buffer memo stale",
+            "GuestBuffer memo fresh", "GuestBuffer memo stale", "GuestBuffer no memo", "texture empty",
+            "texture not memo-eligible", "texture memo miss", "texture hit quiet", "texture hit with work",
+            "BindBuffers calls", "BindTextures calls", "buffer route memo hit",
+            "GuestBuffer from shader buffers", "buffer outcome page table",
+            "buffer outcome imported view", "buffer outcome GuestBuffer",
+            "| no entry bound by: GuestBuffer copying", "GuestBuffer mirror", "GuestBuffer other",
+            "imported view", "page table", "nothing", "| no entry seen before: this frame",
+            "last frame this thread", "last frame another", "two or more frames ago", "never",
+            "| no entry in per-frame or listed memory", "| route memo: stale generations or cut",
+            "stale copy or menus", "stored", "not stored", "stored over a current one",
+            "| view memo stored over a current one", "| route hits run the whole way (check)",
+            "view memo current but small", "| seen moving: buffer generation", "unmap generation",
+            "imported-view epoch", "per-frame end"};
+        u64 looked = 0;
+        for (u32 k = 0; k < L::Lookups; ++k) {
+            const u64 n = look_now[k] - seen_look[i][k];
+            const u64 ticks = look_now[L::Lookups + k] - seen_look[i][L::Lookups + k];
+            const u64 sampled = look_now[2 * L::Lookups + k] - seen_look[i][2 * L::Lookups + k];
+            looked += n;
+            if (k < L::kTimedLookups) {
+                looks += fmt::format("{}{} {:.1f} ({:.3f} ms)", k ? "; " : "", look_names[k], double(n) / per,
+                                     sampled ? ms(u64(double(ticks) * double(n) / double(sampled))) : 0.0);
+            } else {
+                looks += fmt::format("; {} {:.1f}", look_names[k], double(n) / per);
+            }
+        }
+        seen_look[i] = look_now;
+        if (looked != 0) {
+            LOG_WARNING(Render_Vulkan, "FEAT-SGT-079 lookups, {} {} slot {} (a frame; ms inclusive, one in 16 "
+                        "timed): {}",
+                        kinds[kind < L::Kinds ? kind : 0],
+                        owner == 0xff ? std::string{} : fmt::format("owner {}", owner), i, looks);
+        }
     }
     const auto cur_shared = flat_shared();
     std::array<u64, 3 * L::Kinds + L::Kinds * L::Kinds> ds{};
@@ -1788,6 +1833,100 @@ static void ReportLockTime() {
     since_frames = frames_now;
     since_jobs_overlap = jobs_overlap;
     since_wait_overlap = wait_overlap;
+}
+
+// FEAT-SGT-079 (BUFMEMO, SHADGT_BUFFER_MEMO_ROUTE; the route memo is in BindBuffers).
+int BufferRouteMode();
+extern std::atomic<bool> g_buffer_route_arm;
+extern std::atomic<u64> g_buffer_route_checked, g_buffer_route_differs;
+namespace {
+std::mutex g_buffer_route_threads_mutex;
+std::vector<u64> g_buffer_route_threads; ///< handles of the threads that looked the memo up (mode 2)
+} // namespace
+
+void BufferRouteThread() {
+#ifdef _WIN32
+    const HANDLE handle = OpenThread(THREAD_QUERY_LIMITED_INFORMATION, FALSE, GetCurrentThreadId());
+    if (!handle) return;
+    std::scoped_lock lock{g_buffer_route_threads_mutex};
+    g_buffer_route_threads.push_back(reinterpret_cast<u64>(handle));
+#endif
+}
+
+// Once a frame (the thread that counts it, under `mutex`). Mode 2: the arm for the next frame, by
+// the clock (even 10 s windows on); a frame counts for the arm it ran in, the first two of an arm
+// left out. Recorder cycles are those of every thread that looked the memo up (any number).
+// Every 10 s, for either mode: each arm's frames, frame ms mean and median and recorder Mcycles a
+// frame, and the check (must be 0).
+static void BufferRouteFrame() {
+    const int mode = BufferRouteMode();
+    if (mode == 0) [[likely]] {
+        return;
+    }
+    using Clock = std::chrono::steady_clock;
+    struct Arm {
+        std::vector<double> ms;
+        u64 cycles = 0;
+    };
+    static std::array<Arm, 2> arms;
+    static Clock::time_point last{}, since{};
+    static u64 last_cycles = 0;
+    static int settled = 0;
+    static bool ran_on = true; // the arm the frame that ends now ran in
+    const auto now = Clock::now();
+    u64 cycles = 0;
+#ifdef _WIN32
+    {
+        std::scoped_lock lock{g_buffer_route_threads_mutex};
+        for (const u64 handle : g_buffer_route_threads) {
+            ULONG64 c = 0;
+            if (QueryThreadCycleTime(reinterpret_cast<HANDLE>(handle), &c)) cycles += c;
+        }
+    }
+#endif
+    if (last != Clock::time_point{}) {
+        if (settled >= 2) {
+            arms[ran_on].ms.push_back(std::chrono::duration<double, std::milli>(now - last).count());
+            arms[ran_on].cycles += cycles >= last_cycles ? cycles - last_cycles : 0;
+        }
+    } else {
+        since = now;
+    }
+    const bool on = mode == 1 ||
+        std::chrono::duration_cast<std::chrono::seconds>(now.time_since_epoch()).count() / 10 % 2 == 0;
+    settled = on == ran_on ? std::min(settled + 1, 2) : 0;
+    ran_on = on;
+    g_buffer_route_arm.store(on, std::memory_order_relaxed);
+    last = now;
+    last_cycles = cycles;
+    // Mode 2: on each change of window (one arm a line); mode 1: every 10 s.
+    static u64 last_window = 0;
+    const u64 window = u64(std::chrono::duration_cast<std::chrono::seconds>(now.time_since_epoch()).count() / 10);
+    if (mode == 2 ? (last_window == 0 || window == last_window) : now - since < std::chrono::seconds{10}) {
+        if (last_window == 0) last_window = window;
+        return;
+    }
+    last_window = window;
+    since = now;
+    std::string text;
+    for (int a = 1; a >= 0; --a) {
+        auto& ms = arms[a].ms;
+        if (ms.empty()) continue;
+        double total = 0;
+        for (const double v : ms) total += v;
+        std::ranges::sort(ms);
+        text += fmt::format("; arm {}: {} frames, ms a frame mean {:.3f} median {:.3f}, recorder Mcycles "
+                            "a frame {:.2f}",
+                            a ? "on" : "off", ms.size(), total / double(ms.size()), ms[ms.size() / 2],
+                            double(arms[a].cycles) / 1e6 / double(ms.size()));
+        ms.clear();
+        arms[a].cycles = 0;
+    }
+    LOG_WARNING(Render_Vulkan,
+                "FEAT-SGT-079 (BUFMEMO) route memo (10 s, SHADGT_BUFFER_MEMO_ROUTE={}, now {}){}; check: "
+                "hits run the whole way {}, differing {} (must be 0)",
+                mode, on ? "on" : "off", text, g_buffer_route_checked.exchange(0),
+                g_buffer_route_differs.exchange(0));
 }
 
 std::optional<NativeRenderer::Display> NativeRenderer::FindDisplay(const VideoCore::ImageInfo& info,
@@ -1853,6 +1992,11 @@ std::optional<NativeRenderer::Display> NativeRenderer::FindDisplay(const VideoCo
     if (Native::LockTime::On()) { // FEAT-SGT-079 (LOCKTIME)
         Native::LockTime::NoteFrame();
         ReportLockTime();
+    }
+    BufferRouteFrame(); // FEAT-SGT-079 (BUFMEMO)
+    if (HitsOn()) { // FEAT-SGT-079 (HITS): reads the last-use stamps below; the 10 s line
+        HitReaderCheck();
+        ReportHits();
     }
     BufferOrderFrame(); // PERF-SGT-120
     TrimIdleChunks();

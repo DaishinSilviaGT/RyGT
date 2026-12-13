@@ -78,6 +78,60 @@ enum Phase : std::uint8_t {
     PhaseNone = 0xff ///< the draw or dispatch total: its own time counts as "other"
 };
 
+/// The stage lookups by how they were answered (SHADGT_RECORDER_B_LOCKTIME=1; FEAT-SGT-079 lookups
+/// split). Timed ones (one in 16, inclusive of what they call) and counted-only outcomes.
+enum Lookup : std::uint8_t {
+    BufMemoHit,    ///< a shader buffer answered by the recorder's bind memo (PERF-SGT-457)
+    BufNotEligible,///< not memo-eligible (written, special program, unbounded, ...): full path
+    BufNoEntry,    ///< eligible, no entry for it: full path
+    BufStale,      ///< an entry, but its generations, cut or size no longer hold: full path
+    GuestFresh,    ///< GuestBuffer answered by the context's memo (OPT-003 / PERF-SGT-120)
+    GuestStale,    ///< GuestBuffer: the memo had the range, but stale or dirty: full lookup
+    GuestLookup,   ///< GuestBuffer: no memo entry for the range: full lookup
+    TexNull,       ///< an empty T# bound empty, no lookup
+    TexNoMemo,     ///< not memo-eligible (more than 4 bindings, ...): registry lookup
+    TexMiss,       ///< memo slot holds another T# or its generation moved: registry lookup
+    TexQuiet,      ///< memo hit, nothing pending on the picture: no picture work
+    TexHitBusy,    ///< memo hit, picture work checked or done (rewrite, sources, uploads, twin)
+    LoopBuffers,   ///< one BindBuffers call (a stage's buffers)
+    LoopTextures,  ///< one BindTextures call (a stage's textures and samplers)
+    BufRouteHit,   ///< answered by the route memo (SHADGT_BUFFER_MEMO_ROUTE): GuestBuffer still asked
+    BufGuestCall,  ///< a shader buffer's GuestBuffer call (in the buffer lookups' time, both ways)
+    BufDirect,     ///< outcome (counted only): read in place through the page table (D3)
+    BufView,       ///< outcome: an imported view (read in place)
+    BufGuest,      ///< outcome: GuestBuffer (region, mirror or in place)
+    /// FEAT-SGT-079 (BUFMEMO): the no-entry lookups by how the full path bound them ...
+    NoEntryCopy,   ///< GuestBuffer copying a small buffer (PERF-SGT-462)
+    NoEntryMirror, ///< GuestBuffer for a mirrored read
+    NoEntryGuest,  ///< GuestBuffer otherwise (a region, in place, a snapshot)
+    NoEntryView,   ///< an imported view (stored: a first use, or its entry was replaced)
+    NoEntryDirect, ///< the page table (D3)
+    NoEntryNone,   ///< nothing bound through those (empty, failed)
+    /// ... whether the same address and key were looked up before (any recorder), ...
+    RepeatSameFrame, ///< earlier this frame
+    RepeatLastSelf,  ///< last frame, by this thread
+    RepeatLastOther, ///< last frame, by another thread
+    RepeatOlder,     ///< two or more frames ago
+    RepeatNever,     ///< not seen (or its shadow slot was taken)
+    NoEntryPerFrame, ///< ... and those in GT7's per-frame memory or a listed in-place range
+    /// The route memo's misses and stores (SHADGT_BUFFER_MEMO_ROUTE).
+    RouteStaleEpoch, ///< an entry, but the generations or the cut moved
+    RouteStaleCopy,  ///< an entry, but the small-copy decision or the menus' limit changed
+    RouteStored,     ///< a route remembered
+    RouteNoStore,    ///< GuestBuffer-bound but not remembered (a mirror was asked for, ...)
+    RouteEvictLive,  ///< a route remembered over another current one
+    ViewEvictLive,   ///< an imported-view entry stored over another current one
+    RouteChecked,    ///< a route hit run the whole way instead, to compare (its own kind, not "no entry")
+    ViewStaleSmall,  ///< an imported-view entry current but at or under the small-copy limit
+    /// What the memos are validated by, seen moving by this thread between its eligible lookups.
+    MovedBufferGeneration, ///< regions or mirrors made, merged or dropped, pages marked (OPT-003)
+    MovedUnmapGeneration,  ///< unmaps and new mappings
+    MovedViewEpoch,        ///< imported views made or dropped
+    MovedCut,              ///< the end of GT7's per-frame memory
+    Lookups
+};
+inline constexpr std::uint32_t kTimedLookups = BufDirect;
+
 inline std::uint64_t Ticks() {
     return __rdtsc();
 }
@@ -100,6 +154,9 @@ struct alignas(64) Slot {
     std::atomic<std::uint64_t> runs{0}; ///< recorders: runs ended (leave or end items, the turn handed over)
     /// The sequencer: time in ReplayMerged waiting for a list or a mark of an owner (in busy).
     std::atomic<std::uint64_t> seq_follow{0};
+    /// Stage lookups (see Lookup): counts, and the ticks and number of the sampled ones.
+    std::array<std::atomic<std::uint64_t>, Lookups> look{};
+    std::array<std::atomic<std::uint64_t>, Lookups> look_ticks{}, look_sampled{};
 };
 
 /// Threads with no slot (game threads changing mappings, the rest): shared totals by kind.
@@ -139,6 +196,7 @@ struct ThreadState {
     std::uint64_t phase_last = 0;
     std::array<std::uint8_t, 32> phase_stack{};
     std::uint32_t phase_depth = 0;
+    std::array<std::uint32_t, 32> look_seq{}; ///< one lookup in 16 is timed, by its first kind
 };
 inline thread_local ThreadState t_state;
 
@@ -415,6 +473,70 @@ struct FollowClock {
 /// A recorder ended a run (its leave or end item): the turn goes to the other owner.
 inline void NoteRun() {
     if (On() && t_state.slot) Add(t_state.slot->runs, 1);
+}
+
+/// A stage lookup, counted by the kind it ends as (Set), one in 16 timed (inclusive).
+class LookupClock {
+public:
+    explicit LookupClock(Lookup kind_) {
+        if (!On()) return;
+        slot = t_state.slot;
+        if (!slot) return;
+        kind = kind_;
+        if ((++t_state.look_seq[kind_ & 31] & 15) == 0) start = Ticks();
+    }
+    void Set(Lookup kind_) {
+        kind = kind_;
+    }
+    ~LookupClock() {
+        if (!slot) return;
+        Add(slot->look[kind], 1);
+        if (start != 0) {
+            Add(slot->look_ticks[kind], Ticks() - start);
+            Add(slot->look_sampled[kind], 1);
+            Add(slot->clock_reads, 2);
+        }
+    }
+    LookupClock(const LookupClock&) = delete;
+    LookupClock& operator=(const LookupClock&) = delete;
+
+private:
+    Slot* slot = nullptr;
+    Lookup kind = Lookups;
+    std::uint64_t start = 0;
+};
+
+/// An outcome, counted only.
+inline void NoteLookup(Lookup kind) {
+    if (On() && t_state.slot) Add(t_state.slot->look[kind], 1);
+}
+
+/// FEAT-SGT-079 (BUFMEMO): the memo-eligible shader-buffer lookups by address and key, with the
+/// frame and the slot that last looked one up (any recorder; one slot a hash, a newer one takes
+/// it). Counting only: made at the first use with the switch on.
+struct alignas(16) SeenEntry {
+    std::atomic<std::uint64_t> tag{0};
+    std::atomic<std::uint64_t> at{0}; ///< frame << 8 | slot
+};
+inline constexpr std::size_t kSeen = std::size_t{1} << 16;
+/// Notes the lookup; with `classify`, says when the same one was looked up before.
+inline Lookup NoteSeen(std::uint64_t tag, std::uint64_t frame, bool classify) {
+    static SeenEntry* const seen = new SeenEntry[kSeen];
+    ThreadState& s = t_state;
+    if (!s.slot) return RepeatNever;
+    const std::uint64_t me = std::uint64_t(s.slot - g_slots.data());
+    SeenEntry& e = seen[(tag * 0x9E3779B97F4A7C15ull) >> 48];
+    Lookup kind = RepeatNever;
+    if (classify && e.tag.load(std::memory_order_relaxed) == tag) {
+        const std::uint64_t at = e.at.load(std::memory_order_relaxed);
+        const std::uint64_t then = at >> 8;
+        kind = then == frame       ? RepeatSameFrame
+               : then + 1 == frame ? ((at & 0xff) == me ? RepeatLastSelf : RepeatLastOther)
+                                   : RepeatOlder;
+    }
+    e.tag.store(tag, std::memory_order_relaxed);
+    e.at.store(frame << 8 | me, std::memory_order_relaxed);
+    return kind;
 }
 
 inline void NoteFrame() {

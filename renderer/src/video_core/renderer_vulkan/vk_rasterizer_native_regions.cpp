@@ -465,6 +465,7 @@ void NativeRenderer::SortRegionWrites() {
     if (!has_pending_region_writes.exchange(false, std::memory_order_acq_rel)) {
         return;
     }
+    HitReaderCheck(); // FEAT-SGT-079 (HITS): may drop mirrors a record names
     // FEAT-SGT-079: asked only before a mirror is dropped here (no lock held there); marking
     // pages dirty does not ask. Stack retirements ask in DropMirrors.
     std::optional<TurnStop> turn_stop;
@@ -1047,6 +1048,7 @@ bool NativeRenderer::RefreshMirror(Mirror& mirror) {
 }
 
 void NativeRenderer::MakePendingMirrors() {
+    HitReaderCheck(); // FEAT-SGT-079 (HITS): reads the mirrors' used frames
     Native::OrderedTiming::Scope ordered_timing{Native::OrderedTiming::MakePendingMirrors}; // DIAG-SGT-023
     {
         std::scoped_lock lock{mirror_queue_mutex};
@@ -1432,6 +1434,7 @@ void NativeRenderer::MakePendingMirrors() {
 }
 
 void NativeRenderer::DropMirrors(VAddr address, u64 size, u32 diagnostic_reason) {
+    HitReaderCheck(); // FEAT-SGT-079 (HITS): frees mirrors a record may name
     Native::OrderedTiming::Scope ordered_timing{Native::OrderedTiming::DropMirrors}; // DIAG-SGT-023
     // FEAT-SGT-079: in a work (the other recorder cannot change the maps then) asked only when a
     // mirror is over the range; the loop below looks again once it is granted. Outside a work

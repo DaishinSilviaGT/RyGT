@@ -240,9 +240,14 @@ std::optional<std::pair<vk::Buffer, u64>> NativeRenderer::GuestBuffer(VAddr addr
     if (size == 0) {
         return std::nullopt;
     }
+    Native::LockTime::LookupClock lookup_time{Native::LockTime::GuestLookup}; // FEAT-SGT-079 (LOCKTIME)
+    // FEAT-SGT-079 (HITS): a call outside a stage's run (indices, indirect arguments, fills and
+    // copies) is a run of its own, applied as it returns.
+    HitRun call_run{*this};
     ChunkGateBind(address, size); // FEAT-SGT-079
     MapReadStructure(address, address + size); // FEAT-SGT-079 (SHADGT_RECORDER_B_MAP=1)
     if (write) {
+        HitApply(); // FEAT-SGT-079 (HITS): a written range is not a hit (its books below)
         SnapshotLease::MarkUnsafe(address, size, 16);
         NoteGpuWrite(frame, address, size); // PERF-SGT-247
     }
@@ -313,11 +318,18 @@ std::optional<std::pair<vk::Buffer, u64>> NativeRenderer::GuestBuffer(VAddr addr
             memo.log_seq = buffer_log.Seq();
         }
     }
+    if (memo.Matches(address, size, flags)) lookup_time.Set(Native::LockTime::GuestStale); // FEAT-SGT-079 (LOCKTIME)
     if (memo.generation == buffer_generation && memo.Matches(address, size, flags)) {
         Region* const memo_r = memo.RegionOf(); // PERF-SGT-018
         Mirror* const memo_m = memo.MirrorOf();
         if (memo_r || memo_m) {
-            SortRegionWrites(); // CPU writes since: pages to copy in (may drop a mirror)
+            // FEAT-SGT-079 (HITS): with nothing pending its test is a read; with CPU writes to
+            // sort the records go first (it may drop a mirror) and it runs as before.
+            if (!HitRunOpen() || has_pending_region_writes.load(std::memory_order_acquire)) {
+                if (HitRunOpen()) HitShared(3); // a hit that met CPU writes to sort
+                HitApply();
+                SortRegionWrites(); // CPU writes since: pages to copy in (may drop a mirror)
+            }
         }
         const bool mirror_allowed = memo.generation == buffer_generation &&
             (!memo_m || MirrorOutsideCpuStacks(memo_m->begin, memo_m->end));
@@ -327,11 +339,16 @@ std::optional<std::pair<vk::Buffer, u64>> NativeRenderer::GuestBuffer(VAddr addr
             (!memo_r || !memo_r->flush_current_any.Any()) && // PERF-GT7-262: held marks there go
             (!memo_m || !memo_m->dirty_any.Any());
         if (fresh) {
+            lookup_time.Set(Native::LockTime::GuestFresh);
             if (memo_r) {
                 NATIVE_DIAGNOSTIC(++stats.region_binds);
             } else if (memo_m) {
                 NATIVE_DIAGNOSTIC(++stats.mirror_binds);
-                memo_m->used_frame = frame;
+                if (HitRunOpen()) {
+                    HitStampMirror(*memo_m); // FEAT-SGT-079 (HITS): applied before any other work
+                } else {
+                    memo_m->used_frame = frame;
+                }
             }
             Ctx().last_bound = memo.BoundAs();
             Ctx().last_mirror = memo_m; // OPT-004
@@ -354,6 +371,7 @@ std::optional<std::pair<vk::Buffer, u64>> NativeRenderer::GuestBuffer(VAddr addr
             return std::pair{memo.buffer, memo.Offset()};
         }
     }
+    HitApply(); // FEAT-SGT-079 (HITS): the full lookup is not a hit
     Ctx().memo_kind = MemoKind::None;
     Ctx().memo_region = nullptr;
     Ctx().memo_mirror = nullptr;

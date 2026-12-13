@@ -1560,6 +1560,7 @@ CmdBuf NativeRenderer::CmdOf(Native::Rhi::CommandList& list) const {
 }
 
 NativeRenderer::Stream& NativeRenderer::Begin() {
+    HitReaderCheck(); // FEAT-SGT-079 (HITS): may make and retire mirrors (reads their stamps)
     CtxCheck(1);
     Native::OrderedTiming::Scope ordered_timing{Native::OrderedTiming::Begin}; // DIAG-SGT-023
     // DLSS-GT7-001: work other than a HUD draw of the open batch runs after the batch.

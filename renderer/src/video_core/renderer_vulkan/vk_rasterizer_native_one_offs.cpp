@@ -462,6 +462,7 @@ void NativeRenderer::CheckRaceMissing() {
 #endif // SHADGT_DIAGNOSTICS
 
 void NativeRenderer::CheckOneOffs() {
+    HitReaderCheck(); // FEAT-SGT-079 (HITS): reads the sampled frames
     if (!OneOffTrackOn() || one_off_watch.empty()) {
         return;
     }
