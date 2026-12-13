@@ -175,7 +175,7 @@ bool NativeRenderer::DownstreamWanted() {
                           : SnapshotLease::Requested()             ? "snapshot leases off"
                                                                    : nullptr;
         if (why) {
-            LOG_WARNING(Render_Vulkan, "FEAT-SGT-079: SHADGT_RECORDER_B_DOWNSTREAM (1-14) is off: it needs {}", why);
+            LOG_WARNING(Render_Vulkan, "FEAT-SGT-079: SHADGT_RECORDER_B_DOWNSTREAM (1-15) is off: it needs {}", why);
             return false;
         }
         LOG_WARNING(Render_Vulkan, "FEAT-SGT-079: downstream ordering (test): each recorder records into and "
@@ -212,7 +212,7 @@ bool NativeRenderer::Downstream() const {
         return true;
     }
     static const bool logged = [] {
-        LOG_WARNING(Render_Vulkan, "FEAT-SGT-079: SHADGT_RECORDER_B_DOWNSTREAM (1-14) is off: SHADGT_RECORDER_B_QUEUE=1 "
+        LOG_WARNING(Render_Vulkan, "FEAT-SGT-079: SHADGT_RECORDER_B_DOWNSTREAM (1-15) is off: SHADGT_RECORDER_B_QUEUE=1 "
                                    "is not in force");
         return true;
     }();
@@ -479,6 +479,7 @@ void NativeRenderer::ReportRequests() {
                 take(f.ct_stamp_ns) / 1000, take(f.req_parked), take(f.req_parked_max_ns) / 1000, in_queue);
     if (S13()) ReportS13(); // FEAT-SGT-079 (S13): the other region readers read the view
     if (S14()) ReportS14(); // FEAT-SGT-079 (S14): the writers plan from it too
+    if (S15()) ReportS15(); // FEAT-SGT-079 (S15): makes carry out that plan
     if (S12()) ReportS12(); // FEAT-SGT-079 (S12): regions taken out kept until freed by stamp
     if (S11()) ReportS11(); // FEAT-SGT-079 (S11): recorders read the region map's view
     if (S10()) ReportS10(); // FEAT-SGT-079 (S10): region map intents

@@ -337,6 +337,7 @@ u32 NativeRenderer::DropRegionsOver(VAddr address, u64 size, u32 mirror_reason) 
     // GPU is done with them), and the mirrors over it. With `mutex` held. Returns how many.
     TurnStop turn_stop{*this, 3}; // FEAT-SGT-079: before any lock
     S10EmitScope s10_emit{*this}; // FEAT-SGT-079 (S10): its intent, once the locks are released
+    if (region_execute) S15Start(s15_scan_drops ? S15ScanDrop : S15Drop, nullptr); // FEAT-SGT-079 (S15)
     u32 dropped = 0;
     std::vector<std::pair<VAddr, VAddr>> map_dropped; // FEAT-SGT-079 (SHADGT_RECORDER_B_MAP=1)
     const bool retire = S12(); // FEAT-SGT-079 (S12): dropped regions stay whole until freed

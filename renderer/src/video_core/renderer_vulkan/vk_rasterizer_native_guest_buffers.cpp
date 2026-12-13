@@ -75,6 +75,7 @@ void NativeRenderer::DropDuePerFrameRegions() {
         return;
     }
     per_frame_drop_due = false;
+    if (region_execute) S15Start(S15Scan, nullptr); // FEAT-SGT-079 (S15): a scan due, by thread
     const VAddr begin = PerFrameListed().first;
     const VAddr end = PerFrameEnd();
     // At most 32 drops a session (past that the regions stay, as before), one in 120 frames at
@@ -92,6 +93,7 @@ void NativeRenderer::DropDuePerFrameRegions() {
             LOG_WARNING(Render_Vulkan, "FIX-GT7-122: a region in GT7's per-frame memory came back "
                                        "within 120 frames of a drop; left until then");
         }
+        if (region_execute) S15Note(S15Scan, S15Limit); // FEAT-SGT-079 (S15)
         return;
     }
     // FEAT-SGT-079: before any lock and the region scan; not when the limit above refuses.
@@ -116,14 +118,17 @@ void NativeRenderer::DropDuePerFrameRegions() {
         }
     }
     if (inside.empty()) {
+        if (region_execute) S15Note(S15Scan, S15Nothing); // FEAT-SGT-079 (S15)
         return;
     }
     ++drops;
     per_frame_drop_frame = frame;
     u32 dropped = 0;
+    s15_scan_drops = region_execute; // FEAT-SGT-079 (S15): counted as the scan's drops
     for (const auto& [from, to] : inside) {
         dropped += DropRegionsOver(from, to - from); // the region and the mirrors over it
     }
+    s15_scan_drops = false;
     ++buffer_generation;      // OPT-003
     ++buffer_hard_generation; // PERF-GT7-047
     LOG_WARNING(Render_Vulkan,

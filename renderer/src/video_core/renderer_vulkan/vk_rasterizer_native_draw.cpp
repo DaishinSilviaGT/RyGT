@@ -2125,6 +2125,8 @@ void NativeRenderer::RecordDraw(bool is_indexed, u32 index_offset, const Indirec
         if (b.failed) return;
         PrepareImages();
     }
+    // FEAT-SGT-079 (S15): a recorder in a job skips the work (counted) instead of stopping.
+    if (b.region_writeback && region_execute && S15PlanRefused(*b.region_writeback)) return;
     const bool sampled_depth = targets.depth &&
         std::ranges::find(b.sampled, targets.depth) != b.sampled.end();
     const auto& db_feedback = targets.state.depth_stencil_attachment;

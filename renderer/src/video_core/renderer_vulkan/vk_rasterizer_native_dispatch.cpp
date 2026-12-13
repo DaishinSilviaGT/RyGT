@@ -715,6 +715,8 @@ void NativeRenderer::DispatchDirect() {
         ReadFillShader(pipeline->GetStage(Shader::SwStage::Compute), b);
         PrepareImages();
     }
+    // FEAT-SGT-079 (S15): a recorder in a job skips the work (counted) instead of stopping.
+    if (b.region_writeback && region_execute && S15PlanRefused(*b.region_writeback)) return;
     if (b.region_writeback) ValidateRegionPlan(*b.region_writeback);
     if (s5_books.load(std::memory_order_relaxed)) [[unlikely]] { // FEAT-SGT-079 (S5): the dispatch's users
         if (S7()) { // FEAT-SGT-079 (S7): open upload tickets' points first
@@ -1180,6 +1182,8 @@ void NativeRenderer::DispatchIndirect(VAddr address, u32 offset, u32 size) {
         if (b.failed) return;
         PrepareImages();
     }
+    // FEAT-SGT-079 (S15): a recorder in a job skips the work (counted) instead of stopping.
+    if (b.region_writeback && region_execute && S15PlanRefused(*b.region_writeback)) return;
     if (b.region_writeback) ValidateRegionPlan(*b.region_writeback);
     if (s5_books.load(std::memory_order_relaxed)) [[unlikely]] { // FEAT-SGT-079 (S5): the dispatch's users
         if (S7()) { // FEAT-SGT-079 (S7): open upload tickets' points first

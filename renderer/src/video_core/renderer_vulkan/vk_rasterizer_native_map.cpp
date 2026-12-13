@@ -321,6 +321,9 @@ struct NativeRenderer::MapBooks {
     std::array<Counter, 3> s14_plans{}, s14_plan_differs{};
     std::array<Counter, 4> s14_skips{}; ///< outside a job, view off, filtered, not sampled
     Counter s14_kept_pages{}, s14_no_region{}, s14_ns{}, s14_file_ns{};
+    // FEAT-SGT-079 (S15): per writer kind (NativeRenderer::S15Kind) and count (S15Count).
+    std::array<std::array<Counter, NativeRenderer::S15Counts>, NativeRenderer::S15Kinds> s15{};
+    Counter s15_plans_refused{}, s15_ns{};
     std::atomic<u64> s12_kept_count{}; ///< s12_kept's size, read with no lock (S14)
     // FEAT-SGT-079 (S12): regions taken out, kept whole by the intent (seq) that took them out
     // until the sequencer applied it and every job below its job is recorded (under s12_mutex,
@@ -1751,7 +1754,7 @@ bool NativeRenderer::S14ViewExtents(S14Extents& out, u8 writer) {
     }
     out.clear();
     out.reserve(v.begins.size());
-    for (size_t i = 0; i < v.begins.size(); ++i) out.push_back({v.begins[i], {v.begins[i], v.ends[i]}});
+    for (size_t i = 0; i < v.begins.size(); ++i) out.push_back({v.begins[i], {v.begins[i], v.ends[i], v.ptrs[i]}});
     MapBooks::Add(b.s14_plans[writer]);
     return true;
 }
@@ -1831,7 +1834,103 @@ void NativeRenderer::ReportS14() {
              B::Take(b.s14_ns) / 1000, B::Take(b.s14_file_ns) / 1000);
 }
 
-void NativeRenderer::S11Build(u64 job) {    const auto from = std::chrono::steady_clock::now();
+// FEAT-SGT-079 (S15): each writer kind counted where it runs: a recorder in a job, a recorder
+// outside one, the mapping thread (unmap), any other thread (the sequencer has no writer).
+bool NativeRenderer::S15Start(u8 kind, S14Extents* out) {
+    S15Note(kind, S15Called);
+    const bool in_job = t_ctx && !MapPipe::JobItem() && MapPipe::JobNumber() != 0;
+    S15Note(kind, in_job ? S15InJob
+                 : t_ctx ? S15RecorderNoJob
+                 : t_version_source == VersionSource::Mapping ? S15Mapping
+                                                              : S15Other);
+    if (!out || !in_job) {
+        return false;
+    }
+    const u64 job = MapPipe::JobNumber();
+    S11View& v = t_s11_view;
+    MapBooks& b = Map();
+    if (v.version != b.s10_version.load(std::memory_order_acquire) ||
+        (v.filtered ? job != v.job : job < v.max_job)) {
+        S11Build(job);
+    }
+    if (v.off || v.filtered) {
+        // A filtered view's plan names regions the live map no longer holds: today's plan.
+        S15Note(kind, v.off ? S15ViewOff : S15Filtered);
+        return false;
+    }
+    out->clear();
+    out->reserve(v.begins.size());
+    for (size_t i = 0; i < v.begins.size(); ++i) {
+        out->push_back({v.begins[i], {v.begins[i], v.ends[i], v.ptrs[i]}});
+    }
+    return true;
+}
+
+void NativeRenderer::S15Note(u8 kind, u8 count, u64 n) {
+    MapBooks::Add(Map().s15[kind][count], n);
+}
+
+void NativeRenderer::S15Ns(u64 ns) {
+    MapBooks::Add(Map().s15_ns, ns);
+}
+
+bool NativeRenderer::S15Sample() {
+    static std::atomic<u32> turns{};
+    return S11FullCheck() || (turns.fetch_add(1, std::memory_order_relaxed) & 3) == 0;
+}
+
+bool NativeRenderer::S15PlanRefused(const WritebackPlan& plan) {
+    if (!t_ctx || MapPipe::JobItem() || MapPipe::JobNumber() == 0 || RegionPlanValid(plan)) {
+        return false;
+    }
+    MapBooks::Add(Map().s15_plans_refused); // must be 0 in turn
+    static std::atomic<u32> logged{};
+    if (logged.fetch_add(1, std::memory_order_relaxed) < 8) {
+        LOG_WARNING(Render_Vulkan,
+                    "FEAT-SGT-079 S15: job {}'s write-back plan names a region that changed; the "
+                    "work is skipped",
+                    MapPipe::JobNumber());
+    }
+    return true;
+}
+
+void NativeRenderer::ReportS15() {
+    MapBooks& b = Map();
+    using B = MapBooks;
+    static constexpr std::array<const char*, S15Kinds> names{"makes", "drops (unmap and other)",
+                                                             "drops by the per-frame scan",
+                                                             "per-frame scans"};
+    std::string kinds;
+    for (size_t k = 0; k < S15Kinds; ++k) {
+        auto& c = b.s15[k];
+        kinds += fmt::format("{}{}: called {}, recorder in a job {}, recorder outside a job {}, "
+                             "mapping thread {}, other thread {}",
+                             k ? "; " : "", names[k], B::Take(c[S15Called]), B::Take(c[S15InJob]),
+                             B::Take(c[S15RecorderNoJob]), B::Take(c[S15Mapping]), B::Take(c[S15Other]));
+        if (k == S15Make) {
+            kinds += fmt::format(", view off {}, filtered {} (0 in turn), done from the view {}, "
+                                 "check failed (live plan done) {} (must be 0 in turn), refused by "
+                                 "the view's plan {}, no buffer {}, compared with the live plan {}, "
+                                 "differs {} (must be 0)",
+                                 B::Take(c[S15ViewOff]), B::Take(c[S15Filtered]), B::Take(c[S15Executed]),
+                                 B::Take(c[S15CheckFailed]), B::Take(c[S15Refused]),
+                                 B::Take(c[S15NoBuffer]), B::Take(c[S15Compared]), B::Take(c[S15Differs]));
+        }
+        if (k == S15Scan) {
+            kinds += fmt::format(" (counted once due), refused by the limit {}, nothing inside {}",
+                                 B::Take(c[S15Limit]), B::Take(c[S15Nothing]));
+        }
+    }
+    LOG_INFO(Render_Vulkan,
+             "FEAT-SGT-079 downstream S15 in 10 s (makes in a job carry out the plan from the view"
+             "{}): {}; write-back plans refused in a job {} (must be 0 in turn); recorder {} us, "
+             "sequencer 0",
+             S11FullCheck() ? ", every one compared" : ", one in 4 compared", kinds,
+             B::Take(b.s15_plans_refused), B::Take(b.s15_ns) / 1000);
+}
+
+void NativeRenderer::S11Build(u64 job) {
+    const auto from = std::chrono::steady_clock::now();
     MapBooks& b = Map();
     S11View& v = t_s11_view;
     b.S11Flush(v);

@@ -115,12 +115,152 @@ NativeRenderer::Region* NativeRenderer::MakeRegion(VAddr address, u64 size, bool
         return false;
     };
     const auto takes_listed = [&](VAddr from, VAddr to) { return takes_listed_in(regions, from, to); };
+    const auto make_buffer = [&](VAddr from, VAddr to) {
+        return device->CreateBuffer({.size = to - from,
+            .usage = Native::Rhi::BufferUsageStorage | Native::Rhi::BufferUsageVertex |
+                     Native::Rhi::BufferUsageIndex | Native::Rhi::BufferUsageIndirect |
+                     Native::Rhi::BufferUsageTransferSrc | Native::Rhi::BufferUsageTransferDst,
+            .memory = Native::Rhi::MemoryKind::DeviceLocal, .name = "native region"});
+    };
+    // FEAT-SGT-079 (S15): on a recorder in a job, the make carries out the plan made from its
+    // view (the same planning, over its extents). The live map is still the one changed: under
+    // one hold of the map lock the regions the plan names are checked to be the live nodes (same
+    // start, end and Region) with no other live region in the planned range, and those nodes are
+    // taken in (the buffer is made before). A check that fails (another job's change in the
+    // range; never in turn) drops the buffer and the live plan below is done, counted. One plan
+    // in 4 is also compared with the live plan (in turn: the same).
+    bool s15_done = false;
+    if (region_execute) {
+        S14Extents view;
+        auto from = std::chrono::steady_clock::now();
+        u64 ns = 0;
+        if (S15Start(S15Make, &view)) {
+            VAddr plan_begin = begin, plan_end = end;
+            bool plan_replace = false;
+            Native::ReplaceOverlappingRegions(
+                view, plan_begin, plan_end, write, size, 1_GB,
+                [&](VAddr lo, VAddr hi) {
+                    return direct && hi - lo <= 1_GB && r.IsMappedStart(lo) &&
+                           r.memory->IsValidGpuMapping(lo, hi - lo) && !takes_listed_in(view, lo, hi);
+                },
+                [&](VAddr, VAddr) {
+                    plan_replace = true;
+                    return false; // the buffer is made below
+                },
+                [](S14Extent&&) {}, RegionGrowSlack());
+            std::vector<S14Extent> plan_taken; // by start, as the view
+            if (plan_replace) {
+                for (const auto& [base, extent] : view) {
+                    if (extent.begin < plan_end && extent.end > plan_begin) plan_taken.push_back(extent);
+                }
+            }
+            ns += S14Since(from);
+            if (plan_replace) region.buffer = make_buffer(plan_begin, plan_end);
+            from = std::chrono::steady_clock::now();
+            const bool compare = S15Sample();
+            std::unique_lock map_lock{buffer_map_mutex}; // OPT-010
+            if (compare) { // the live plan, planned only
+                VAddr live_begin = begin, live_end = end;
+                bool live_replace = false;
+                Native::ReplaceOverlappingRegions(
+                    regions, live_begin, live_end, write, size, 1_GB,
+                    [&](VAddr lo, VAddr hi) {
+                        return direct && hi - lo <= 1_GB && r.IsMappedStart(lo) &&
+                               r.memory->IsValidGpuMapping(lo, hi - lo) && !takes_listed(lo, hi);
+                    },
+                    [&](VAddr, VAddr) {
+                        live_replace = true;
+                        return false;
+                    },
+                    [](Region&&) {}, RegionGrowSlack());
+                bool same = live_replace == plan_replace &&
+                            (!plan_replace || (live_begin == plan_begin && live_end == plan_end));
+                if (same && plan_replace) {
+                    size_t k = 0;
+                    for (const auto& [base, other] : regions) {
+                        if (other.begin < live_end && other.end > live_begin) {
+                            same &= k < plan_taken.size() && plan_taken[k].begin == other.begin;
+                            ++k;
+                        }
+                    }
+                    same &= k == plan_taken.size();
+                }
+                S15Note(S15Make, S15Compared);
+                if (!same) {
+                    S15Note(S15Make, S15Differs); // must be 0
+                    static std::atomic<u32> logged{};
+                    if (logged.fetch_add(1, std::memory_order_relaxed) < 8) {
+                        LOG_WARNING(Render_Vulkan,
+                                    "FEAT-SGT-079 S15: a make's plan from the view {:#x}-{:#x} differs "
+                                    "from the live plan {:#x}-{:#x}",
+                                    plan_begin, plan_end, live_begin, live_end);
+                    }
+                }
+            }
+            if (!plan_replace || !region.buffer) {
+                // Refused by the plan, or no buffer: as the live make that refuses (nothing taken in).
+                S15Note(S15Make, plan_replace ? S15NoBuffer : S15Refused);
+                NoteOwnedMapChange(); // PERF-GT7-133
+                RebuildRegionIndex(); // PERF-SGT-046
+                S15Ns(ns + S14Since(from));
+                return nullptr;
+            }
+            bool named = true;
+            size_t live_count = 0;
+            auto it = regions.upper_bound(plan_begin);
+            if (it != regions.begin() && std::prev(it)->second.end > plan_begin) --it;
+            for (; it != regions.end() && it->second.begin < plan_end; ++it) {
+                if (it->second.end <= plan_begin) continue;
+                const auto at = std::ranges::lower_bound(plan_taken, it->second.begin, {}, &S14Extent::begin);
+                named &= at != plan_taken.end() && at->begin == it->second.begin &&
+                         at->end == it->second.end && at->ptr == &it->second;
+                ++live_count;
+            }
+            named &= live_count == plan_taken.size();
+            if (named) {
+                region.begin = plan_begin;
+                region.end = plan_end;
+                for (const auto& extent : plan_taken) {
+                    RegionNode node = regions.extract(extent.begin);
+                    Region& old = node.mapped();
+                    retired_watch_ranges.emplace_back(old.begin, old.end);
+                    ChunkGateChange(old.begin, old.end); // FEAT-SGT-079
+                    NoteMapChange(MapRegionTakenIn); // FEAT-SGT-079 (SHADGT_RECORDER_B_MAP=1)
+                    if (retire) {
+                        kept.push_back(std::move(node)); // FEAT-SGT-079 (S12)
+                    } else {
+                        merged.push_back(std::move(old));
+                    }
+                    ++regions_taken_in;
+                }
+                NoteOwnedMapChange(); // PERF-GT7-133: regions were taken out
+                RebuildRegionIndex(); // PERF-SGT-046
+                begin = plan_begin;
+                end = plan_end;
+                S15Note(S15Make, S15Executed);
+                s15_done = true;
+            } else {
+                S15Note(S15Make, S15CheckFailed); // must be 0 in turn: the live plan below
+                region.buffer.reset();
+                static std::atomic<u32> logged{};
+                if (logged.fetch_add(1, std::memory_order_relaxed) < 8) {
+                    LOG_WARNING(Render_Vulkan,
+                                "FEAT-SGT-079 S15: a make {:#x}-{:#x} from the view does not match "
+                                "the live map there; the live plan is done",
+                                plan_begin, plan_end);
+                }
+            }
+            ns += S14Since(from);
+        }
+        S15Ns(ns);
+    }
+    if (!s15_done) { // FEAT-SGT-079 (S15): the live plan, as before
     // FEAT-SGT-079 (S14): on a recorder in a job (sampled), the make planned from the view as
     // well (the same planning, over its extents; nothing made or taken in) and compared with the
-    // live plan below, which is the one done (in turn: the same).
+    // live plan below, which is the one done (in turn: the same). At S15 S15's comparison does it.
     S14Extents s14_view;
     const auto s14_from = region_writers ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
-    const bool s14_plan = region_writers && S14ViewExtents(s14_view, S14Make);
+    const bool s14_plan = region_writers && !region_execute && S14ViewExtents(s14_view, S14Make);
     VAddr s14_begin = begin, s14_end = end;
     bool s14_replace = false, live_replace = false;
     std::vector<VAddr> s14_taken, live_taken;
@@ -191,6 +331,7 @@ NativeRenderer::Region* NativeRenderer::MakeRegion(VAddr address, u64 size, bool
         RebuildRegionIndex(); // PERF-SGT-046
         if (action == Native::RegionMergeDisposition::Preserve) return nullptr;
     }
+    } // FEAT-SGT-079 (S15)
     olds.reserve(merged.size() + kept.size());
     for (auto& old : merged) olds.push_back(&old);
     for (auto& node : kept) olds.push_back(&node.mapped()); // FEAT-SGT-079 (S12)

@@ -115,12 +115,12 @@ class ComputePipeline;
 
 /// FEAT-SGT-079: SHADGT_RECORDER_B_DOWNSTREAM's level (0 off, 1-DownstreamTop). The one parse:
 /// every reader takes the level from here, so a new level cannot be half accepted.
-inline constexpr int DownstreamTop = 14;
+inline constexpr int DownstreamTop = 15;
 inline int DownstreamEnvLevel() {
     const char* env = std::getenv("SHADGT_RECORDER_B_DOWNSTREAM");
-    // FEAT-SGT-079 (S10-S14): "10" to "14" (and no further digit) are levels 10 to 14; the rest
-    // as before (one digit: "15" to "19" stay level 1).
-    if (env && env[0] == '1' && env[1] >= '0' && env[1] <= '4' && !(env[2] >= '0' && env[2] <= '9')) {
+    // FEAT-SGT-079 (S10-S15): "10" to "15" (and no further digit) are levels 10 to 15; the rest
+    // as before (one digit: "16" to "19" stay level 1).
+    if (env && env[0] == '1' && env[1] >= '0' && env[1] <= '5' && !(env[2] >= '0' && env[2] <= '9')) {
         return 10 + (env[1] - '0');
     }
     return env && env[0] >= '1' && env[0] <= '9' ? env[0] - '0' : 0;
@@ -2795,6 +2795,7 @@ private:
     u64 S14TakenIn();
     struct S14Extent {
         VAddr begin = 0, end = 0;
+        void* ptr = nullptr; ///< FEAT-SGT-079 (S15): its Region in the view
     };
     using S14Extents = std::vector<std::pair<VAddr, S14Extent>>;
     enum S14Writer : u8 { S14Make, S14Drop, S14PerFrame, S14Writers };
@@ -2811,6 +2812,33 @@ private:
     u64 S14FileKept(VAddr begin, VAddr end);
     void S14NoRegion(u64 writes);
     void ReportS14();
+    /// FEAT-SGT-079 (SHADGT_RECORDER_B_DOWNSTREAM=15, S15): as S14, and a make on a recorder in a
+    /// job carries out the plan made from its view: the regions it names are checked to be the
+    /// live ones (and no other live region in its range) and taken in; otherwise the live plan,
+    /// counted (vk_rasterizer_native_map.cpp). Each writer kind counted by thread.
+    bool S15() const {
+        return DownstreamLevel() >= 15 && S14();
+    }
+    enum S15Kind : u8 { S15Make, S15Drop, S15ScanDrop, S15Scan, S15Kinds };
+    enum S15Count : u8 {
+        S15Called, S15InJob, S15RecorderNoJob, S15Mapping, S15Other, // where it ran
+        S15ViewOff, S15Filtered, S15Executed, S15CheckFailed, S15Refused, S15NoBuffer,
+        S15Compared, S15Differs, // a make's plan from the view, done or checked
+        S15Limit, S15Nothing, // the per-frame scan
+        S15Counts
+    };
+    /// Counts a writer's call by thread; for a make on a recorder in a job, the view's extents
+    /// with their Regions (true), else false (counted why).
+    bool S15Start(u8 kind, S14Extents* out);
+    void S15Note(u8 kind, u8 count, u64 n = 1);
+    void S15Ns(u64 ns);
+    /// Whether this make's plan is also compared with the live one (one in 4, or every one with
+    /// SHADGT_RECORDER_B_VIEW_CHECK=1).
+    bool S15Sample();
+    /// A write-back plan a recorder in a job cannot use (a region it names changed): counted, and
+    /// the work is skipped instead of stopping the game. Outside a job: as before.
+    bool S15PlanRefused(const WritebackPlan& plan);
+    void ReportS15();
     enum S5Kind : u32 {
         S5UploadDone = 1, S5UploadUse, S5InitDone, S5InitUse, S5WbDeferred, S5WbPulled, S5WbCopied, S5Kinds
     };
@@ -3320,6 +3348,9 @@ private:
     const bool region_readers = DownstreamLevel() >= 13;
     /// FEAT-SGT-079 (S14): the writers' plans, the take-in count and write faults (see S14).
     const bool region_writers = DownstreamLevel() >= 14;
+    /// FEAT-SGT-079 (S15): a make carries out the plan from the view (see S15).
+    const bool region_execute = DownstreamLevel() >= 15;
+    bool s15_scan_drops = false; ///< FEAT-SGT-079 (S15): the per-frame scan's drops (with `mutex` held)
     struct MapBooks;
     struct MapEvent;
     static MapBooks& Map();
