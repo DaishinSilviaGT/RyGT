@@ -406,7 +406,24 @@ void Swapchain::Create(u32 width_, u32 height_) {
             const auto hwnd =
                 static_cast<HWND>(window.GetWindowInfo().render_surface);
 
-            if (candidate->Create(hwnd, extent.width, extent.height, keyed_mutex, try_dlssg,
+            // FIX-SGT-472
+            HybridDlssGBackend* session = nullptr;
+#ifdef RYTY_GPU
+            if (try_dlssg) {
+                if (!dlssg_session) {
+                    dlssg_session = std::make_unique<HybridDlssGBackend>(instance);
+                    hybrid_dlssg_failed = !dlssg_session->Initialize();
+                }
+                if (!hybrid_dlssg_failed && dlssg_session->CreateOutput(hwnd, extent)) {
+                    session = dlssg_session.get();
+                } else {
+                    hybrid_dlssg_failed = true;
+                    dlssg_session.reset();
+                    LOG_WARNING(Render_Vulkan, "HYBRID-DLSSG: falling back to regular HDR output");
+                }
+            }
+#endif
+            if (candidate->Create(hwnd, extent.width, extent.height, keyed_mutex, session,
                                   present_mode) &&
                 candidate->CreateRenderImages(images)) {
 
@@ -440,12 +457,24 @@ void Swapchain::Create(u32 width_, u32 height_) {
 
                 return;
             }
+#ifdef RYTY_GPU
+            if (session) {
+                hybrid_dlssg_failed = true;
+                dlssg_session.reset();
+            }
+#endif
         }
 
         LOG_WARNING(Render_Vulkan,
             "HYBRID-HDR3: initialization failed, falling back to Vulkan");
     }
 
+#ifdef RYTY_GPU
+    if (dlssg_session && !dlssg_session->Suspend()) {
+        hybrid_dlssg_failed = true;
+        dlssg_session.reset();
+    }
+#endif
     if (try_hybrid) {
         images.clear();
     }
@@ -998,6 +1027,14 @@ void Swapchain::Destroy() {
 #ifdef _WIN32
     if (hybrid_hdr) {
         g_hybrid_hdr_active.store(false, std::memory_order_release);
+#ifdef RYTY_GPU
+        if (hybrid_hdr->UsesDlssG()) {
+            hybrid_dlssg_failed |= !dlssg_session->ReleaseOutput();
+            if (hybrid_dlssg_failed) {
+                dlssg_session.reset();
+            }
+        }
+#endif
         hybrid_hdr.reset();
         images.clear();
     }

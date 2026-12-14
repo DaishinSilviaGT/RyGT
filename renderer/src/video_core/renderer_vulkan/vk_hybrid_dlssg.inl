@@ -10,24 +10,38 @@ public:
         : device{instance.GetDevice()}, queue{instance.GetGraphicsQueue()},
           physical{instance.GetPhysicalDevice()}, family{instance.GetGraphicsQueueFamilyIndex()} {}
 
-    ~HybridDlssGBackend() {
-        SetMode(false);
-        if (d3d_queue && fence && submitted) {
-            const auto shutdown_value = submitted + 2;
-            if (SUCCEEDED(d3d_queue->Signal(fence.Get(), shutdown_value))) {
-                WaitForReturn(shutdown_value);
-            }
+    // FIX-SGT-472
+    bool ReleaseOutput() {
+        bool ok = true;
+        if (swap && submitted) {
+            const auto drained = submitted + 2;
+            ok = Dx(d3d_queue->Signal(fence.Get(), drained), "drain D3D12 queue") &&
+                 WaitForReturn(drained);
+            submitted = drained;
         }
         swap.Reset();
-        if (initialized) {
-            sl_shutdown();
-        }
+        last_sequence = 0;
+        previous_input = InputSource::None;
+        rejected_size = vk::Extent2D{};
         color.Clear();
         depth.Clear();
         motion.Clear();
         hudless.Clear();
         flat_depth.Reset();
         flat_motion.Reset();
+        return ok;
+    }
+
+    bool Suspend() {
+        return SetMode(false);
+    }
+
+    ~HybridDlssGBackend() {
+        Suspend();
+        ReleaseOutput();
+        if (initialized) {
+            sl_shutdown();
+        }
         if (pool) {
             device.destroyCommandPool(pool);
         }
@@ -48,7 +62,7 @@ public:
         }
     }
 
-    bool Create(HWND hwnd, vk::Extent2D extent) {
+    bool Initialize() {
         const auto id = physical.getProperties2<vk::PhysicalDeviceProperties2,
                                                vk::PhysicalDeviceIDProperties>()
                             .get<vk::PhysicalDeviceIDProperties>();
@@ -87,7 +101,13 @@ public:
         if (!Sl(reflex_options(reflex), "set Reflex options") || !CreateCommandResources()) {
             return false;
         }
-        if (!MakeShared(color, extent, hdr_vk, hdr_dxgi) ||
+        return true;
+    }
+
+    bool CreateOutput(HWND hwnd, vk::Extent2D extent) {
+        DxPtr<IDXGIFactory4> factory;
+        if (!Dx(create_factory(IID_PPV_ARGS(&factory)), "refresh DXGI factory") ||
+            !MakeShared(color, extent, hdr_vk, hdr_dxgi) ||
             !MakeShared(hudless, extent, hdr_vk, hdr_dxgi)) {
             return false;
         }

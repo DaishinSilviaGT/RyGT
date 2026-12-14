@@ -13,21 +13,18 @@ public:
         Destroy();
     }
 
-    bool Create(HWND hwnd, uint32_t width, uint32_t height, bool keyed_mutex, bool try_dlssg,
+    bool Create(HWND hwnd, uint32_t width, uint32_t height, bool keyed_mutex,
+                HybridDlssGBackend* session,
                 vk::PresentModeKHR mode) {
         frame_width = width;
         frame_height = height;
 #ifdef RYTY_GPU
-        if (try_dlssg) {
-            auto candidate = std::make_unique<HybridDlssGBackend>(instance);
-            if (candidate->Create(hwnd, {width, height})) {
-                hybrid_dlssg = std::move(candidate);
-                return true;
-            }
-            LOG_WARNING(Render_Vulkan, "HYBRID-DLSSG: initialization failed, using regular HDR output");
+        if (session) {
+            hybrid_dlssg = session;
+            return true;
         }
 #else
-        (void)try_dlssg;
+        (void)session;
 #endif
         if (!keyed_mutex) {
             return false;
@@ -808,7 +805,7 @@ private:
 
     const Instance& instance;
 #ifdef RYTY_GPU
-    std::unique_ptr<HybridDlssGBackend> hybrid_dlssg;
+    HybridDlssGBackend* hybrid_dlssg{};
 #endif
 
     HMODULE dxgi_module{};

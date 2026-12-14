@@ -24,6 +24,7 @@ namespace Vulkan {
 class Instance;
 class Scheduler;
 class HybridHdrBackend;
+class HybridDlssGBackend;
 #ifdef RYTY_GPU
 bool IsHybridDlssGActive();
 #endif
@@ -184,6 +185,9 @@ private:
 
 private:
 #ifdef _WIN32
+#ifdef RYTY_GPU
+    std::unique_ptr<HybridDlssGBackend> dlssg_session;
+#endif
     std::unique_ptr<HybridHdrBackend> hybrid_hdr;
 #endif
 
