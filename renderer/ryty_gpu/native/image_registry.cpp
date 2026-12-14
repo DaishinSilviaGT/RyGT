@@ -2633,6 +2633,7 @@ void ImageRegistry::S8Restale(ImageEntry& entry) {
     if (!entry.layer_hash->s8_restale.exchange(false, std::memory_order_acq_rel)) {
         return;
     }
+    Native::LockTime::NoteFreeRead(Native::LockTime::FreeDownstreamHooks); // FEAT-SGT-079 (free2)
     entry.content_hash = 0;
     entry.s8_epoch.fetch_add(1, std::memory_order_relaxed);
     MarkStale(entry, Stale::CpuWrite);

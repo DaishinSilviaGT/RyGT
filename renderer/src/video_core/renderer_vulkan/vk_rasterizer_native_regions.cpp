@@ -712,6 +712,7 @@ NativeRenderer::Mirror* NativeRenderer::MirrorHolding(VAddr address, u64 size) {
         Mirror* found = nullptr;
         if (V1Holding(address, size, found)) return found;
     }
+    Native::LockTime::NoteFreeRead(Native::LockTime::FreeMirrorLive); // FEAT-SGT-079 (free2)
     const size_t i = size_t(std::upper_bound(mirror_begins.begin(), mirror_begins.end(), address) -
                             mirror_begins.begin());
     if (i == 0) {
@@ -808,6 +809,7 @@ std::optional<std::pair<vk::Buffer, u64>> NativeRenderer::MirrorBuffer(VAddr add
     }
     // Not mirrored: a range bound in an earlier frame too gets a mirror at the start of the next
     // list (read in place until then).
+    Native::LockTime::NoteFreeRead(Native::LockTime::FreeMirrorCandidate); // FEAT-SGT-079 (free2)
     const VAddr begin = Common::AlignDown(address, 4096);
     // FIX-180: mirrors reach 256 KB past the range they are made for (SHADGT_NATIVE_MIRROR_SLACK=
     // <KB> sets it, 0 as before). With mirrors cut at the range's end, Tokyo's world geometry
@@ -1965,11 +1967,13 @@ void NativeRenderer::RefreshRegion(Region& region, VAddr address, u64 size) {
     if (!region.dirty_any.Any() || size == 0) { // FEAT-SGT-079: the per-bind test, with no lock
         if (map_count && size != 0) MapReadPages(MapRegionDirty, address, address + size, MapValue); // FEAT-SGT-079
         if (size != 0 && region.flush_current_any.Any()) { // PERF-GT7-262: held marks there go
+            Native::LockTime::NoteFreeRead(Native::LockTime::FreeRegionWork); // FEAT-SGT-079 (free2)
             FlushCurrentUse(region, Common::AlignDown(std::max(address, region.begin), 4096),
                             std::min(region.end, address + size));
         }
         return;
     }
+    Native::LockTime::NoteFreeRead(Native::LockTime::FreeRegionWork); // FEAT-SGT-079 (free2)
     if (QueueCommit(CommitKind::RefreshRegion, &region, address, size)) {
         return; // PERF-SGT-062: copied at the commit (the pages stay dirty until then)
     }

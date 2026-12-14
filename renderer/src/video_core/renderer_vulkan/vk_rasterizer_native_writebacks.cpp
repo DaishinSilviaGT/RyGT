@@ -38,7 +38,6 @@ static bool GtsCpuWritebackNow(const Native::ImageEntry* entry) {
 // copy, a tiling dispatch and their barriers each) took 17% of the GPU's time in a GPU Trace.
 // SHADGT_NATIVE_WRITEBACK_EACH=1: after each draw, as before.
 void NativeRenderer::QueueWriteback(const Native::ImageEntry* entry) {
-    Native::LockTime::NoteFreeRead(Native::LockTime::FreeWritebackQueued); // FEAT-SGT-079 (free1)
     static const bool each = [] {
         const char* env = std::getenv("SHADGT_NATIVE_WRITEBACK_EACH");
         return env && env[0] == '1';
@@ -59,6 +58,7 @@ void NativeRenderer::QueueWriteback(const Native::ImageEntry* entry) {
         entry->info.pixel_format != vk::Format::eR32Sfloat) {
         return;
     }
+    Native::LockTime::NoteFreeRead(Native::LockTime::FreeWritebackQueued); // FEAT-SGT-079 (free2): past the test of the picture's own info
     if (each || entry->info.guest_size > 64_KB || GtsCpuWritebackNow(entry)) {
         TagWriteback(entry, false); // FEAT-SGT-079
         if (!WbQueued(entry)) {
@@ -902,7 +902,6 @@ void NativeRenderer::PrepareImages(std::span<const Native::ImageEntry* const> bo
     });
     const bool uploads = bound_stale || registry->HasPendingUploads();
     const bool s5 = s5_books.load(std::memory_order_relaxed) != nullptr; // FEAT-SGT-079 (S5)
-    if (Native::LockTime::FreeOn() && (S8() || (s5 && S7()))) Native::LockTime::NoteFreeRead(Native::LockTime::FreeDownstreamHooks); // FEAT-SGT-079 (free1)
     std::vector<std::shared_ptr<Native::UploadTicket>> s7_open; // FEAT-SGT-079 (S7)
     if (s5 && S7()) [[unlikely]] S7Collect(Ctx().stream, bound, s7_open);
     if (!init && !uploads && s7_open.empty()) {

@@ -32,6 +32,37 @@
 
 namespace Native {
 
+/// FEAT-SGT-079 (free2): a field shared between recorders that only `mutex` protected, made an
+/// atomic with relaxed loads and stores. On x64 these are the plain loads and stores the field
+/// had (no lock prefix; a copy, and std::exchange through it, is a load then a store as before),
+/// so the path is today's; with no lock held a read is no longer a data race. What it does not
+/// give is an order between recorders: that stays the turn's (free jobs, stage 2).
+template <typename T>
+struct RelaxedField {
+    std::atomic<T> value;
+    constexpr RelaxedField(T v = T{}) noexcept : value(v) {}
+    RelaxedField(const RelaxedField& other) noexcept : value(other.Load()) {}
+    RelaxedField& operator=(const RelaxedField& other) noexcept {
+        value.store(other.Load(), std::memory_order_relaxed);
+        return *this;
+    }
+    RelaxedField& operator=(T v) noexcept {
+        value.store(v, std::memory_order_relaxed);
+        return *this;
+    }
+    T Load() const noexcept {
+        return value.load(std::memory_order_relaxed);
+    }
+    operator T() const noexcept {
+        return Load();
+    }
+    /// A load then a store, as the plain `++` (one writer, under `mutex`).
+    T operator++() noexcept {
+        const T next = Load() + 1;
+        value.store(next, std::memory_order_relaxed);
+        return next;
+    }
+};
 struct RememberedFillReceipt {
     explicit RememberedFillReceipt(std::shared_ptr<std::atomic<u64>> count_) : count(std::move(count_)) {
         count->fetch_add(1, std::memory_order_relaxed);
@@ -188,7 +219,7 @@ public:
     /// FIX-202: the renderer's write clock when a storage buffer much larger than this small
     /// texture last wrote over it, and the clock it was uploaded again for.
     std::atomic<u64> gpu_rewritten{0};
-    u64 rewrite_seen = 0;
+    RelaxedField<u64> rewrite_seen{0}; // FEAT-SGT-079 (free2): relaxed atomic
     /// FIX-198: the native renderer's frame the picture was last written in, and the last frame
     /// before that one it was written in (0: none).
     std::atomic<u64> written_frame{0};
@@ -225,7 +256,7 @@ public:
     /// clears only the rows they hold; other writes of part of a picture are left alone (its
     /// picture is not in memory: uploading it wiped glows and the wet road's reflection).
     enum class Rewrite : u8 { None, Upload, Clear };
-    Rewrite rewrite = Rewrite::None;
+    RelaxedField<Rewrite> rewrite{Rewrite::None}; // FEAT-SGT-079 (free2): relaxed atomic
     std::array<u32, 2> rewrite_pattern{};
     u64 rewrite_bytes = 0; ///< how much of the picture's memory the fill wrote
     /// NAT-148: the renderer's write clock when the memory was rewritten: the picture's
@@ -241,7 +272,7 @@ public:
     bool remembered_fill_pending = false;
     bool remembered_fill_invalid = false;
     std::shared_ptr<RememberedFillReceipt> remembered_fill_receipt;
-    bool stencil_clear_pending = false;
+    RelaxedField<bool> stencil_clear_pending{false}; // FEAT-SGT-079 (free2): relaxed atomic
     u8 stencil_clear_value = 0;
     /// NEO-GTS-511: on a multi-sample depth image, the sample positions of the last draw that
     /// wrote it (samples 0: the standard ones), which its layout changes must carry. Recorder

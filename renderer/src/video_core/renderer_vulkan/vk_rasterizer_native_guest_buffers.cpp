@@ -71,12 +71,15 @@ void NativeRenderer::NotePerFrameRegion(const Region& region) {
 
 void NativeRenderer::DropDuePerFrameRegions() {
     Native::OrderedTiming::Scope ordered_timing{Native::OrderedTiming::PerFrameDrops}; // DIAG-SGT-023
-    Native::LockTime::NoteFreeRead(Native::LockTime::FreeDropFlag); // FEAT-SGT-079 (free1)
-    if (!per_frame_drop_due) {
+    if (!per_frame_drop_due) { // FEAT-SGT-079 (free2): a relaxed atomic
         return;
     }
+    if (Native::LockTime::FreeConvert()) [[unlikely]] { // FEAT-SGT-079 (free2): one taker
+        if (!per_frame_drop_due.value.exchange(false, std::memory_order_relaxed)) return;
+    } else {
+        per_frame_drop_due = false;
+    }
     Native::LockTime::NoteFreeRead(Native::LockTime::FreeDropDue); // FEAT-SGT-079 (free1)
-    per_frame_drop_due = false;
     if (region_execute) S15Start(S15Scan, nullptr); // FEAT-SGT-079 (S15): a scan due, by thread
     const VAddr begin = PerFrameListed().first;
     const VAddr end = PerFrameEnd();
@@ -349,8 +352,7 @@ std::optional<std::pair<vk::Buffer, u64>> NativeRenderer::GuestBuffer(VAddr addr
                 if (HitRunOpen()) {
                     HitStampMirror(*memo_m); // FEAT-SGT-079 (HITS): applied before any other work
                 } else {
-                    Native::LockTime::NoteFreeRead(Native::LockTime::FreeMirrorStamp); // FEAT-SGT-079 (free1)
-                    MirrorStamp(*memo_m); // FEAT-SGT-079 (stamps1)
+                        MirrorStamp(*memo_m); // FEAT-SGT-079 (stamps1)
                 }
             }
             Ctx().last_bound = memo.BoundAs();
@@ -816,6 +818,7 @@ std::optional<std::pair<vk::Buffer, u64>> NativeRenderer::SnapshotRange(VAddr ad
                             // Fast path: backing unchanged, receipt valid under pin.
                             protected_source = true;
                         } else {
+                            Native::LockTime::NoteFreeRead(Native::LockTime::FreeSnapshotUnread); // FEAT-SGT-079 (free2): page manager not read
                             // Slow path: either no KnownBacking, or receipt invalidated by
                             // protection change. Run full ProtectAndVerify to verify current state.
                             try {
@@ -973,6 +976,7 @@ std::optional<std::pair<vk::Buffer, u64>> NativeRenderer::SnapshotRange(VAddr ad
                                  captured, reinterpret_cast<const void*>(address), readable)) {
             exact_capture = false;
             finish_capture(false);
+            Native::LockTime::NoteFreeRead(Native::LockTime::FreeSnapshotUnread); // FEAT-SGT-079 (free2): CopySparseMemory not read
             r.memory->CopySparseMemory(address, captured, readable);
         }
         if (readable < size) std::memset(captured + readable, 0, size - readable);
@@ -1005,6 +1009,7 @@ std::optional<std::pair<vk::Buffer, u64>> NativeRenderer::SnapshotRange(VAddr ad
     // FIX-160: the game can release part of the range meanwhile (zeros there then).
     if (readable != 0 &&
         !Core::RytyMemory::GuardedCopy(data, reinterpret_cast<const void*>(address), readable)) {
+        Native::LockTime::NoteFreeRead(Native::LockTime::FreeSnapshotUnread); // FEAT-SGT-079 (free2): CopySparseMemory not read
         r.memory->CopySparseMemory(address, data, readable);
     }
     if (readable < size) {

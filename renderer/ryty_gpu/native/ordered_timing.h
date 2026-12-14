@@ -133,11 +133,14 @@ inline constexpr std::array<std::uint8_t, SiteCount> kLockPhase = [] {
 /// Targets, PerFrameDrops, PrepareImages, WritebacksBefore, ApplyRewrite, LongSetsUpkeep,
 /// RefreshMirror and NoteWrites are counted by LockTime::NoteFreeRead marks past their early tests instead;
 /// RegistryFind (shard locks) and PipelineLookup (the cache's shared lookup lock) are not
-/// counted; the totals and phases hold no state.
+/// counted; the totals and phases hold no state. free2: SortRegionWrites (an atomic early test
+/// past which the job is ordered), RefreshRegion (atomic tests; marked where it finds work),
+/// MirrorBuffer (marked where the live index or the candidate books answer), SnapshotRange (the
+/// context's own memo and upload chunks; leases and chunks under their own locks) and Import
+/// (DirectMemory's own lock and lock-free coverage) are no longer counted on entry.
 inline constexpr std::uint64_t kMutexOnlySites = [] {
     std::uint64_t m = 0;
-    for (const Site s : {MakeRegion, RefreshRegion, SortRegionWrites, MirrorBuffer, MakePendingMirrors,
-                         DropMirrors, GatherOnGpu, SnapshotRange, Import, RegionPlan, GlobalBarrier,
+    for (const Site s : {MakeRegion, MakePendingMirrors, DropMirrors, GatherOnGpu, RegionPlan, GlobalBarrier,
                          FlushWritebacks, RefreshSources, MakeImage, CommitPrepared, Splice,
                          FindDisplay, FillCopyWrite, Mapping}) {
         m |= std::uint64_t{1} << s;

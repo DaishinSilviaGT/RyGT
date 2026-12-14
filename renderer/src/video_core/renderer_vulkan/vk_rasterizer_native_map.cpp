@@ -2355,6 +2355,7 @@ void NativeRenderer::V1Emit() {
     if (t_v1_pending.empty()) {
         return;
     }
+    Native::LockTime::NoteFreeRead(Native::LockTime::FreeMirrorIntents); // FEAT-SGT-079 (free2): MapEmit not read past
     auto pending = std::move(t_v1_pending);
     t_v1_pending.clear();
     Stream* const s = t_ctx ? &t_ctx->stream : nullptr;
@@ -2436,6 +2437,7 @@ bool NativeRenderer::V1Holding(VAddr address, u64 size, Mirror*& found) {
         MapBooks::Add(b.v1_builds);
         if (all) {
             MapBooks::Add(b.v1_wholes);
+            Native::LockTime::NoteFreeRead(Native::LockTime::FreeViewCheck); // FEAT-SGT-079 (free2): the check reads the live index
             bool same = v.begins == mirror_begins && v.ends == mirror_ends && v.ptrs.size() == mirror_ptrs.size();
             for (size_t i = 0; same && i < v.ptrs.size(); ++i) same = v.ptrs[i] == mirror_ptrs[i];
             if (!same) {
@@ -2462,6 +2464,7 @@ bool NativeRenderer::V1Holding(VAddr address, u64 size, Mirror*& found) {
     }
     if ((sample || S11FullCheck()) && !v.filtered) {
         ++v.checks;
+        Native::LockTime::NoteFreeRead(Native::LockTime::FreeViewCheck); // FEAT-SGT-079 (free2): the check reads the live index
         const size_t j = size_t(std::upper_bound(mirror_begins.begin(), mirror_begins.end(), address) -
                                 mirror_begins.begin());
         void* const live = j != 0 && address >= mirror_begins[j - 1] && address + size <= mirror_ends[j - 1]

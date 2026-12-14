@@ -1859,7 +1859,7 @@ static void ReportFreeJobs(u32 slots, double per, double ticks_per_ns, bool prim
         oRo, oRoN, oRoGb, oRoGbN, oCls, oClsN = oCls + 3, oBit = oClsN + 3, oPh = oBit + B, oSite = oPh + P,
         oRead = oSite + S, oSoleSite = oRead + Rd, oSoleSiteN = oSoleSite + S, oSoleRead = oSoleSiteN + S,
         oSoleReadN = oSoleRead + Rd, oSlotAll = oSoleReadN + Rd, oSlotClean = oSlotAll + K, oSlotEasy = oSlotClean + K,
-        N = oSlotEasy + K
+        oExcl = oSlotEasy + K, oExclN = oExcl + 5, N = oExclN + 5
     };
     std::array<u64, N> now{};
     const auto ld = [](const std::atomic<u64>& c) { return c.load(std::memory_order_relaxed); };
@@ -1875,6 +1875,7 @@ static void ReportFreeJobs(u32 slots, double per, double ticks_per_ns, bool prim
     for (u32 i = 0; i < Rd; ++i) now[oRead + i] = ld(f.read_jobs[i]);
     for (u32 i = 0; i < S; ++i) now[oSoleSite + i] = ld(f.sole_site[i]), now[oSoleSiteN + i] = ld(f.sole_site_net[i]);
     for (u32 i = 0; i < Rd; ++i) now[oSoleRead + i] = ld(f.sole_read[i]), now[oSoleReadN + i] = ld(f.sole_read_net[i]);
+    for (u32 i = 0; i < 5; ++i) now[oExcl + i] = ld(f.excl_jobs[i]), now[oExclN + i] = ld(f.excl_net[i]); // free2
     for (u32 i = 0; i < K; ++i) {
         now[oSlotAll + i] = ld(f.slot_all[i]), now[oSlotClean + i] = ld(f.slot_clean[i]);
         now[oSlotEasy + i] = ld(f.slot_easy[i]);
@@ -1899,9 +1900,19 @@ static void ReportFreeJobs(u32 slots, double per, double ticks_per_ns, bool prim
         "texture extent clamp*", "bind hash*", "HUD batch flag*", "per-frame drop flag*", "ahead arena counters*",
         "texture hit quiet test", "buffer hit stamped in place", "rewrite flags", "rewrite work",
         "new list", "targets off the memo", "write-backs with GPU writes", "prepare images with work",
-        "long sets upkeep", "per-frame drop due", "mirror with dirty pages", "HUD batch closed", "picture written",
-        "fill history forgotten", "CPU write-back test", "write-back queued", "pipeline full lookup",
-        "long set unlocked", "S7/S8 hooks"};
+        "long sets upkeep", "per-frame drop due", "mirror with dirty pages", "HUD batch closed", "picture written (write clock)",
+        "fill history forgotten", "CPU write-back Admit/OverLimit", "write-back queued", "pipeline full lookup",
+        "long set unlocked", "S8 way back applied", "large layered check", "mirror live index", "mirror candidate path",
+        "view check reads the live index", "region refresh work", "mirror intents emitted",
+        "snapshot path not read", "import work", "HUD batch opened"};
+    // free2: the freed class clean once batches 1 to k are converted (1: one-value globals, 2: picture
+    // state, 3: none left (its marks are work), 4: lookup sites); work found (rewrite, new list, ...) and
+    // the sites left in the mask stay.
+    std::string batches;
+    for (u32 k = 1; k < 5; ++k) {
+        batches += fmt::format("{}up to {} {:.1f} ({:.2f} ms, {:.1f}%)", k == 1 ? "" : ", ", k, fr(d[oExcl + k]),
+                               ms(d[oExclN + k]), pct(d[oExclN + k], d[oAllN]));
+    }
     std::string by_bit, by_phase, by_site, by_read, by_slot, sole;
     for (u32 i = 0; i < B; ++i)
         if (d[oBit + i]) by_bit += fmt::format("{}{} {:.1f}", by_bit.empty() ? "" : ", ", bits[i], fr(d[oBit + i]));
@@ -1934,23 +1945,25 @@ static void ReportFreeJobs(u32 slots, double per, double ticks_per_ns, bool prim
     bound_clean = std::min(bound_clean, ms(all_jobs_net - busiest));
     bound_easy = std::min(bound_easy, ms(all_jobs_net - busiest));
     LOG_WARNING(Render_Vulkan,
-                "FEAT-SGT-079 free1 stage 1 (a frame; counting only, the turn and mutex as before; ms net): jobs "
+                "FEAT-SGT-079 free1 stage 1 (a frame; counting only, the turn and mutex as before; ms net; free2 "
+                "conversions {}): jobs "
                 "{:.1f} ({:.2f} ms); free candidates (draws) {:.1f} ({:.2f} ms; of them draw-only by ordered1 {:.1f}; "
                 "draw-only jobs not candidates {:.1f}): no ordered bit {:.1f} ({:.2f} ms), commuting only {:.1f} "
                 "({:.2f} ms), turned hard {:.1f} ({:.2f} ms) | turned hard by first hard bit: {} | by its phase: {} "
                 "|| freed class (no hard bit): touched mutex-only state {:.1f} ({:.2f} ms; must be 0 for a class "
                 "to free; each entry below costs its jobs), clean {:.1f} ({:.2f} ms, {:.1f}% of job time), clean "
                 "but for the one-value marks (*) {:.1f} ({:.2f} ms, {:.1f}%) | by site entered: {} | by mark: {} | the only touch but * (what fixing it alone frees): {} "
+                "| clean if batches were converted (the marks of each batch left out): {} "
                 "|| by slot: {} | overlap bound (each slot's clean time against the others' job time, not a "
                 "forecast): clean {:.2f} ms, clean but for * {:.2f} ms || all jobs, copies/barriers only {:.1f} "
                 "({:.2f} ms), of them with a global barrier (through FlushWritebacks: not free as recorded) "
                 "{:.1f} ({:.2f} ms), without {:.1f} ({:.2f} ms)",
-                fr(d[oAll]), ms(d[oAllN]), fr(d[oCand]), ms(d[oCandN]), fr(d[oCandDraw]), fr(d[oDrawNot]),
+                L::FreeConvert() ? "on (SHADGT_RECORDER_B_CONVERT=1)" : "types only", fr(d[oAll]), ms(d[oAllN]), fr(d[oCand]), ms(d[oCandN]), fr(d[oCandDraw]), fr(d[oDrawNot]),
                 fr(d[oCls]), ms(d[oClsN]), fr(d[oCls + 1]), ms(d[oClsN + 1]), fr(d[oCls + 2]), ms(d[oClsN + 2]),
                 by_bit.empty() ? "none" : by_bit, by_phase.empty() ? "none" : by_phase, fr(d[oTouch]),
                 ms(d[oTouchN]), fr(d[oClean]), ms(d[oCleanN]), pct(d[oCleanN], d[oAllN]), fr(d[oEasy]),
                 ms(d[oEasyN]), pct(d[oEasyN], d[oAllN]), by_site.empty() ? "none" : by_site,
-                by_read.empty() ? "none" : by_read, sole.empty() ? "none" : sole, by_slot.empty() ? "none" : by_slot, bound_clean, bound_easy,
+                by_read.empty() ? "none" : by_read, sole.empty() ? "none" : sole, batches, by_slot.empty() ? "none" : by_slot, bound_clean, bound_easy,
                 fr(d[oRo]), ms(d[oRoN]), fr(d[oRoGb]), ms(d[oRoGbN]), fr(d[oRo] - d[oRoGb]),
                 ms(d[oRoN] - d[oRoGbN]));
 }

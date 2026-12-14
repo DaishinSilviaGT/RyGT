@@ -364,7 +364,6 @@ void NativeRenderer::WrittenSubresources(const Native::ImageEntry* entry, u64 at
         return;
     }
     auto* written = const_cast<Native::ImageEntry*>(entry);
-    Native::LockTime::NoteFreeRead(Native::LockTime::FreePictureWritten); // FEAT-SGT-079 (free1)
 #if !defined(NDEBUG)
     const bool watched = Native::WatchedTexture(entry->info.guest_address,
                                                 entry->info.guest_address + 1);
@@ -1280,10 +1279,15 @@ void NativeRenderer::NoteWrites(const Targets* targets, const DrawBindings& b) {
             const auto* entry = targets->colors[cb];
             note(entry, &targets->color_ranges[cb]);
             if (entry && entry->info.num_samples == 1) {
-                Native::LockTime::NoteFreeRead(Native::LockTime::FreeCpuWriteback); // FEAT-SGT-079 (free1)
                 const u64 size = entry->info.guest_size;
                 const auto initial = Native::ClassifyHighCpuWriteback(entry->info.guest_address,
                     size, NativeInplaceFrom(), 0, 0, extra_cpu_writebacks, writeback_size(*entry));
+                // FEAT-SGT-079 (free2): the test is a function of the picture's own info and the
+                // settings; Admit and OverLimit go on to shared state (Existing goes to QueueWriteback,
+                // marked there past its own test).
+                if (initial == Native::HighCpuWriteback::Admit || initial == Native::HighCpuWriteback::OverLimit) {
+                    Native::LockTime::NoteFreeRead(Native::LockTime::FreeCpuWriteback);
+                }
                 if (initial == Native::HighCpuWriteback::Existing) {
                     QueueWriteback(entry); // Preserve all pre-existing GTS cases.
                 } else if (initial == Native::HighCpuWriteback::Admit && !WbQueued(entry)) {

@@ -283,7 +283,7 @@ struct ThreadState {
     /// FEAT-SGT-079 (free1, SHADGT_RECORDER_B_FREE=1): the job is a free candidate (a draw);
     /// the mutex-only reads it made (FreeRead bits); its first hard bit and that bit's phase.
     bool free_cand = false;
-    std::uint32_t free_reads = 0;
+    std::uint64_t free_reads = 0;
     std::uint8_t first_bit = 0xff, first_phase = 0;
 };
 inline thread_local ThreadState t_state;
@@ -379,6 +379,18 @@ inline char FreeAsked() {
 inline bool FreeOn() {
     return FreeAsked() != '\0' && On();
 }
+/// FEAT-SGT-079 (free2, SHADGT_RECORDER_B_CONVERT=1, test; off by default): the conversions that
+/// change a path rather than a type: shared counters and flags a draw moves take an atomic
+/// read-modify-write (the write clock, the arena counters, the per-frame drop flag), so two
+/// recorders with no lock would not lose or repeat one. The turn and `mutex` stay on. Off: today's
+/// load-then-store, counted by the free1 line where it is shared.
+inline bool FreeConvert() {
+    static const bool on = [] {
+        const char* env = std::getenv("SHADGT_RECORDER_B_CONVERT");
+        return env && env[0] == '1';
+    }();
+    return on;
+}
 /// State only `mutex` protects, met past a site's own early tests (or no site of its own).
 enum FreeRead : std::uint8_t {
     // one plain value each: made per-thread or atomic, they would stop counting
@@ -401,16 +413,39 @@ enum FreeRead : std::uint8_t {
     FreeDropDue,       ///< DropDuePerFrameRegions with a drop due
     FreeMirrorDirty,   ///< RefreshMirror with dirty pages
     FreeHudClose,      ///< Begin closing the HUD batch
-    FreePictureWritten,///< WrittenSubresources: plain rewrite read; write_version / written_frame stores
+    FreePictureWritten,///< free2: the write clock's load-then-store (NextWriteVersion) without CONVERT
     FreeFillHistory,   ///< NoteWrites: the registry's fill history forgotten (not read past)
     FreeCpuWriteback,  ///< NoteWrites: a colour target's CPU write-back test (not read past)
     FreeWritebackQueued, ///< QueueWriteback: the shared write-back list
     FreePipelineFull,  ///< the pipeline lookup past its shared try (LookupMutex; install not read)
     FreeLongSetsUnlocked, ///< a long set found or stored with long_sets_mutex not held
-    FreeDownstreamHooks,  ///< PrepareImages' S7 / S8 hooks (not read)
+    FreeDownstreamHooks,  ///< free2: S8's way back applied at a use (S8Restale; not read past)
+    FreeLayerCheck,    ///< free2: a quiet texture hit's large layered check (LayersRewritten; not read past)
+    FreeMirrorLive,    ///< free2: MirrorHolding answered from the live mirror index (no view answer)
+    FreeMirrorCandidate, ///< free2: MirrorBuffer's not-mirrored path (own locks; ClampRangeSize not read)
+    FreeViewCheck,     ///< free2: the S16 view's check against the live index (rebuild or sample)
+    FreeRegionWork,    ///< free2: RefreshRegion with dirty pages or held marks
+    FreeMirrorIntents, ///< free2: V1Emit with mirror intents to hand on (MapEmit not read)
+    FreeSnapshotUnread,///< free2: SnapshotRange's protection slow path or sparse copy (not read)
+    FreeImportWork,    ///< free2: Import past its own memo (a new span view or a coverage miss)
+    FreeHudOpen,       ///< free2: a HUD draw opens or extends the batch (other recorders branch on it)
     FreeReads
 };
-inline constexpr std::uint32_t kFreeEasy = (1u << FreeEasyEnd) - 1;
+/// free2: the batch that converts each mark (0: work found, which makes the job not free and stays).
+inline constexpr std::array<std::uint8_t, FreeReads> kFreeBatch{
+    1, 1, 1, 1, 1,                         // clamp, bind hash, HUD flag, drop flag, arena counters
+    2, 0, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0,    // texture flags .. HUD close
+    2, 0, 0, 0, 0, 0, 0,                   // picture written .. S8 way back (batch 3's are work now)
+    0, 4, 4, 4, 0, 0, 4, 0, 0};            // layer check .. HUD open
+/// The marks of batches 1 to k ([k]). The sites left in kMutexOnlySites are all work: never left out.
+inline constexpr std::array<std::uint64_t, 5> kFreeBatchMask = [] {
+    std::array<std::uint64_t, 5> m{};
+    for (std::uint32_t k = 1; k < 5; ++k)
+        for (std::uint32_t i = 0; i < FreeReads; ++i)
+            if (kFreeBatch[i] != 0 && kFreeBatch[i] <= k) m[k] |= std::uint64_t{1} << i;
+    return m;
+}();
+inline constexpr std::uint64_t kFreeEasy = kFreeBatchMask[1];
 struct FreeCounts {
     using C = std::atomic<std::uint64_t>;
     /// net ticks: ordered1's net (the job's time less its stop, yield and lock waits)
@@ -430,6 +465,8 @@ struct FreeCounts {
     /// all jobs: copies/barriers only (ordered1's recorded_only), and of them with a global barrier
     /// (GlobalBarrierWith runs FlushWritebacks: passes.cpp), jobs and net ticks.
     C ro_jobs{}, ro_net{}, ro_gb_jobs{}, ro_gb_net{};
+    /// free2: freed-class jobs clean once batches 1 to k ([k]) are converted, jobs and net ticks
+    std::array<C, 5> excl_jobs{}, excl_net{};
 };
 inline FreeCounts g_free{};
 /// The DIAG-SGT-023 sites that read or write state only `mutex` protects, counted when entered
@@ -443,7 +480,7 @@ inline void MarkFreeCandidate(bool draw) {
 inline void NoteFreeRead(FreeRead what) {
     if (!FreeOn()) return;
     ThreadState& s = t_state;
-    if (s.in_job && s.free_cand) s.free_reads |= 1u << what;
+    if (s.in_job && s.free_cand) s.free_reads |= std::uint64_t{1} << what;
 }
 
 /// A recorder's job, around its work.
@@ -539,13 +576,18 @@ private:
         }
         const std::uint64_t sites = s.job_sites & g_free_site_mask.load(std::memory_order_relaxed);
         for (std::uint64_t b = sites; b != 0; b &= b - 1) add(f.site_jobs[std::countr_zero(b)], 1);
-        for (std::uint32_t b = s.free_reads; b != 0; b &= b - 1) add(f.read_jobs[std::countr_zero(b)], 1);
+        for (std::uint64_t b = s.free_reads; b != 0; b &= b - 1) add(f.read_jobs[std::countr_zero(b)], 1);
         if (sites != 0 || s.free_reads != 0) {
             add(f.touched_jobs, 1), add(f.touched_net, net);
         } else {
             add(f.clean_jobs, 1), add(f.clean_net, net), add(f.slot_clean[slot], net);
         }
-        const std::uint32_t hard_reads = s.free_reads & ~kFreeEasy;
+        for (std::uint32_t k = 1; k < 5; ++k) {
+            if (sites == 0 && (s.free_reads & ~kFreeBatchMask[k]) == 0) {
+                add(f.excl_jobs[k], 1), add(f.excl_net[k], net);
+            }
+        }
+        const std::uint64_t hard_reads = s.free_reads & ~kFreeEasy;
         if (sites == 0 && hard_reads == 0) {
             add(f.easy_jobs, 1), add(f.easy_net, net), add(f.slot_easy[slot], net);
         } else if (std::popcount(sites) + std::popcount(hard_reads) == 1) {

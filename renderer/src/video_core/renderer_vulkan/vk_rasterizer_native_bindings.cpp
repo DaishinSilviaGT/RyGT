@@ -827,7 +827,6 @@ void NativeRenderer::BindBuffers(const Shader::Info& stage, const AmdGpu::Regs& 
                     b.push.AddOffset(binding.buffer, memo_found->adjust);
                     Ctx().last_bound = Bound::InPlace;
                     g_bind_hash = stage.pgm_hash; // DIAG-SGT-003
-                    Native::LockTime::NoteFreeRead(Native::LockTime::FreeBindHash); // FEAT-SGT-079 (free1)
                     if (vsharp.GetStride() == 144) {
                         b.diag_records = base; // DIAG-214 (diagnosis)
                     }
@@ -886,7 +885,6 @@ void NativeRenderer::BindBuffers(const Shader::Info& stage, const AmdGpu::Regs& 
                             route_check = e;
                         } else {
                             g_bind_hash = stage.pgm_hash; // DIAG-SGT-003
-                            Native::LockTime::NoteFreeRead(Native::LockTime::FreeBindHash); // FEAT-SGT-079 (free1)
                             if (vsharp.GetStride() == 144) {
                                 b.diag_records = base; // DIAG-214 (diagnosis)
                             }
@@ -962,7 +960,6 @@ void NativeRenderer::BindBuffers(const Shader::Info& stage, const AmdGpu::Regs& 
             }();
             auto* readable_direct = r.buffer_cache.GetDirectMemory();
             g_bind_hash = stage.pgm_hash; // DIAG-SGT-003
-            Native::LockTime::NoteFreeRead(Native::LockTime::FreeBindHash); // FEAT-SGT-079 (free1)
             if (bindable) size = Native::ReadableBindingSize(base, size, desc.is_written,
                 readable_cut, readable_direct != nullptr,
                 [&](u64 a, u64 n) { std::shared_lock lock{buffer_map_mutex}; return RegionOver(a, n) != nullptr; },
@@ -1709,9 +1706,6 @@ void NativeRenderer::BindTextures(const Shader::Info& stage, const AmdGpu::Regs&
                              // PERF-SGT-062: work queued ahead in this bind may still set
                              // one of these flags when it is committed.
                              !Ctx().commit.Pending();
-                if (Native::LockTime::FreeOn() && QuietTextureBinds() && !storage && read_clean_sources) {
-                    Native::LockTime::NoteFreeRead(Native::LockTime::FreeTextureFlags); // FEAT-SGT-079 (free1)
-                }
                 if (quiet && entry->from_cpu) {
                     quiet = !entry->needs_upload.load(std::memory_order_acquire) &&
                             entry->gpu_rewritten.load(std::memory_order_relaxed) <=
@@ -1720,6 +1714,7 @@ void NativeRenderer::BindTextures(const Shader::Info& stage, const AmdGpu::Regs&
                         entry->info.guest_size > (4ull << 20)) {
                         // FEAT-SGT-079 (HITS): its change check writes the picture's books.
                         if (HitRunOpen()) HitShared(0);
+                        Native::LockTime::NoteFreeRead(Native::LockTime::FreeLayerCheck); // FEAT-SGT-079 (free2)
                         quiet = !registry->LayersRewritten(*entry, frame);
                     }
                 } else if (quiet) {
@@ -2253,10 +2248,20 @@ bool NativeRenderer::AheadAllocate(u32 size, u64& position, u8*& data) {
     return true;
 }
 
+// FEAT-SGT-079 (free2): the arena's counters (statistics): an atomic add with
+// SHADGT_RECORDER_B_CONVERT=1, else today's load-then-store, counted where it is shared.
+static void AheadCount(std::atomic<u64>& counter) {
+    if (Native::LockTime::FreeConvert()) [[unlikely]] {
+        counter.fetch_add(1, std::memory_order_relaxed);
+        return;
+    }
+    counter.store(counter.load(std::memory_order_relaxed) + 1, std::memory_order_relaxed);
+    Native::LockTime::NoteFreeRead(Native::LockTime::FreeAheadCounters);
+}
+
 bool NativeRenderer::AheadCommit(u64 position, u32 size, vk::DescriptorBufferInfo& info) {
     auto& arena = ahead_arena;
     if (!arena.buffer) return false;
-    Native::LockTime::NoteFreeRead(Native::LockTime::FreeAheadCounters); // FEAT-SGT-079 (free1)
     const u64 bytes = Common::AlignUp<u64>(size, AheadArena::Align);
     const u64 capacity = arena.capacity;
     const u64 offset = position & (capacity - 1);
@@ -2276,11 +2281,11 @@ bool NativeRenderer::AheadCommit(u64 position, u32 size, vk::DescriptorBufferInf
     // Claims only grow: once the head is a capacity past the position, a later claim may
     // have the same offsets.
     if (arena.head.load(std::memory_order_seq_cst) - position >= capacity) {
-        ++arena.stale;
+        AheadCount(arena.stale); // FEAT-SGT-079 (free2)
         return false;
     }
     info = vk::DescriptorBufferInfo{arena.handle, offset, size};
-    ++arena.bound;
+    AheadCount(arena.bound); // FEAT-SGT-079 (free2)
     return true;
 }
 

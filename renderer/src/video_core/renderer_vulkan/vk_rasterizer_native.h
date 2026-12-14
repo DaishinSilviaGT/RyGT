@@ -69,6 +69,16 @@
 #include "video_core/texture_cache/image_info.h"
 #include "video_core/texture_cache/image_view.h"
 #include "video_core/renderer_vulkan/vk_graphics_pipeline.h" // SO-010
+#include <fmt/format.h>
+
+/// FEAT-SGT-079 (free2): a relaxed-atomic field formats as its value.
+template <typename T>
+struct fmt::formatter<Native::RelaxedField<T>> : fmt::formatter<T> {
+    template <typename Context>
+    auto format(const Native::RelaxedField<T>& field, Context& ctx) const {
+        return fmt::formatter<T>::format(field.Load(), ctx);
+    }
+};
 
 namespace AmdGpu {
 union Regs;
@@ -568,7 +578,7 @@ private:
         u64 ui_scene_frame = ~u64{0}; ///< the frame the last one was taken in
         u32 ui_scene_slot = 0;        ///< which
         VAddr ui_scene_address = 0;   ///< the display buffer it was taken from
-        bool hud_batch_open = false;  ///< HUD records wait in the HUD lists
+        Native::RelaxedField<bool> hud_batch_open{false}; ///< HUD records wait in the HUD lists (free2: relaxed atomic)
         u64 batches = 0;              ///< batches closed
         u64 batched_draws = 0;        ///< HUD draws recorded so
         u64 mirror_frame = ~u64{0}; ///< the last such frame
@@ -735,7 +745,7 @@ private:
         std::atomic<u64> head{0};
         std::unique_ptr<std::atomic<u64>[]> busy; ///< by segment: its mark (lap and GPU tick)
         std::atomic<u64> copied{0}, refused{0};   ///< by the job threads
-        u64 bound = 0, stale = 0;                 ///< by the recorder
+        std::atomic<u64> bound{0}, stale{0};      ///< by the recorder (free2: atomics)
         bool tried = false;
     };
     AheadArena ahead_arena;
@@ -1351,7 +1361,7 @@ private:
     /// FIX-GT7-122: drops the regions inside the per-frame memory when NotePerFrameRegion asked
     /// for it (with `mutex` held, before a draw's or dispatch's first binding).
     void DropDuePerFrameRegions();
-    bool per_frame_drop_due = false; ///< FIX-GT7-122
+    Native::RelaxedField<bool> per_frame_drop_due{false}; ///< FIX-GT7-122 (free2: relaxed atomic)
     u64 per_frame_drop_frame = 0;    ///< FIX-GT7-122: the frame of the last drop
     /// NAT-150: what the last GuestBuffer bound (for the NAT-142 counters).
     enum class Bound : u8 { InPlace, Region, Mirror };
@@ -1518,6 +1528,7 @@ private:
         if (Native::g_stamp_record.load(std::memory_order_relaxed)) [[unlikely]] {
             if (StampRecordMirror(mirror, frame)) return;
         }
+        Native::LockTime::NoteFreeRead(Native::LockTime::FreeMirrorStamp); // FEAT-SGT-079 (free2): stored in place
         mirror.used_frame = frame;
     }
     static bool StampRecordMirror(Mirror& mirror, u64 at);
@@ -3248,7 +3259,7 @@ private:
                     : downstream_env ? CtxUnbound() : *current_context.load(std::memory_order_relaxed);
     }
     bool center_wide_menu = false;
-    u64 frame = 0;
+    Native::RelaxedField<u64> frame{0}; // FEAT-SGT-079 (free2): relaxed atomic; ++ once a frame
     u64 timing_tick = 0; ///< OPT-001
     u64 ui_draws = 0;
     u64 ui_resolves = 0;
@@ -3370,7 +3381,7 @@ private:
 
     /// NAT-104: the write clock, and which version of its sources each subresource of a
     /// texture holds (by mip << 16 | layer).
-    u64 write_clock = 0;
+    std::atomic<u64> write_clock{0}; // FEAT-SGT-079 (free2): see NextWriteVersion
     std::unordered_map<const Native::ImageEntry*, std::unordered_map<u32, u64>> held_versions;
 
     /// FEAT-SGT-079 (SHADGT_RECORDER_B_VERSIONS): write versions from the game-command thread's
@@ -3408,7 +3419,16 @@ private:
     std::chrono::steady_clock::time_point versions_reported{};
     /// A new write version (`site`: 0 a picture written, 1 a GPU write to memory).
     u64 NextWriteVersion(u32 site) {
-        const u64 clock = ++write_clock;
+        // FEAT-SGT-079 (free2, SHADGT_RECORDER_B_CONVERT=1): one atomic add, so two recorders with no
+        // lock never get the same version; otherwise a relaxed load and store, today's increment.
+        u64 clock;
+        if (Native::LockTime::FreeConvert()) [[unlikely]] {
+            clock = write_clock.fetch_add(1, std::memory_order_relaxed) + 1;
+        } else {
+            clock = write_clock.load(std::memory_order_relaxed) + 1;
+            write_clock.store(clock, std::memory_order_relaxed);
+            Native::LockTime::NoteFreeRead(Native::LockTime::FreePictureWritten);
+        }
         if (versions_mode == 0) [[likely]] {
             return clock;
         }

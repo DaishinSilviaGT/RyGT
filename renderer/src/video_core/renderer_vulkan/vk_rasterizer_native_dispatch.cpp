@@ -348,7 +348,6 @@ void NativeRenderer::ApplyRewrite(Native::ImageEntry& entry) {
     MapScope map_route{map_count, MapSetRoute, MapDirect};
     registry->QueueUploadForUse(entry);
     using Rewrite = Native::ImageEntry::Rewrite;
-    Native::LockTime::NoteFreeRead(Native::LockTime::FreeRewriteFlags); // FEAT-SGT-079 (free1)
     if (entry.rewrite == Rewrite::None && !entry.stencil_clear_pending) {
         return;
     }

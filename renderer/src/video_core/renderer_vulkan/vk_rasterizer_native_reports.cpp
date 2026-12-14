@@ -1312,9 +1312,8 @@ static_assert(timing_names.size() == static_cast<std::size_t>(Native::Parallel::
                  "PERF-GTS-377 (10 s): draw constants copied by job threads: {} copies, {} bound "
                  "by the recorder, {} written over before their draw (copied at commit), {} "
                  "copies refused (the GPU still needed the space)",
-                 ahead_arena.copied.exchange(0), ahead_arena.bound, ahead_arena.stale,
-                 ahead_arena.refused.exchange(0));
-        ahead_arena.bound = ahead_arena.stale = 0;
+                 ahead_arena.copied.exchange(0), ahead_arena.bound.exchange(0, std::memory_order_relaxed),
+                 ahead_arena.stale.exchange(0, std::memory_order_relaxed), ahead_arena.refused.exchange(0));
     }
     {
     std::scoped_lock long_lock{long_sets_mutex};

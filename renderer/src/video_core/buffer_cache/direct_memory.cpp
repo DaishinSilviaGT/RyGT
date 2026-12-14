@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 #include "ryty_gpu/native/ordered_timing.h"
+#include "video_core/amdgpu/lock_time.h" // FEAT-SGT-079 (free2)
 #include <stop_token>
 #include "ryty_gpu/native/buffer_sizes.h"
 #include "ryty_gpu/native/descriptor_dead_handles.h"
@@ -646,6 +647,7 @@ std::optional<std::pair<const Buffer*, u64>> DirectMemory::FindOrImportSpan(VAdd
                                   address - span.begin);
         }
     }
+    Native::LockTime::NoteFreeRead(Native::LockTime::FreeImportWork); // FEAT-SGT-079 (free2): a new span view
     static std::atomic<u32> refused{};
     const auto refuse = [&](const char* why) -> std::optional<std::pair<const Buffer*, u64>> {
         if (refused.fetch_add(1, std::memory_order_relaxed) < 16) {
@@ -1444,6 +1446,7 @@ bool DirectMemory::EnsureImported(VAddr address, u64 size) {
 #ifndef NDEBUG
     ++coverage_misses;
 #endif
+    Native::LockTime::NoteFreeRead(Native::LockTime::FreeImportWork); // FEAT-SGT-079 (free2): past the lock-free coverage
     trace.Next(6);
     std::scoped_lock lk{mutex};
 #ifdef RYTY_GPU
