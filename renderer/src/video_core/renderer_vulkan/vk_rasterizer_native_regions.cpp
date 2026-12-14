@@ -28,10 +28,17 @@ void NativeRenderer::RebuildRegionIndex() {
 }
 
 NativeRenderer::Region* NativeRenderer::RegionOver(VAddr address, u64 size) {
+    Region* const found = RegionOverAnswer(address, size);
+    if (validate) [[unlikely]] ValNote(0, address, size, found); // FEAT-SGT-079 (free3)
+    return found;
+}
+
+NativeRenderer::Region* NativeRenderer::RegionOverAnswer(VAddr address, u64 size) {
     MapLookup(); // FEAT-SGT-079 (SHADGT_RECORDER_B_MAP=1)
     if (region_view) [[unlikely]] { // FEAT-SGT-079 (S11): a recorder in a job reads its view
         if (Region* found; S11Over(address, size, found)) return found;
     }
+    Native::LockTime::NoteFreeRead(Native::LockTime::FreeRegionLive); // FEAT-SGT-079 (free3)
     const size_t i = size_t(std::upper_bound(region_begins.begin(), region_begins.end(), address) -
                             region_begins.begin());
     if (i != 0 && address < region_ends[i - 1]) {
@@ -648,6 +655,7 @@ void NativeRenderer::SortRegionWrites() {
 
 std::map<VAddr, NativeRenderer::Region>::iterator NativeRenderer::FirstRegion(VAddr begin) {
     MapLookup(); // FEAT-SGT-079 (SHADGT_RECORDER_B_MAP=1)
+    Native::LockTime::NoteFreeRead(Native::LockTime::FreeRegionLive); // FEAT-SGT-079 (free3)
     auto it = regions.upper_bound(begin);
     if (it != regions.begin() && std::prev(it)->second.end > begin) {
         --it;
@@ -664,6 +672,7 @@ NativeRenderer::RegionCursor NativeRenderer::RegionsFrom(VAddr begin, VAddr end,
         cursor.from_view = S13Over(begin, end, S13KindWalk, cursor.view);
         if (cursor.from_view) return cursor;
     }
+    Native::LockTime::NoteFreeRead(Native::LockTime::FreeRegionLive); // FEAT-SGT-079 (free3)
     cursor.it = regions.upper_bound(begin);
     if (cursor.it != regions.begin() && std::prev(cursor.it)->second.end > begin) --cursor.it;
     return cursor;
@@ -676,12 +685,14 @@ NativeRenderer::Region* NativeRenderer::RegionAt(VAddr begin) {
             return !at.empty() && at.front()->begin == begin ? at.front() : nullptr;
         }
     }
+    Native::LockTime::NoteFreeRead(Native::LockTime::FreeRegionLive); // FEAT-SGT-079 (free3)
     const auto found = regions.find(begin);
     return found != regions.end() ? &found->second : nullptr;
 }
 
 std::map<VAddr, NativeRenderer::Mirror>::iterator NativeRenderer::FirstMirror(VAddr begin) {
     MapLookup(); // FEAT-SGT-079 (SHADGT_RECORDER_B_MAP=1)
+    Native::LockTime::NoteFreeRead(Native::LockTime::FreeMirrorLive); // FEAT-SGT-079 (free3)
     auto it = mirrors.upper_bound(begin);
     if (it != mirrors.begin() && std::prev(it)->second.end > begin) {
         --it;
@@ -707,6 +718,12 @@ void NativeRenderer::RebuildMirrorIndex() {
 }
 
 NativeRenderer::Mirror* NativeRenderer::MirrorHolding(VAddr address, u64 size) {
+    Mirror* const found = MirrorHoldingAnswer(address, size);
+    if (validate) [[unlikely]] ValNote(1, address, size, found); // FEAT-SGT-079 (free3)
+    return found;
+}
+
+NativeRenderer::Mirror* NativeRenderer::MirrorHoldingAnswer(VAddr address, u64 size) {
     MapLookup(); // FEAT-SGT-079 (SHADGT_RECORDER_B_MAP=1)
     if (mirror_view) { // FEAT-SGT-079 (S16): a recorder in a job answers from its view
         Mirror* found = nullptr;
@@ -809,7 +826,9 @@ std::optional<std::pair<vk::Buffer, u64>> NativeRenderer::MirrorBuffer(VAddr add
     }
     // Not mirrored: a range bound in an earlier frame too gets a mirror at the start of the next
     // list (read in place until then).
-    Native::LockTime::NoteFreeRead(Native::LockTime::FreeMirrorCandidate); // FEAT-SGT-079 (free2)
+    // FEAT-SGT-079 (free3): no mark. The candidate books are under mirror_queue_mutex, IsDynamic
+    // under write_books_mutex (own locks); ClampRangeSize returns at once under 1 GiB (it is never
+    // more here); the queue is commuting (OrdMirrorQueue); every branch answers "read in place".
     const VAddr begin = Common::AlignDown(address, 4096);
     // FIX-180: mirrors reach 256 KB past the range they are made for (SHADGT_NATIVE_MIRROR_SLACK=
     // <KB> sets it, 0 as before). With mirrors cut at the range's end, Tokyo's world geometry

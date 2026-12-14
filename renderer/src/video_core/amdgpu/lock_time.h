@@ -420,15 +420,17 @@ enum FreeRead : std::uint8_t {
     FreePipelineFull,  ///< the pipeline lookup past its shared try (LookupMutex; install not read)
     FreeLongSetsUnlocked, ///< a long set found or stored with long_sets_mutex not held
     FreeDownstreamHooks,  ///< free2: S8's way back applied at a use (S8Restale; not read past)
-    FreeLayerCheck,    ///< free2: a quiet texture hit's large layered check (LayersRewritten; not read past)
+    FreeLayerCheck,    ///< free3: LayersRewritten applied a change (MarkStale); the no-change call is unmarked
     FreeMirrorLive,    ///< free2: MirrorHolding answered from the live mirror index (no view answer)
-    FreeMirrorCandidate, ///< free2: MirrorBuffer's not-mirrored path (own locks; ClampRangeSize not read)
-    FreeViewCheck,     ///< free2: the S16 view's check against the live index (rebuild or sample)
+    FreeMirrorCandidate, ///< free2 (unused since free3): the not-mirrored path is own locks and commuting
+    FreeViewCheck,     ///< free2: a view's check against the live index (S10, S11, S13, S16; rebuild or sample); check-only
     FreeRegionWork,    ///< free2: RefreshRegion with dirty pages or held marks
     FreeMirrorIntents, ///< free2: V1Emit with mirror intents to hand on (MapEmit not read)
     FreeSnapshotUnread,///< free2: SnapshotRange's protection slow path or sparse copy (not read)
     FreeImportWork,    ///< free2: Import past its own memo (a new span view or a coverage miss)
     FreeHudOpen,       ///< free2: a HUD draw opens or extends the batch (other recorders branch on it)
+    FreeRegionLive,    ///< free3: a region lookup or walk answered from the live index (no view answer)
+    FreeWritebackRead, ///< free3: QueueWriteback of a picture already queued (the shared list read only)
     FreeReads
 };
 /// free2: the batch that converts each mark (0: work found, which makes the job not free and stays).
@@ -436,7 +438,7 @@ inline constexpr std::array<std::uint8_t, FreeReads> kFreeBatch{
     1, 1, 1, 1, 1,                         // clamp, bind hash, HUD flag, drop flag, arena counters
     2, 0, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0,    // texture flags .. HUD close
     2, 0, 0, 0, 0, 0, 0,                   // picture written .. S8 way back (batch 3's are work now)
-    0, 4, 4, 4, 0, 0, 4, 0, 0};            // layer check .. HUD open
+    0, 4, 4, 4, 0, 0, 4, 0, 0, 4, 0};      // layer check .. write-back read
 /// The marks of batches 1 to k ([k]). The sites left in kMutexOnlySites are all work: never left out.
 inline constexpr std::array<std::uint64_t, 5> kFreeBatchMask = [] {
     std::array<std::uint64_t, 5> m{};
@@ -446,6 +448,9 @@ inline constexpr std::array<std::uint64_t, 5> kFreeBatchMask = [] {
     return m;
 }();
 inline constexpr std::uint64_t kFreeEasy = kFreeBatchMask[1];
+/// free3: our own checks against the live index: still run and counted by mark, but a job they
+/// touch is not counted as touched for them (B's sequencer-side answer check is their successor).
+inline constexpr std::uint64_t kFreeCheckOnly = std::uint64_t{1} << FreeViewCheck;
 struct FreeCounts {
     using C = std::atomic<std::uint64_t>;
     /// net ticks: ordered1's net (the job's time less its stop, yield and lock waits)
@@ -577,17 +582,18 @@ private:
         const std::uint64_t sites = s.job_sites & g_free_site_mask.load(std::memory_order_relaxed);
         for (std::uint64_t b = sites; b != 0; b &= b - 1) add(f.site_jobs[std::countr_zero(b)], 1);
         for (std::uint64_t b = s.free_reads; b != 0; b &= b - 1) add(f.read_jobs[std::countr_zero(b)], 1);
-        if (sites != 0 || s.free_reads != 0) {
+        const std::uint64_t reads = s.free_reads & ~kFreeCheckOnly; // FEAT-SGT-079 (free3)
+        if (sites != 0 || reads != 0) {
             add(f.touched_jobs, 1), add(f.touched_net, net);
         } else {
             add(f.clean_jobs, 1), add(f.clean_net, net), add(f.slot_clean[slot], net);
         }
         for (std::uint32_t k = 1; k < 5; ++k) {
-            if (sites == 0 && (s.free_reads & ~kFreeBatchMask[k]) == 0) {
+            if (sites == 0 && (reads & ~kFreeBatchMask[k]) == 0) {
                 add(f.excl_jobs[k], 1), add(f.excl_net[k], net);
             }
         }
-        const std::uint64_t hard_reads = s.free_reads & ~kFreeEasy;
+        const std::uint64_t hard_reads = reads & ~kFreeEasy;
         if (sites == 0 && hard_reads == 0) {
             add(f.easy_jobs, 1), add(f.easy_net, net), add(f.slot_easy[slot], net);
         } else if (std::popcount(sites) + std::popcount(hard_reads) == 1) {

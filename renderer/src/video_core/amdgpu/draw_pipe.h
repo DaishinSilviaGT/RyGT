@@ -163,6 +163,10 @@ public:
     static bool JobItem() noexcept {
         return t_job_item;
     }
+    /// FEAT-SGT-079 (free3, SHADGT_RECORDER_B_VALIDATE=1): run on the recorder thread at the end of each
+    /// job, its number still set (the answer records' hand-over). Null with the switch off: a relaxed
+    /// load a job.
+    static inline std::atomic<void (*)()> job_end_hook{nullptr};
     /// FEAT-SGT-079: a thread that records a job for the recorder takes the job's number.
     static void SetJobNumber(u64 number, u64 info = 0) noexcept {
         t_job_number = number;

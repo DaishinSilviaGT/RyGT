@@ -192,6 +192,30 @@ struct V1View {
 };
 thread_local V1View t_v1_view;
 thread_local std::vector<std::shared_ptr<V1Intent>> t_v1_pending;
+// FEAT-SGT-079 (free3, SHADGT_RECORDER_B_VALIDATE=1): a region or mirror answer a recorder's job
+// took (RegionOver, MirrorHolding), as the sequencer checks it: the range, the answer (a pointer,
+// compared only, never dereferenced), its number in the change order and its kind.
+struct ValAnswer {
+    VAddr address = 0;
+    u64 size = 0;
+    const void* answer = nullptr;
+    u64 seq = 0;
+    u8 kind = 0; ///< 0 region, 1 mirror
+};
+/// Records go down the ring in fixed batches (no allocation per answer).
+struct ValBatch {
+    static constexpr u32 Size = 4;
+    std::array<ValAnswer, Size> a{};
+    u32 n = 0;
+    u64 job = 0;
+};
+/// A thread's answers not handed over yet, with the job, ring and list they belong to.
+struct ValPending {
+    std::vector<ValAnswer> list;
+    u64 job = 0, serial = 0;
+    const void* ring = nullptr;
+};
+thread_local ValPending t_val;
 /// FEAT-SGT-079 (S16, views2): the generations' book. A bump in a job is logged with its job and
 /// amount; a job's value is the live counter less the logged bumps of jobs after its own (read
 /// under the book's lock, which every bump takes with the live counter's add, so the two agree).
@@ -526,6 +550,69 @@ struct NativeRenderer::MapBooks {
     Counter v1_lookups{}, v1_outside{}, v1_stale{}, v1_checks{}, v1_differs{}, v1_off_lookups{};
     Counter v1_builds{}, v1_wholes{}, v1_whole_differs{}, v1_filtered{}, v1_recorder_ns{}, v1_ns{};
     Counter v1_emitted[2]{}; ///< [in an owner's ring, queued]
+    // FEAT-SGT-079 (free3, SHADGT_RECORDER_B_VALIDATE=1): the answer records. Recorder side: noted
+    // [kind], not noted (outside a job; no owner's ring; the view kind off; an own change not yet
+    // handed over [kind]), dropped (job or list changed before the hand-over), markers, ring bytes,
+    // recorder ns. Sequencer side [kind]: checked, would differ, not checkable (region intents held),
+    // and its ns.
+    std::array<Counter, 2> val_noted{}, val_no_book{}, val_own_pending{}, val_checked{}, val_differs{};
+    Counter val_outside{}, val_no_ring{}, val_dropped{}, val_markers{}, val_ring_bytes{}, val_recorder_ns{};
+    Counter val_held{}, val_seq_ns{};
+    /// Sequencer: a batch met in replay order. Each answer is compared with what the books it
+    /// applied answer for the same range (changes queued with a lower number applied first, as Run).
+    void ValRun(const ValBatch& batch) {
+        const auto from = std::chrono::steady_clock::now();
+        for (u32 i = 0; i < batch.n; ++i) {
+            const ValAnswer& v = batch.a[i];
+            std::vector<std::shared_ptr<MapEvent>> due;
+            {
+                std::scoped_lock lock{queue_mutex};
+                const auto end = queued.lower_bound(v.seq);
+                for (auto it = queued.begin(); it != end; it = queued.erase(it)) due.push_back(std::move(it->second));
+            }
+            for (const auto& q : due) {
+                Add(queued_applied);
+                Apply(*q);
+            }
+            const void* truth = nullptr;
+            if (v.kind == 0) {
+                if (!s10_held.empty()) { // a lower job's intent waits: the books are not that job's yet
+                    Add(val_held);
+                    continue;
+                }
+                auto it = s10_map.upper_bound(v.address); // as RegionOver: the extent holding the start, else the next one met
+                VAddr at = 0;
+                bool hit = false;
+                if (it != s10_map.begin() && std::prev(it)->second > v.address) {
+                    at = std::prev(it)->first, hit = true;
+                } else if (it != s10_map.end() && it->first < v.address + v.size) {
+                    at = it->first, hit = true;
+                }
+                if (hit) {
+                    const auto p = s11_ptrs.find(at);
+                    truth = p != s11_ptrs.end() ? p->second : nullptr;
+                }
+            } else {
+                auto it = v1_map.upper_bound(v.address); // as MirrorHolding: the entry holding the whole range
+                if (it != v1_map.begin()) {
+                    --it;
+                    if (v.address + v.size <= it->second.first) truth = it->second.second;
+                }
+            }
+            Add(val_checked[v.kind]);
+            if (truth != v.answer) {
+                Add(val_differs[v.kind]);
+                static std::atomic<u32> logged{};
+                if (logged.fetch_add(1, std::memory_order_relaxed) < 8) {
+                    LOG_WARNING(Render_Vulkan,
+                                "FEAT-SGT-079 validate: job {}'s {} answer at {:#x}+{:#x} differs from the "
+                                "sequencer's books in replay order",
+                                batch.job, v.kind == 0 ? "region" : "mirror", v.address, v.size);
+                }
+            }
+        }
+        Add(val_seq_ns, MapNs(from));
+    }
     void V1Flush(V1View& v) {
         if (v.lookups) Add(v1_lookups, std::exchange(v.lookups, 0));
         if (v.outside) Add(v1_outside, std::exchange(v.outside, 0));
@@ -1302,6 +1389,7 @@ u64 NativeRenderer::MapSeq() {
 }
 
 void NativeRenderer::MapEmit(std::shared_ptr<MapEvent> event) {
+    if (!t_val.list.empty()) [[unlikely]] ValFlush(); // FEAT-SGT-079 (free3): the answers taken before it go first
     MapBooks& b = Map();
     if (event->seq == 0) event->seq = MapSeq();
     Stream* const s = t_ctx ? &t_ctx->stream : nullptr;
@@ -1443,6 +1531,100 @@ void NativeRenderer::S9Use(bool mirror, VAddr begin, VAddr end) {
 
 void NativeRenderer::S9Left(bool mirror, u32 /*reason*/) {
     MapBooks::Add(Map().s9_left[mirror ? 1 : 0]);
+}
+
+void NativeRenderer::ValNote(u8 kind, VAddr address, u64 size, const void* answer) {
+    MapBooks& b = Map();
+    static const bool hooked = [] { // the hand-over at each job's end
+        AmdGpu::DrawPipe::job_end_hook.store(&NativeRenderer::ValFlush, std::memory_order_relaxed);
+        return true;
+    }();
+    (void)hooked;
+    if (!t_ctx || MapPipe::JobItem() || MapPipe::JobNumber() == 0) {
+        MapBooks::Add(b.val_outside);
+        return;
+    }
+    if (!map_count || !(kind == 0 ? S10() && region_view : S16())) {
+        MapBooks::Add(b.val_no_book[kind]); // the sequencer keeps no book of this kind
+        return;
+    }
+    if (!t_s10_pending.empty() || !t_v1_pending.empty()) {
+        MapBooks::Add(b.val_own_pending[kind]); // this thread's own change is not handed over yet
+        return;
+    }
+    Stream& s = t_ctx->stream;
+    CommandRing* const ring = s.list && &Ctx().stream == &s ? s.cmd.Ring() : nullptr;
+    if (!ring || (ring != a_ring.get() && ring != b_ring.get())) {
+        MapBooks::Add(b.val_no_ring);
+        return;
+    }
+    ValPending& p = t_val;
+    const u64 job = MapPipe::JobNumber();
+    if (!p.list.empty() && (p.job != job || p.ring != ring || p.serial != s.serial)) {
+        MapBooks::Add(b.val_dropped, p.list.size());
+        p.list.clear();
+    }
+    if (p.list.size() >= 4096) {
+        MapBooks::Add(b.val_dropped);
+        return;
+    }
+    p.job = job, p.ring = ring, p.serial = s.serial;
+    p.list.push_back({address, size, answer, MapSeq(), kind});
+    MapBooks::Add(b.val_noted[kind]);
+}
+
+void NativeRenderer::ValFlush() {
+    ValPending& p = t_val;
+    if (p.list.empty()) return;
+    MapBooks& b = Map();
+    std::vector<ValAnswer> list;
+    list.swap(p.list);
+    Stream* const s = t_ctx ? &t_ctx->stream : nullptr;
+    CommandRing* const ring = s && s->list ? s->cmd.Ring() : nullptr;
+    if (!ring || ring != p.ring || s->serial != p.serial || MapPipe::JobNumber() != p.job) {
+        MapBooks::Add(b.val_dropped, list.size()); // its list or job ended first
+        p.list.swap(list);
+        p.list.clear();
+        return;
+    }
+    const auto from = std::chrono::steady_clock::now();
+    const u64 start = ring->Recorded();
+    for (size_t i = 0; i < list.size(); i += ValBatch::Size) {
+        ValBatch batch;
+        batch.job = p.job;
+        batch.n = u32(std::min<size_t>(ValBatch::Size, list.size() - i));
+        for (u32 k = 0; k < batch.n; ++k) batch.a[k] = list[i + k];
+        const u64 before = ring->Recorded();
+        ring->RecordMarker([books = &b, batch](Scheduler&) { books->ValRun(batch); });
+        // PERF-SGT-447: a marker is no command; a full barrier right before it is still the last.
+        if (s->full_barrier_ring == ring && s->full_barrier_mark == before) {
+            s->full_barrier_mark = ring->Recorded();
+        }
+        MapBooks::Add(b.val_markers);
+    }
+    MapBooks::Add(b.val_ring_bytes, ring->Recorded() - start);
+    MapBooks::Add(b.val_recorder_ns, MapNs(from));
+    list.clear();
+    p.list.swap(list); // keeps its capacity
+}
+
+void NativeRenderer::ReportValidate() {
+    MapBooks& b = Map();
+    using B = MapBooks;
+    const auto two = [](B::Counter& region, B::Counter& mirror) {
+        return fmt::format("{}/{}", B::Take(region), B::Take(mirror));
+    };
+    LOG_WARNING(Render_Vulkan,
+                "FEAT-SGT-079 validate in 10 s (region/mirror): answers recorded {}; not recorded: outside a "
+                "job {}, no owner's ring {}, no sequencer book (view off) {}, own change not handed over "
+                "yet {}; dropped before the hand-over (job or list ended) {}; markers {} ({} KiB of ring); "
+                "the sequencer checked {}: the answer would differ {} (must be 0 in turn); not checkable "
+                "(a lower job's region intent held) {}; recorder {} us, sequencer {} us",
+                two(b.val_noted[0], b.val_noted[1]), B::Take(b.val_outside), B::Take(b.val_no_ring),
+                two(b.val_no_book[0], b.val_no_book[1]), two(b.val_own_pending[0], b.val_own_pending[1]),
+                B::Take(b.val_dropped), B::Take(b.val_markers), B::Take(b.val_ring_bytes) >> 10,
+                two(b.val_checked[0], b.val_checked[1]), two(b.val_differs[0], b.val_differs[1]),
+                B::Take(b.val_held), B::Take(b.val_recorder_ns) / 1000, B::Take(b.val_seq_ns) / 1000);
 }
 
 void NativeRenderer::ReportS9() {
@@ -1629,6 +1811,7 @@ void NativeRenderer::S10Read(VAddr begin, VAddr end) {
             // A view rebuilt after a change: compared whole with the live map, so every lookup
             // until the next change (RegionOver included, not only these reads) is covered.
             MapBooks::Add(b.s10_wholes);
+            Native::LockTime::NoteFreeRead(Native::LockTime::FreeViewCheck); // FEAT-SGT-079 (free3): a check (check-only class)
             bool same = v.map.size() == region_begins.size();
             size_t i = 0;
             for (auto it = v.map.begin(); same && it != v.map.end(); ++it, ++i) {
@@ -1644,6 +1827,7 @@ void NativeRenderer::S10Read(VAddr begin, VAddr end) {
     if (begin < end) {
         // The live extents over the range, from the index the lookups use.
         std::vector<std::pair<VAddr, VAddr>> live;
+        Native::LockTime::NoteFreeRead(Native::LockTime::FreeViewCheck); // FEAT-SGT-079 (free3): a check (check-only class)
         size_t i = size_t(std::upper_bound(region_ends.begin(), region_ends.end(), begin) -
                           region_ends.begin());
         for (; i < region_begins.size() && region_begins[i] < end; ++i) {
@@ -1746,6 +1930,7 @@ bool NativeRenderer::S11Over(VAddr address, u64 size, Region*& found) {
     // design (counted as filtered lookups); not checked against it.
     if ((sample || S11FullCheck()) && !v.keeps) {
         ++v.checks;
+        Native::LockTime::NoteFreeRead(Native::LockTime::FreeViewCheck); // FEAT-SGT-079 (free3): a check (check-only class)
         const size_t j = size_t(std::upper_bound(region_begins.begin(), region_begins.end(), address) -
                                 region_begins.begin());
         Region* live = nullptr;
@@ -1822,6 +2007,7 @@ bool NativeRenderer::S13Over(VAddr begin, VAddr end, u8 kind, RegionList& out) {
     const bool sample = ((t.events[kind] + 1) & (S11Sample - 1)) == 0;
     if ((sample || S11FullCheck()) && !v.filtered) {
         ++t.n[kind][S13Checks];
+        Native::LockTime::NoteFreeRead(Native::LockTime::FreeViewCheck); // FEAT-SGT-079 (free3): a check (check-only class)
         auto it = regions.upper_bound(begin);
         if (it != regions.begin() && std::prev(it)->second.end > begin) --it;
         size_t k = 0;
@@ -2186,6 +2372,7 @@ void NativeRenderer::S11Build(u64 job) {
         // Compared whole with the live index (extents and Regions): every lookup until the next
         // change is covered, not only the sampled ones.
         MapBooks::Add(b.s11_wholes);
+        Native::LockTime::NoteFreeRead(Native::LockTime::FreeViewCheck); // FEAT-SGT-079 (free3): a check (check-only class)
         bool same = v.begins == region_begins && v.ends == region_ends && v.ptrs.size() == region_ptrs.size();
         for (size_t i = 0; same && i < v.ptrs.size(); ++i) same = v.ptrs[i] == region_ptrs[i];
         if (region_writers && b.s14_started.load(std::memory_order_relaxed)) { // FEAT-SGT-079 (S14): the take-in count too

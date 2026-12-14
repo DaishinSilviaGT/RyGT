@@ -1888,10 +1888,15 @@ bool ImageRegistry::LayersRewritten(ImageEntry& entry, u64 frame) {
     if (shared.changed.load(std::memory_order_acquire) &&
         shared.changed.exchange(false, std::memory_order_acq_rel)) {
         Native::LockTime::NoteOrdered(Native::LockTime::OrdPicture); // FEAT-SGT-079 (views2)
+        Native::LockTime::NoteFreeRead(Native::LockTime::FreeLayerCheck); // FEAT-SGT-079 (free3): a change applied
         layer_outcome = 2; // FEAT-SGT-079 (ordered1)
         MarkStale(entry, Stale::CpuWrite);
         return true;
     }
+    // FEAT-SGT-079 (free3): up to here, and on the once-a-frame post below, the call reads the
+    // picture's fixed info, atomics, the set-once memory_clamp (guest memory's own area cache and
+    // readable bits) and the hash worker's own queue: nothing only the recorders' mutex guards.
+    // Only a change applied (MarkStale) is marked.
     if (shared.checked_frame.load(std::memory_order_relaxed) == frame ||
         memory_clamp(entry.info.guest_address, size) != size) return false;
     const u64 layer_size = size / layers;
@@ -1906,6 +1911,7 @@ bool ImageRegistry::LayersRewritten(ImageEntry& entry, u64 frame) {
         std::scoped_lock lock{shared.mutex};
         const bool changed = shared.state.Changed(layers, layer_size, frame, hash, samples, whole);
         if (changed) {
+            Native::LockTime::NoteFreeRead(Native::LockTime::FreeLayerCheck); // FEAT-SGT-079 (free3): a change applied
             layer_outcome = 2; // FEAT-SGT-079 (ordered1)
             MarkStale(entry, Stale::CpuWrite);
         }

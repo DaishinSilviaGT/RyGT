@@ -1712,10 +1712,10 @@ void NativeRenderer::BindTextures(const Shader::Info& stage, const AmdGpu::Regs&
                                 entry->rewrite_seen;
                     if (quiet && entry->info.resources.layers >= 16 &&
                         entry->info.guest_size > (4ull << 20)) {
-                        // FEAT-SGT-079 (HITS): its change check writes the picture's books.
+                        // FEAT-SGT-079 (HITS): counted only (HitShared adds to a count). FEAT-SGT-079 (free3):
+                        // the check writes the picture's books only when it applies a change (marked there).
                         if (HitRunOpen()) HitShared(0);
-                        Native::LockTime::NoteFreeRead(Native::LockTime::FreeLayerCheck); // FEAT-SGT-079 (free2)
-                        quiet = !registry->LayersRewritten(*entry, frame);
+                        quiet = !registry->LayersRewritten(*entry, frame); // FEAT-SGT-079 (free3): marked inside, at a change only
                     }
                 } else if (quiet) {
                     quiet = !(entry->image &&

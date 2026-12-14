@@ -485,6 +485,7 @@ void NativeRenderer::ReportRequests() {
     if (S11()) ReportS11(); // FEAT-SGT-079 (S11): recorders read the region map's view
     if (S10()) ReportS10(); // FEAT-SGT-079 (S10): region map intents
     if (S9()) ReportS9(); // FEAT-SGT-079 (S9): page tickets
+    if (validate) ReportValidate(); // FEAT-SGT-079 (free3)
     if (S8()) ReportS8(); // FEAT-SGT-079 (S8): first, it reads S5's user check
     if (S7()) ReportS7(); // FEAT-SGT-079 (S7): first, it reads S5's user check
     if (S6()) ReportS6(); // FEAT-SGT-079 (S6): first, it reads S5's user check

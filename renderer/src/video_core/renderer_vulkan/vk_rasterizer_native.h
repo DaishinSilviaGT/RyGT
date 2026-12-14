@@ -948,6 +948,7 @@ private:
     std::mutex polled_mutex;
     std::vector<std::pair<VAddr, u64>> polled_textures;
     Region* RegionOver(VAddr address, u64 size);
+    Region* RegionOverAnswer(VAddr address, u64 size); ///< FEAT-SGT-079 (free3): RegionOver's lookup
     /// PERF-SGT-284: GT7's occlusion-pass binding redirected to its video-memory copy (buffer,
     /// offset); a null stage writes the pending pass back to guest memory.
     std::optional<std::pair<vk::Buffer, u64>> GridScratch(const Shader::Info* stage, VAddr base,
@@ -1320,6 +1321,7 @@ private:
     void NoteInPlaceDma(VAddr address, u64 size, const char* what);
     /// The mirror holding all of the range, if any.
     Mirror* MirrorHolding(VAddr address, u64 size);
+    Mirror* MirrorHoldingAnswer(VAddr address, u64 size); ///< FEAT-SGT-079 (free3): MirrorHolding's lookup
     /// FEAT-SGT-079 (SHADGT_RECORDER_B_DOWNSTREAM=16, S16): as S15, and the mirror index is a
     /// job-stamped intent log the sequencer applies in job order to its own copy; MirrorHolding
     /// on a recorder in a job answers from its view (the sequencer's snapshot + the intents up to
@@ -3510,6 +3512,23 @@ private:
     static bool MapCountWanted();
     /// FEAT-SGT-079 (SHADGT_RECORDER_B_DOWNSTREAM=9, S9): the books are the sequencer's own there.
     const bool map_count = MapCountWanted() || DownstreamLevel() >= 9;
+    /// FEAT-SGT-079 (free3, SHADGT_RECORDER_B_VALIDATE=1; test, off by default, check only): each region
+    /// and mirror answer a recorder's job takes goes down its own ring as a small record; the
+    /// sequencer, meeting it in replay order, compares it with what its own applied books answer
+    /// (must be 0 with the turns on). See ValNote.
+    static bool ValidateWanted() {
+        static const bool on = [] {
+            const char* env = std::getenv("SHADGT_RECORDER_B_VALIDATE");
+            return env && env[0] == '1';
+        }();
+        return on;
+    }
+    const bool validate = ValidateWanted();
+    /// kind 0 a region (RegionOver), 1 a mirror (MirrorHolding); answer as handed out.
+    void ValNote(u8 kind, VAddr address, u64 size, const void* answer);
+    /// The thread's answer records into its ring, at a job's end and before its own map events.
+    static void ValFlush();
+    void ReportValidate();
     /// FEAT-SGT-079 (S11): RegionOver may answer from a recorder's view (checked first there).
     const bool region_view = DownstreamLevel() >= 11;
     /// FEAT-SGT-079 (S13): the other region readers may read the view (checked first there).

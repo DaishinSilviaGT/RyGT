@@ -1902,9 +1902,10 @@ static void ReportFreeJobs(u32 slots, double per, double ticks_per_ns, bool prim
         "new list", "targets off the memo", "write-backs with GPU writes", "prepare images with work",
         "long sets upkeep", "per-frame drop due", "mirror with dirty pages", "HUD batch closed", "picture written (write clock)",
         "fill history forgotten", "CPU write-back Admit/OverLimit", "write-back queued", "pipeline full lookup",
-        "long set unlocked", "S8 way back applied", "large layered check", "mirror live index", "mirror candidate path",
-        "view check reads the live index", "region refresh work", "mirror intents emitted",
-        "snapshot path not read", "import work", "HUD batch opened"};
+        "long set unlocked", "S8 way back applied", "layer change applied", "mirror live index", "mirror candidate path (unused)",
+        "view checks (check-only, not touched)", "region refresh work", "mirror intents emitted",
+        "snapshot path not read", "import work", "HUD batch opened", "region live index",
+        "write-back already queued (list read)"};
     // free2: the freed class clean once batches 1 to k are converted (1: one-value globals, 2: picture
     // state, 3: none left (its marks are work), 4: lookup sites); work found (rewrite, new list, ...) and
     // the sites left in the mask stay.

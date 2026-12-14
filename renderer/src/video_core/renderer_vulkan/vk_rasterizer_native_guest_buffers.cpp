@@ -734,6 +734,7 @@ std::optional<std::pair<vk::Buffer, u64>> NativeRenderer::SnapshotRange(VAddr ad
         // than protecting one-off sources that may never be requested again.
         if (SnapshotLease::Requested() && protocol.Available() && source_pages &&
             readable == size && candidate) {
+            Native::LockTime::NoteFreeRead(Native::LockTime::FreeSnapshotUnread); // FEAT-SGT-079 (free3): the lease path's libc.prx protocol calls, not read
             source_stack.emplace(Native::CpuStacks());
             const bool stack_allowed = source_stack->Allowed(
                 source_pages->address, source_pages->address + source_pages->size);

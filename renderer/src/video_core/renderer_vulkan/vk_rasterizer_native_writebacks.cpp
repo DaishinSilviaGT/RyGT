@@ -58,14 +58,17 @@ void NativeRenderer::QueueWriteback(const Native::ImageEntry* entry) {
         entry->info.pixel_format != vk::Format::eR32Sfloat) {
         return;
     }
-    Native::LockTime::NoteFreeRead(Native::LockTime::FreeWritebackQueued); // FEAT-SGT-079 (free2): past the test of the picture's own info
     if (each || entry->info.guest_size > 64_KB || GtsCpuWritebackNow(entry)) {
         TagWriteback(entry, false); // FEAT-SGT-079
         if (!WbQueued(entry)) {
+            Native::LockTime::NoteFreeRead(Native::LockTime::FreeWritebackQueued); // FEAT-SGT-079 (free3): queued
             WbQueue().push_back(const_cast<Native::ImageEntry*>(entry));
+        } else {
+            Native::LockTime::NoteFreeRead(Native::LockTime::FreeWritebackRead); // FEAT-SGT-079 (free3): already queued: the shared list read only
         }
         return;
     }
+    Native::LockTime::NoteFreeRead(Native::LockTime::FreeWritebackQueued); // FEAT-SGT-079 (free3): the frame's deferred list
     // Pictures of the same size at the same memory each write all of it: only the last one drawn
     // counts, and goes last.
     std::erase_if(frame_writebacks, [&](const Native::ImageEntry* other) {
