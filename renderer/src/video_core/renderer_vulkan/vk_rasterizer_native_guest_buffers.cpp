@@ -71,9 +71,11 @@ void NativeRenderer::NotePerFrameRegion(const Region& region) {
 
 void NativeRenderer::DropDuePerFrameRegions() {
     Native::OrderedTiming::Scope ordered_timing{Native::OrderedTiming::PerFrameDrops}; // DIAG-SGT-023
+    Native::LockTime::NoteFreeRead(Native::LockTime::FreeDropFlag); // FEAT-SGT-079 (free1)
     if (!per_frame_drop_due) {
         return;
     }
+    Native::LockTime::NoteFreeRead(Native::LockTime::FreeDropDue); // FEAT-SGT-079 (free1)
     per_frame_drop_due = false;
     if (region_execute) S15Start(S15Scan, nullptr); // FEAT-SGT-079 (S15): a scan due, by thread
     const VAddr begin = PerFrameListed().first;
@@ -347,6 +349,7 @@ std::optional<std::pair<vk::Buffer, u64>> NativeRenderer::GuestBuffer(VAddr addr
                 if (HitRunOpen()) {
                     HitStampMirror(*memo_m); // FEAT-SGT-079 (HITS): applied before any other work
                 } else {
+                    Native::LockTime::NoteFreeRead(Native::LockTime::FreeMirrorStamp); // FEAT-SGT-079 (free1)
                     MirrorStamp(*memo_m); // FEAT-SGT-079 (stamps1)
                 }
             }

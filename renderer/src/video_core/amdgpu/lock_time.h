@@ -280,6 +280,11 @@ struct ThreadState {
     /// FEAT-SGT-079 (views2): this job's first hard bit and first book bit were seen; a command
     /// was recorded into the recorder's own ring in this job (its emit watch).
     bool hard_seen = false, book_seen = false, emitted = false;
+    /// FEAT-SGT-079 (free1, SHADGT_RECORDER_B_FREE=1): the job is a free candidate (a draw);
+    /// the mutex-only reads it made (FreeRead bits); its first hard bit and that bit's phase.
+    bool free_cand = false;
+    std::uint32_t free_reads = 0;
+    std::uint8_t first_bit = 0xff, first_phase = 0;
 };
 inline thread_local ThreadState t_state;
 
@@ -358,6 +363,89 @@ private:
     std::uint64_t start = 0;
 };
 
+/// FEAT-SGT-079 (free1, SHADGT_RECORDER_B_FREE=1 with the switch above; stage 1, counting only:
+/// nothing changes what a job does). Draws are the free candidates; at the job's end each is
+/// classed by what it did (ordered1) and by the state only `mutex` protects that it touched: the
+/// DIAG-SGT-023 sites g_free_site_mask names (entered at all), and the marks NoteFreeRead sets
+/// where a site passes its per-job early tests. Values 2 and 3 (skip the turn, skip `mutex`) are
+/// not built and count as 1.
+inline char FreeAsked() {
+    static const char value = [] {
+        const char* env = std::getenv("SHADGT_RECORDER_B_FREE");
+        return env && env[0] >= '1' && env[0] <= '9' ? env[0] : '\0';
+    }();
+    return value;
+}
+inline bool FreeOn() {
+    return FreeAsked() != '\0' && On();
+}
+/// State only `mutex` protects, met past a site's own early tests (or no site of its own).
+enum FreeRead : std::uint8_t {
+    // one plain value each: made per-thread or atomic, they would stop counting
+    FreeTexClamp,      ///< VideoCore::g_texture_extent_clamp, a global set per draw (draw.cpp)
+    FreeBindHash,      ///< g_bind_hash, a global set per stage bind (DIAG-SGT-003)
+    FreeHudFlag,       ///< Begin: temporal.hud_batch_open
+    FreeDropFlag,      ///< DropDuePerFrameRegions: per_frame_drop_due
+    FreeAheadCounters, ///< AheadCommit: arena.stale / arena.bound
+    FreeEasyEnd,
+    // shared books and picture state
+    FreeTextureFlags = FreeEasyEnd, ///< a texture memo hit's quiet test: plain rewrite / stencil / rewrite_seen
+    FreeMirrorStamp,   ///< a buffer memo hit stamped in place (no hit run open)
+    FreeRewriteFlags,  ///< ApplyRewrite: plain rewrite / stencil_clear_pending
+    FreeRewriteWork,   ///< ApplyRewrite past them
+    FreeNewList,       ///< Begin past its open-list test
+    FreeTargetsOffMemo,///< ResolveTargets with no memo answer
+    FreeWritebacksWork,///< WritebacksBefore with GPU writes
+    FreePrepareWork,   ///< PrepareImages past its no-work test
+    FreeLongSetsWork,  ///< LongSetsUpkeep past its empty test
+    FreeDropDue,       ///< DropDuePerFrameRegions with a drop due
+    FreeMirrorDirty,   ///< RefreshMirror with dirty pages
+    FreeHudClose,      ///< Begin closing the HUD batch
+    FreePictureWritten,///< WrittenSubresources: plain rewrite read; write_version / written_frame stores
+    FreeFillHistory,   ///< NoteWrites: the registry's fill history forgotten (not read past)
+    FreeCpuWriteback,  ///< NoteWrites: a colour target's CPU write-back test (not read past)
+    FreeWritebackQueued, ///< QueueWriteback: the shared write-back list
+    FreePipelineFull,  ///< the pipeline lookup past its shared try (LookupMutex; install not read)
+    FreeLongSetsUnlocked, ///< a long set found or stored with long_sets_mutex not held
+    FreeDownstreamHooks,  ///< PrepareImages' S7 / S8 hooks (not read)
+    FreeReads
+};
+inline constexpr std::uint32_t kFreeEasy = (1u << FreeEasyEnd) - 1;
+struct FreeCounts {
+    using C = std::atomic<std::uint64_t>;
+    /// net ticks: ordered1's net (the job's time less its stop, yield and lock waits)
+    C cand_jobs{}, cand_net{}, clean_jobs{}, clean_net{}, easy_jobs{}, easy_net{}, all_jobs{}, all_net{};
+    C cand_draw_only{}, draw_only_not_cand{}; ///< cross-check with ordered1's draw row
+    std::array<C, 3> cls_jobs{}, cls_net{};               ///< candidates by ordered1 class
+    std::array<C, OrdBits> hard_bit{};                    ///< hard candidates by their first hard bit
+    std::array<C, Phases + 1> hard_phase{};               ///< ... by its phase (Phases: none)
+    std::array<C, 64> site_jobs{};                        ///< freed-class candidates by site entered
+    std::array<C, FreeReads> read_jobs{};                 ///< ... by mark
+    C touched_jobs{}, touched_net{};                      ///< ... that touched any mutex-only state
+    /// ... whose only touch but the one-value marks is this site / this mark (what its fix frees)
+    std::array<C, 64> sole_site{}, sole_site_net{};
+    std::array<C, FreeReads> sole_read{}, sole_read_net{};
+    /// by recorder slot: all jobs, freed-class clean, clean but for the one-value marks (net ticks)
+    std::array<C, 16> slot_all{}, slot_clean{}, slot_easy{};
+    /// all jobs: copies/barriers only (ordered1's recorded_only), and of them with a global barrier
+    /// (GlobalBarrierWith runs FlushWritebacks: passes.cpp), jobs and net ticks.
+    C ro_jobs{}, ro_net{}, ro_gb_jobs{}, ro_gb_net{};
+};
+inline FreeCounts g_free{};
+/// The DIAG-SGT-023 sites that read or write state only `mutex` protects, counted when entered
+/// (set by the report from ordered_timing.h's inventory).
+inline std::atomic<std::uint64_t> g_free_site_mask{0};
+inline void MarkFreeCandidate(bool draw) {
+    if (!FreeOn()) return;
+    ThreadState& s = t_state;
+    if (s.in_job) s.free_cand = draw;
+}
+inline void NoteFreeRead(FreeRead what) {
+    if (!FreeOn()) return;
+    ThreadState& s = t_state;
+    if (s.in_job && s.free_cand) s.free_reads |= 1u << what;
+}
+
 /// A recorder's job, around its work.
 class JobScope {
 public:
@@ -375,6 +463,7 @@ public:
         s.emit_bits = s.pipe_bits = 0;
         s.job_wait = 0;
         s.hard_seen = s.book_seen = s.emitted = false; // FEAT-SGT-079 (views2)
+        s.free_cand = false, s.free_reads = 0, s.first_bit = 0xff, s.first_phase = Phases; // FEAT-SGT-079 (free1)
         for (std::uint32_t p = 0; p < Phases; ++p) s.job_phase[p] = s.slot->phase[p].load(std::memory_order_relaxed);
         Enter(g_jobs, 2, start);
     }
@@ -425,6 +514,47 @@ private:
         for (std::uint64_t b = s.job_sites; b != 0; b &= b - 1) Add(o.scope_jobs[std::countr_zero(b)], 1);
         Add(o.notes, 4 + Phases);
         g_job_emit[std::size_t(s.slot - g_slots.data())][s.emitted ? 1 : 0].fetch_add(1, std::memory_order_relaxed); // views2
+        if (FreeOn()) ClassifyFree(s, cls, took); // FEAT-SGT-079 (free1)
+    }
+    static void ClassifyFree(const ThreadState& s, std::uint32_t cls, std::uint64_t took) {
+        FreeCounts& f = g_free;
+        const auto add = [](std::atomic<std::uint64_t>& c, std::uint64_t v) { c.fetch_add(v, std::memory_order_relaxed); };
+        const std::uint64_t net = took > s.job_wait ? took - s.job_wait : 0;
+        const std::size_t slot = std::size_t(s.slot - g_slots.data()) & 15;
+        add(f.all_jobs, 1), add(f.all_net, net), add(f.slot_all[slot], net);
+        const bool draw_only = s.job_kinds == (1u << JobDraw);
+        if (draw_only && !s.free_cand) add(f.draw_only_not_cand, 1);
+        if (cls == 2 && (s.job_bits & kOrdHard & ~kOrdRecorded) == 0) {
+            add(f.ro_jobs, 1), add(f.ro_net, net);
+            if (s.job_bits & (1u << OrdGlobalBarrier)) add(f.ro_gb_jobs, 1), add(f.ro_gb_net, net);
+        }
+        if (!s.free_cand) return;
+        add(f.cand_jobs, 1), add(f.cand_net, net);
+        if (draw_only) add(f.cand_draw_only, 1);
+        add(f.cls_jobs[cls], 1), add(f.cls_net[cls], net);
+        if (cls == 2) {
+            if (s.first_bit < OrdBits) add(f.hard_bit[s.first_bit], 1);
+            add(f.hard_phase[s.first_phase <= Phases ? s.first_phase : Phases], 1);
+            return;
+        }
+        const std::uint64_t sites = s.job_sites & g_free_site_mask.load(std::memory_order_relaxed);
+        for (std::uint64_t b = sites; b != 0; b &= b - 1) add(f.site_jobs[std::countr_zero(b)], 1);
+        for (std::uint32_t b = s.free_reads; b != 0; b &= b - 1) add(f.read_jobs[std::countr_zero(b)], 1);
+        if (sites != 0 || s.free_reads != 0) {
+            add(f.touched_jobs, 1), add(f.touched_net, net);
+        } else {
+            add(f.clean_jobs, 1), add(f.clean_net, net), add(f.slot_clean[slot], net);
+        }
+        const std::uint32_t hard_reads = s.free_reads & ~kFreeEasy;
+        if (sites == 0 && hard_reads == 0) {
+            add(f.easy_jobs, 1), add(f.easy_net, net), add(f.slot_easy[slot], net);
+        } else if (std::popcount(sites) + std::popcount(hard_reads) == 1) {
+            if (sites) {
+                add(f.sole_site[std::countr_zero(sites)], 1), add(f.sole_site_net[std::countr_zero(sites)], net);
+            } else {
+                add(f.sole_read[std::countr_zero(hard_reads)], 1), add(f.sole_read_net[std::countr_zero(hard_reads)], net);
+            }
+        }
     }
 
     std::uint64_t start = 0;
@@ -464,7 +594,7 @@ inline void NoteOrdered(OrderedBit bit) {
             g_first_hard[(book * (Phases + 1) + p) * 2 + (s.emitted ? 1 : 0)].fetch_add(1, std::memory_order_relaxed);
             g_first_bit[book * OrdBits + bit].fetch_add(1, std::memory_order_relaxed);
         };
-        if (!s.hard_seen) s.hard_seen = true, note(0);
+        if (!s.hard_seen) s.hard_seen = true, note(0), s.first_bit = std::uint8_t(bit), s.first_phase = std::uint8_t(p); // free1
         if (!s.book_seen && (m & kOrdRecorded) == 0) s.book_seen = true, note(1);
     }
     s.job_bits |= m;

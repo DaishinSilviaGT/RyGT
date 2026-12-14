@@ -895,6 +895,7 @@ bool NativeRenderer::RefreshMirror(Mirror& mirror) {
         if (map_count) MapReadPages(MapMirrorDirty, mirror.begin, mirror.end, MapValue); // FEAT-SGT-079
         return true;
     }
+    Native::LockTime::NoteFreeRead(Native::LockTime::FreeMirrorDirty); // FEAT-SGT-079 (free1)
     // PERF-SGT-062: with a list open (no Begin() that could make or drop mirrors), the pages are
     // copied at the commit; a failure there binds the work again at once.
     if (Ctx().stream.list && QueueCommit(CommitKind::RefreshMirror, &mirror)) {

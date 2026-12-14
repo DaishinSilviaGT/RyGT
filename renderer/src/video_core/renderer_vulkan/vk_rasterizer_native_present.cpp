@@ -1838,6 +1838,122 @@ static void ReportOrderedWork(u32 slots, double per, double ticks_per_ns, double
                 fr(fd[FH + FB + FE + 1]), fr(fd[FH + FB + FE]));
 }
 
+// FEAT-SGT-079 (free1, SHADGT_RECORDER_B_FREE=1 with SHADGT_RECORDER_B_LOCKTIME=1; stage 1, counting
+// only): the draw jobs that are free candidates, what they turned out to do, and the state only
+// `mutex` protects that the ones with no hard bit touched (the read inventory's sites and marks).
+// Global counts, the change since the last line, a frame; ms are ordered1's net time.
+static void ReportFreeJobs(u32 slots, double per, double ticks_per_ns, bool prime) {
+    namespace L = Native::LockTime;
+    namespace T = Native::OrderedTiming;
+    L::g_free_site_mask.store(T::kMutexOnlySites, std::memory_order_relaxed);
+    if (!L::FreeOn()) return;
+    if (prime && L::FreeAsked() != '1') {
+        LOG_WARNING(Render_Vulkan, "FEAT-SGT-079 free1: SHADGT_RECORDER_B_FREE={} is not built; it counts as "
+                                   "stage 1 (no job skips the turn or the mutex)",
+                    L::FreeAsked());
+    }
+    L::FreeCounts& f = L::g_free;
+    constexpr u32 B = L::OrdBits, P = L::Phases + 1, S = 64, Rd = L::FreeReads, K = 16;
+    enum : u32 {
+        oCand, oCandN, oClean, oCleanN, oEasy, oEasyN, oAll, oAllN, oCandDraw, oDrawNot, oTouch, oTouchN,
+        oRo, oRoN, oRoGb, oRoGbN, oCls, oClsN = oCls + 3, oBit = oClsN + 3, oPh = oBit + B, oSite = oPh + P,
+        oRead = oSite + S, oSoleSite = oRead + Rd, oSoleSiteN = oSoleSite + S, oSoleRead = oSoleSiteN + S,
+        oSoleReadN = oSoleRead + Rd, oSlotAll = oSoleReadN + Rd, oSlotClean = oSlotAll + K, oSlotEasy = oSlotClean + K,
+        N = oSlotEasy + K
+    };
+    std::array<u64, N> now{};
+    const auto ld = [](const std::atomic<u64>& c) { return c.load(std::memory_order_relaxed); };
+    now[oCand] = ld(f.cand_jobs), now[oCandN] = ld(f.cand_net), now[oClean] = ld(f.clean_jobs);
+    now[oCleanN] = ld(f.clean_net), now[oEasy] = ld(f.easy_jobs), now[oEasyN] = ld(f.easy_net);
+    now[oAll] = ld(f.all_jobs), now[oAllN] = ld(f.all_net), now[oCandDraw] = ld(f.cand_draw_only);
+    now[oDrawNot] = ld(f.draw_only_not_cand), now[oTouch] = ld(f.touched_jobs), now[oTouchN] = ld(f.touched_net);
+    now[oRo] = ld(f.ro_jobs), now[oRoN] = ld(f.ro_net), now[oRoGb] = ld(f.ro_gb_jobs), now[oRoGbN] = ld(f.ro_gb_net);
+    for (u32 i = 0; i < 3; ++i) now[oCls + i] = ld(f.cls_jobs[i]), now[oClsN + i] = ld(f.cls_net[i]);
+    for (u32 i = 0; i < B; ++i) now[oBit + i] = ld(f.hard_bit[i]);
+    for (u32 i = 0; i < P; ++i) now[oPh + i] = ld(f.hard_phase[i]);
+    for (u32 i = 0; i < S; ++i) now[oSite + i] = ld(f.site_jobs[i]);
+    for (u32 i = 0; i < Rd; ++i) now[oRead + i] = ld(f.read_jobs[i]);
+    for (u32 i = 0; i < S; ++i) now[oSoleSite + i] = ld(f.sole_site[i]), now[oSoleSiteN + i] = ld(f.sole_site_net[i]);
+    for (u32 i = 0; i < Rd; ++i) now[oSoleRead + i] = ld(f.sole_read[i]), now[oSoleReadN + i] = ld(f.sole_read_net[i]);
+    for (u32 i = 0; i < K; ++i) {
+        now[oSlotAll + i] = ld(f.slot_all[i]), now[oSlotClean + i] = ld(f.slot_clean[i]);
+        now[oSlotEasy + i] = ld(f.slot_easy[i]);
+    }
+    static std::array<u64, N> seen{};
+    std::array<u64, N> d{};
+    for (u32 i = 0; i < N; ++i) d[i] = now[i] - seen[i];
+    seen = now;
+    if (prime) return;
+    const auto fr = [&](u64 n) { return double(n) / per; };
+    const auto ms = [&](u64 ticks) { return double(ticks) / ticks_per_ns / 1e6 / per; };
+    const auto pct = [](u64 a, u64 b) { return b ? 100.0 * double(a) / double(b) : 0.0; };
+    static constexpr std::array<const char*, B> bits{
+        "region", "mirror", "buffer generation", "registry", "view", "pipeline", "sampler",
+        "pending writes/mirrors", "write-back", "picture state", "copy/fill/clear", "barrier",
+        "global barrier", "page take", "[c] stamps", "[c] sampler line", "[c] shared set", "[c] layer check",
+        "[c] mirror queued"};
+    static constexpr std::array<const char*, P> phases{"map", "picture", "pipeline", "binding", "emit", "writeback",
+                                                       "bind stages", "bind vertices", "bind pass", "bind prepared",
+                                                       "none"};
+    static constexpr std::array<const char*, Rd> reads{
+        "texture extent clamp*", "bind hash*", "HUD batch flag*", "per-frame drop flag*", "ahead arena counters*",
+        "texture hit quiet test", "buffer hit stamped in place", "rewrite flags", "rewrite work",
+        "new list", "targets off the memo", "write-backs with GPU writes", "prepare images with work",
+        "long sets upkeep", "per-frame drop due", "mirror with dirty pages", "HUD batch closed", "picture written",
+        "fill history forgotten", "CPU write-back test", "write-back queued", "pipeline full lookup",
+        "long set unlocked", "S7/S8 hooks"};
+    std::string by_bit, by_phase, by_site, by_read, by_slot, sole;
+    for (u32 i = 0; i < B; ++i)
+        if (d[oBit + i]) by_bit += fmt::format("{}{} {:.1f}", by_bit.empty() ? "" : ", ", bits[i], fr(d[oBit + i]));
+    for (u32 i = 0; i < P; ++i)
+        if (d[oPh + i]) by_phase += fmt::format("{}{} {:.1f}", by_phase.empty() ? "" : ", ", phases[i], fr(d[oPh + i]));
+    for (u32 i = 0; i < S && i < T::SiteCount; ++i)
+        if (d[oSite + i]) by_site += fmt::format("{}{} {:.1f}", by_site.empty() ? "" : ", ", T::kName[i], fr(d[oSite + i]));
+    for (u32 i = 0; i < Rd; ++i)
+        if (d[oRead + i]) by_read += fmt::format("{}{} {:.1f}", by_read.empty() ? "" : ", ", reads[i], fr(d[oRead + i]));
+    for (u32 i = 0; i < S && i < T::SiteCount; ++i)
+        if (d[oSoleSite + i]) sole += fmt::format("{}{} {:.1f} ({:.2f} ms)", sole.empty() ? "" : ", ", T::kName[i],
+                                         fr(d[oSoleSite + i]), ms(d[oSoleSiteN + i]));
+    for (u32 i = 0; i < Rd; ++i)
+        if (d[oSoleRead + i]) sole += fmt::format("{}{} {:.1f} ({:.2f} ms)", sole.empty() ? "" : ", ", reads[i],
+                                         fr(d[oSoleRead + i]), ms(d[oSoleReadN + i]));
+    // The overlap bound: a slot's clean time can at most run beside the other slots' job time;
+    // the sum can at most be the job time of all slots but the busiest.
+    double bound_clean = 0, bound_easy = 0;
+    u64 all_jobs_net = 0, busiest = 0;
+    for (u32 i = 0; i < slots && i < K; ++i) all_jobs_net += d[oSlotAll + i], busiest = std::max(busiest, d[oSlotAll + i]);
+    for (u32 i = 0; i < slots && i < K; ++i) {
+        if (d[oSlotAll + i] == 0) continue;
+        const u64 others = all_jobs_net - d[oSlotAll + i];
+        bound_clean += ms(std::min(d[oSlotClean + i], others));
+        bound_easy += ms(std::min(d[oSlotEasy + i], others));
+        by_slot += fmt::format("{}slot {} jobs {:.2f} ms, clean {:.2f}, clean but for * {:.2f}",
+                               by_slot.empty() ? "" : "; ", i, ms(d[oSlotAll + i]), ms(d[oSlotClean + i]),
+                               ms(d[oSlotEasy + i]));
+    }
+    bound_clean = std::min(bound_clean, ms(all_jobs_net - busiest));
+    bound_easy = std::min(bound_easy, ms(all_jobs_net - busiest));
+    LOG_WARNING(Render_Vulkan,
+                "FEAT-SGT-079 free1 stage 1 (a frame; counting only, the turn and mutex as before; ms net): jobs "
+                "{:.1f} ({:.2f} ms); free candidates (draws) {:.1f} ({:.2f} ms; of them draw-only by ordered1 {:.1f}; "
+                "draw-only jobs not candidates {:.1f}): no ordered bit {:.1f} ({:.2f} ms), commuting only {:.1f} "
+                "({:.2f} ms), turned hard {:.1f} ({:.2f} ms) | turned hard by first hard bit: {} | by its phase: {} "
+                "|| freed class (no hard bit): touched mutex-only state {:.1f} ({:.2f} ms; must be 0 for a class "
+                "to free; each entry below costs its jobs), clean {:.1f} ({:.2f} ms, {:.1f}% of job time), clean "
+                "but for the one-value marks (*) {:.1f} ({:.2f} ms, {:.1f}%) | by site entered: {} | by mark: {} | the only touch but * (what fixing it alone frees): {} "
+                "|| by slot: {} | overlap bound (each slot's clean time against the others' job time, not a "
+                "forecast): clean {:.2f} ms, clean but for * {:.2f} ms || all jobs, copies/barriers only {:.1f} "
+                "({:.2f} ms), of them with a global barrier (through FlushWritebacks: not free as recorded) "
+                "{:.1f} ({:.2f} ms), without {:.1f} ({:.2f} ms)",
+                fr(d[oAll]), ms(d[oAllN]), fr(d[oCand]), ms(d[oCandN]), fr(d[oCandDraw]), fr(d[oDrawNot]),
+                fr(d[oCls]), ms(d[oClsN]), fr(d[oCls + 1]), ms(d[oClsN + 1]), fr(d[oCls + 2]), ms(d[oClsN + 2]),
+                by_bit.empty() ? "none" : by_bit, by_phase.empty() ? "none" : by_phase, fr(d[oTouch]),
+                ms(d[oTouchN]), fr(d[oClean]), ms(d[oCleanN]), pct(d[oCleanN], d[oAllN]), fr(d[oEasy]),
+                ms(d[oEasyN]), pct(d[oEasyN], d[oAllN]), by_site.empty() ? "none" : by_site,
+                by_read.empty() ? "none" : by_read, sole.empty() ? "none" : sole, by_slot.empty() ? "none" : by_slot, bound_clean, bound_easy,
+                fr(d[oRo]), ms(d[oRoN]), fr(d[oRoGb]), ms(d[oRoGbN]), fr(d[oRo] - d[oRoGb]),
+                ms(d[oRoN] - d[oRoGbN]));
+}
 // FEAT-SGT-079 (SHADGT_RECORDER_B_LOCKTIME=1): the 10 s lines of lock_time.h, one per thread with a
 // slot (recorders, the sequencer) and a summary, written by the thread that counts the frame
 // (under `mutex`, once in 10 s). Per-frame means in ms; nothing is reset, each line is the change
@@ -1925,6 +2041,7 @@ static void ReportLockTime() {
         since_jobs_overlap = L::g_jobs.total.load(std::memory_order_relaxed);
         since_wait_overlap = L::g_waiting.total.load(std::memory_order_relaxed);
         ReportOrderedWork(slots, 1.0, 1.0, op_ns, true); // FEAT-SGT-079 (ordered1)
+        ReportFreeJobs(slots, 1.0, 1.0, true); // FEAT-SGT-079 (free1)
         LOG_WARNING(Render_Vulkan,
                     "FEAT-SGT-079 lock time on (SHADGT_RECORDER_B_LOCKTIME=1): a clock read costs {:.1f} ns, an "
                     "atomic add {:.1f} ns (uncontended); lines every 10 s",
@@ -2052,6 +2169,7 @@ static void ReportLockTime() {
         }
     }
     ReportOrderedWork(slots, per, ticks_per_ns, op_ns, false); // FEAT-SGT-079 (ordered1)
+    ReportFreeJobs(slots, per, ticks_per_ns, false); // FEAT-SGT-079 (free1)
     const auto cur_shared = flat_shared();
     std::array<u64, 3 * L::Kinds + L::Kinds * L::Kinds> ds{};
     for (u32 k = 0; k < ds.size(); ++k) ds[k] = cur_shared[k] - seen_shared[k];
@@ -2239,6 +2357,13 @@ std::optional<NativeRenderer::Display> NativeRenderer::FindDisplay(const VideoCo
     if (Native::LockTime::On()) { // FEAT-SGT-079 (LOCKTIME)
         Native::LockTime::NoteFrame();
         ReportLockTime();
+    } else if (Native::LockTime::FreeAsked() != '\0') [[unlikely]] { // FEAT-SGT-079 (free1)
+        static bool told = false;
+        if (!told) {
+            told = true;
+            LOG_WARNING(Render_Vulkan, "FEAT-SGT-079 free1: SHADGT_RECORDER_B_FREE is set but not in force: "
+                                       "it counts only with SHADGT_RECORDER_B_LOCKTIME=1");
+        }
     }
     BufferRouteFrame(); // FEAT-SGT-079 (BUFMEMO)
     if (HitsOn()) { // FEAT-SGT-079 (HITS): reads the last-use stamps below; the 10 s line

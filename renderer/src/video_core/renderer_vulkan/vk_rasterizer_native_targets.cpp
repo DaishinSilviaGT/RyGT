@@ -389,6 +389,7 @@ bool NativeRenderer::ResolveTargets(const AmdGpu::Regs& regs, const GraphicsPipe
     }();
     const bool memo = reuse && Native::WatchedTextures().empty() && !r.FrameDumpActive();
     if (memo && TargetsFromMemo(regs, pipeline, out)) return true;
+    Native::LockTime::NoteFreeRead(Native::LockTime::FreeTargetsOffMemo); // FEAT-SGT-079 (free1)
     const u64 generation = registry->Generation() + unmap_generation.load(std::memory_order_relaxed);
     bool htile_meta = false;
     const auto& key = pipeline.GetGraphicsKey();

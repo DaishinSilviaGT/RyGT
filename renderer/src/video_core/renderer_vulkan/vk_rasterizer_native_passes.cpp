@@ -1570,8 +1570,10 @@ NativeRenderer::Stream& NativeRenderer::Begin() {
     CtxCheck(1);
     Native::OrderedTiming::Scope ordered_timing{Native::OrderedTiming::Begin}; // DIAG-SGT-023
     // DLSS-GT7-001: work other than a HUD draw of the open batch runs after the batch.
+    Native::LockTime::NoteFreeRead(Native::LockTime::FreeHudFlag); // FEAT-SGT-079 (free1)
     if (temporal.hud_batch_open && !Ctx().display_draw_now) {
         GateNote(GateSite::HudBatch); // FEAT-SGT-079
+        Native::LockTime::NoteFreeRead(Native::LockTime::FreeHudClose); // FEAT-SGT-079 (free1)
         CloseHudBatch();
     }
     Stream& s = Ctx().stream;
@@ -1579,6 +1581,7 @@ NativeRenderer::Stream& NativeRenderer::Begin() {
     if (s.list) {
         return s;
     }
+    Native::LockTime::NoteFreeRead(Native::LockTime::FreeNewList); // FEAT-SGT-079 (free1)
     // Zero permanently disables receipts after incarnation overflow.
     s.upload_incarnation=s.upload_incarnation && s.upload_incarnation!=UINT64_MAX ? s.upload_incarnation+1 : 0;
     UploadMemoFor(this).Clear(); // new list: old upload-buffer bindings cannot be reused

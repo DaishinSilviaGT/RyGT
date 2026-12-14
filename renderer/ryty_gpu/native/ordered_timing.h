@@ -128,6 +128,22 @@ inline constexpr std::array<std::uint8_t, SiteCount> kLockPhase = [] {
     return p;
 }();
 
+/// FEAT-SGT-079 (free1): the read inventory's sites counted when entered at all: each reads or
+/// writes state only the renderer's `mutex` protects before any per-job early test. Begin,
+/// Targets, PerFrameDrops, PrepareImages, WritebacksBefore, ApplyRewrite, LongSetsUpkeep,
+/// RefreshMirror and NoteWrites are counted by LockTime::NoteFreeRead marks past their early tests instead;
+/// RegistryFind (shard locks) and PipelineLookup (the cache's shared lookup lock) are not
+/// counted; the totals and phases hold no state.
+inline constexpr std::uint64_t kMutexOnlySites = [] {
+    std::uint64_t m = 0;
+    for (const Site s : {MakeRegion, RefreshRegion, SortRegionWrites, MirrorBuffer, MakePendingMirrors,
+                         DropMirrors, GatherOnGpu, SnapshotRange, Import, RegionPlan, GlobalBarrier,
+                         FlushWritebacks, RefreshSources, MakeImage, CommitPrepared, Splice,
+                         FindDisplay, FillCopyWrite, Mapping}) {
+        m |= std::uint64_t{1} << s;
+    }
+    return m;
+}();
 #ifdef SHADGT_DIAGNOSTICS
 inline bool Enabled() {
     static const bool on = [] {

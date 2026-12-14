@@ -1898,6 +1898,7 @@ void NativeRenderer::RecordDraw(bool is_indexed, u32 index_offset, const Indirec
             return !(env && env[0] == '0');
         }();
         auto& clamp = VideoCore::g_texture_extent_clamp;
+        Native::LockTime::NoteFreeRead(Native::LockTime::FreeTexClamp); // FEAT-SGT-079 (free1)
         clamp = {};
         if (composition_clamp && Common::IsGt7() && RytyUpscale::GuestOutputDlss()) {
             const auto& layout = RytyUpscale::DlssLayout();

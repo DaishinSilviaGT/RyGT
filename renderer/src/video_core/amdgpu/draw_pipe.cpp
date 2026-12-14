@@ -575,6 +575,7 @@ void DrawPipe::RunSecond() {
             jobs_taken.store(number, std::memory_order_relaxed);
             {
                 Native::LockTime::JobScope job_time; // FEAT-SGT-079 (LOCKTIME)
+                Native::LockTime::MarkFreeCandidate(JobWork() == 1 || JobWork() == 2); // FEAT-SGT-079 (free1): a draw
                 work();
             }
             NoteOwnerJobDone(1);
@@ -1172,6 +1173,7 @@ void DrawPipe::Run(std::stop_token stop) {
             if (before_work_on.load(std::memory_order_acquire)) before_work();
             {
                 Native::LockTime::JobScope job_time; // FEAT-SGT-079 (LOCKTIME)
+                Native::LockTime::MarkFreeCandidate(JobWork() == 1 || JobWork() == 2); // FEAT-SGT-079 (free1): a draw
                 work();
             }
             if (job_info && (t_job_info & 0xff) != 2) NoteOwnerJobDone(0); // the first owner's

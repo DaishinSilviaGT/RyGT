@@ -348,9 +348,11 @@ void NativeRenderer::ApplyRewrite(Native::ImageEntry& entry) {
     MapScope map_route{map_count, MapSetRoute, MapDirect};
     registry->QueueUploadForUse(entry);
     using Rewrite = Native::ImageEntry::Rewrite;
+    Native::LockTime::NoteFreeRead(Native::LockTime::FreeRewriteFlags); // FEAT-SGT-079 (free1)
     if (entry.rewrite == Rewrite::None && !entry.stencil_clear_pending) {
         return;
     }
+    Native::LockTime::NoteFreeRead(Native::LockTime::FreeRewriteWork); // FEAT-SGT-079 (free1)
     // FIX-SGT-072 (review): after an attempt that failed for lack of memory in this frame, a
     // partial 3D fill waits for a later one (a failed allocation can take milliseconds).
     if (entry.volume_fill_failed_frame == frame && entry.rewrite == Rewrite::Clear &&

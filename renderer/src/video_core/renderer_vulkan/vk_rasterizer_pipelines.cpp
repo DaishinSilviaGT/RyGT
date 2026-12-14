@@ -78,6 +78,7 @@ const GraphicsPipeline* Rasterizer::AcquireGraphicsPipeline(const DrawIndirectPa
         if (const GraphicsPipeline* built = AcquireBuiltPipelineShared(params, owner)) {
             return built; // PERF-415
         }
+        Native::LockTime::NoteFreeRead(Native::LockTime::FreePipelineFull); // FEAT-SGT-079 (free1)
         std::array<SelectedStage, Shader::MaxStageTypes> stages{};
         const GraphicsPipeline* pipeline;
         {
@@ -209,6 +210,7 @@ const GraphicsPipeline* Rasterizer::AcquireGraphicsPipeline(const DrawIndirectPa
     if (const GraphicsPipeline* built = AcquireBuiltPipelineShared(params, owner)) {
         return built; // PERF-415
     }
+    Native::LockTime::NoteFreeRead(Native::LockTime::FreePipelineFull); // FEAT-SGT-079 (free1)
     std::array<SelectedStage, Shader::MaxStageTypes> stages{};
     const GraphicsPipeline* pipeline;
     {

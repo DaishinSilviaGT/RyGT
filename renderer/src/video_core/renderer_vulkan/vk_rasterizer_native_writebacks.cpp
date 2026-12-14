@@ -38,6 +38,7 @@ static bool GtsCpuWritebackNow(const Native::ImageEntry* entry) {
 // copy, a tiling dispatch and their barriers each) took 17% of the GPU's time in a GPU Trace.
 // SHADGT_NATIVE_WRITEBACK_EACH=1: after each draw, as before.
 void NativeRenderer::QueueWriteback(const Native::ImageEntry* entry) {
+    Native::LockTime::NoteFreeRead(Native::LockTime::FreeWritebackQueued); // FEAT-SGT-079 (free1)
     static const bool each = [] {
         const char* env = std::getenv("SHADGT_NATIVE_WRITEBACK_EACH");
         return env && env[0] == '1';
@@ -141,6 +142,7 @@ void NativeRenderer::WritebacksBefore(DrawBindings& b) {
     Native::OrderedTiming::Scope ordered_timing{Native::OrderedTiming::WritebacksBefore}; // DIAG-SGT-023
     if (b.failed) return;
     if (b.gpu_writes.empty()) return;
+    Native::LockTime::NoteFreeRead(Native::LockTime::FreeWritebacksWork); // FEAT-SGT-079 (free1)
     bool needs_region_writeback = false;
     if (NativeRegionWritebackEnabled()) for (const auto [address, size] : b.gpu_writes) {
         if (!size) continue;
@@ -900,12 +902,14 @@ void NativeRenderer::PrepareImages(std::span<const Native::ImageEntry* const> bo
     });
     const bool uploads = bound_stale || registry->HasPendingUploads();
     const bool s5 = s5_books.load(std::memory_order_relaxed) != nullptr; // FEAT-SGT-079 (S5)
+    if (Native::LockTime::FreeOn() && (S8() || (s5 && S7()))) Native::LockTime::NoteFreeRead(Native::LockTime::FreeDownstreamHooks); // FEAT-SGT-079 (free1)
     std::vector<std::shared_ptr<Native::UploadTicket>> s7_open; // FEAT-SGT-079 (S7)
     if (s5 && S7()) [[unlikely]] S7Collect(Ctx().stream, bound, s7_open);
     if (!init && !uploads && s7_open.empty()) {
         if (s5) [[unlikely]] S5Uses(Ctx().stream, bound);
         return;
     }
+    Native::LockTime::NoteFreeRead(Native::LockTime::FreePrepareWork); // FEAT-SGT-079 (free1)
     GateNote(GateSite::Images); // FEAT-SGT-079: device-wide queues, recorded by who comes first
     if (ahead_books) { // FEAT-SGT-079 (counted in turn): init is known at the start, uploads not
         if (init) AheadNote(AheadImageInit);

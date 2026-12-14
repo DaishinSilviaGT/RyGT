@@ -827,6 +827,7 @@ void NativeRenderer::BindBuffers(const Shader::Info& stage, const AmdGpu::Regs& 
                     b.push.AddOffset(binding.buffer, memo_found->adjust);
                     Ctx().last_bound = Bound::InPlace;
                     g_bind_hash = stage.pgm_hash; // DIAG-SGT-003
+                    Native::LockTime::NoteFreeRead(Native::LockTime::FreeBindHash); // FEAT-SGT-079 (free1)
                     if (vsharp.GetStride() == 144) {
                         b.diag_records = base; // DIAG-214 (diagnosis)
                     }
@@ -885,6 +886,7 @@ void NativeRenderer::BindBuffers(const Shader::Info& stage, const AmdGpu::Regs& 
                             route_check = e;
                         } else {
                             g_bind_hash = stage.pgm_hash; // DIAG-SGT-003
+                            Native::LockTime::NoteFreeRead(Native::LockTime::FreeBindHash); // FEAT-SGT-079 (free1)
                             if (vsharp.GetStride() == 144) {
                                 b.diag_records = base; // DIAG-214 (diagnosis)
                             }
@@ -960,6 +962,7 @@ void NativeRenderer::BindBuffers(const Shader::Info& stage, const AmdGpu::Regs& 
             }();
             auto* readable_direct = r.buffer_cache.GetDirectMemory();
             g_bind_hash = stage.pgm_hash; // DIAG-SGT-003
+            Native::LockTime::NoteFreeRead(Native::LockTime::FreeBindHash); // FEAT-SGT-079 (free1)
             if (bindable) size = Native::ReadableBindingSize(base, size, desc.is_written,
                 readable_cut, readable_direct != nullptr,
                 [&](u64 a, u64 n) { std::shared_lock lock{buffer_map_mutex}; return RegionOver(a, n) != nullptr; },
@@ -1706,6 +1709,9 @@ void NativeRenderer::BindTextures(const Shader::Info& stage, const AmdGpu::Regs&
                              // PERF-SGT-062: work queued ahead in this bind may still set
                              // one of these flags when it is committed.
                              !Ctx().commit.Pending();
+                if (Native::LockTime::FreeOn() && QuietTextureBinds() && !storage && read_clean_sources) {
+                    Native::LockTime::NoteFreeRead(Native::LockTime::FreeTextureFlags); // FEAT-SGT-079 (free1)
+                }
                 if (quiet && entry->from_cpu) {
                     quiet = !entry->needs_upload.load(std::memory_order_acquire) &&
                             entry->gpu_rewritten.load(std::memory_order_relaxed) <=
@@ -2250,6 +2256,7 @@ bool NativeRenderer::AheadAllocate(u32 size, u64& position, u8*& data) {
 bool NativeRenderer::AheadCommit(u64 position, u32 size, vk::DescriptorBufferInfo& info) {
     auto& arena = ahead_arena;
     if (!arena.buffer) return false;
+    Native::LockTime::NoteFreeRead(Native::LockTime::FreeAheadCounters); // FEAT-SGT-079 (free1)
     const u64 bytes = Common::AlignUp<u64>(size, AheadArena::Align);
     const u64 capacity = arena.capacity;
     const u64 offset = position & (capacity - 1);
@@ -2341,6 +2348,7 @@ void NativeRenderer::LongSetsUpkeep() {
     if (skip_empty_long_sets_upkeep && !some && !long_sets_over_limit.load(std::memory_order_acquire)) {
         return;
     }
+    Native::LockTime::NoteFreeRead(Native::LockTime::FreeLongSetsWork); // FEAT-SGT-079 (free1)
     std::unique_lock<std::mutex> lock{long_sets_mutex, std::defer_lock};
     if (ParallelRecordingRequested() || AnyBinder()) lock.lock(); // FEAT-SGT-022: the binder's too
     if (some) DropLongSets(dead);
@@ -3141,6 +3149,7 @@ void NativeRenderer::PushBindingsWith(const Pipeline& pipeline, vk::PipelineBind
         std::unique_lock<std::mutex> long_lock{long_sets_mutex, std::defer_lock};
         if (long_lived) {
             if (long_sets_locked) long_lock.lock();
+            else Native::LockTime::NoteFreeRead(Native::LockTime::FreeLongSetsUnlocked); // FEAT-SGT-079 (free1)
             if (const auto kept = long_sets.entries.Find(key_hash, key_check)) {
                 sets[index] = kept;
                 ++long_sets.hits;
