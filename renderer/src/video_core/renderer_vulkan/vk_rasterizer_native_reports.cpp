@@ -818,9 +818,13 @@ static void ReportOrderedFraction(u64 frame) {
 void NativeRenderer::Report() {
     ReportOrderedFraction(frame); // DIAG-SGT-023
     // PERF-SGT-337: everything below is due every 10 s; one draw in a stride looks at the clock.
-    if (!report_poll.Due()) {
+    // FEAT-SGT-079 (free21): with FREE_DEPTH=2 each recorder counts its own stride, and a draw without `mutex`
+    // takes it once its report is due (what follows is `mutex`'s).
+    static thread_local Native::PollStride t_report_poll{Native::ClockPollDraws()};
+    if (!(Native::LockTime::FreeDepth() >= 2 ? t_report_poll : report_poll).Due()) {
         return;
     }
+    Native::LockTime::FreeTakeAt(Native::LockTime::PointReport);
     if (versions_mode != 0) {
         ReportVersions(); // FEAT-SGT-079
     }
@@ -873,6 +877,7 @@ void NativeRenderer::Report() {
         // under sampler_mutex: StoreLongSet takes that one inside long_sets_mutex.
         users_last = std::chrono::steady_clock::now();
         std::scoped_lock long_lock{long_sets_mutex};
+        Native::LockTime::LeafHold leaf_hold_879{Native::LockTime::LeafLongSets}; // FEAT-SGT-079 (free26)
         const auto thinned = long_sets.users.TakeStats();
         if (thinned.passes != 0) {
             LOG_INFO(Render_Vulkan,
@@ -1317,6 +1322,7 @@ static_assert(timing_names.size() == static_cast<std::size_t>(Native::Parallel::
     }
     {
     std::scoped_lock long_lock{long_sets_mutex};
+    Native::LockTime::LeafHold leaf_hold_1323{Native::LockTime::LeafLongSets}; // FEAT-SGT-079 (free26)
     if (long_sets.hits + long_sets.made != 0) {
         LOG_INFO(Render_Vulkan,
                  "PERF-GTS-375 (10 s): sets kept across lists: {} reused, {} made ({} in the set "
@@ -1409,14 +1415,18 @@ static_assert(timing_names.size() == static_cast<std::size_t>(Native::Parallel::
     }
     {
         std::scoped_lock recycle_lock{recycle_mutex};
+        Native::LockTime::LeafHold leaf_hold_1415{Native::LockTime::LeafRecycle}; // FEAT-SGT-079 (free26)
         if (recycle_taken + recycle_made + recycle_pooled != 0) {
             LOG_INFO(Render_Vulkan,
                      "PERF-SGT-021 (10 s): per-frame texture images: {} taken from the pool, {} "
-                     "made, {} put back ({} after a few idle frames); {} free, {} known",
+                     "made, {} put back ({} after a few idle frames); {} free, {} known; FEAT-SGT-079 "
+                     "(free9): takes refused while a job begun before the image came back still ran {}; free25e: "
+                     "pooled images not of their pool's shape, dropped since the start (must be 0) {}",
                      recycle_taken, recycle_made, recycle_pooled, recycle_early,
-                     recycle_free, recycle_keys.size());
+                     recycle_free, recycle_keys.size(), recycle_held,
+                     recycle_wrong_shape.load(std::memory_order_relaxed));
         }
-        recycle_taken = recycle_made = recycle_pooled = recycle_early = 0;
+        recycle_taken = recycle_made = recycle_pooled = recycle_early = recycle_held = 0;
     }
     if (!stats.miss_diag_evicted.empty()) {
         const auto top = [](std::unordered_map<std::string, uint32_t>& counts) {

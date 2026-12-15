@@ -25,6 +25,7 @@
 
 #include "common/lean_mutex.h"
 #include "common/types.h"
+#include "ryty_gpu/native/descriptor_dead_handles.h"
 #include "ryty_gpu/native/recent_fills.h"
 #include "ryty_gpu/native/rhi/rhi.h"
 #include "video_core/renderer_vulkan/sample_locations.h"
@@ -145,7 +146,24 @@ struct UploadTicket {
     std::atomic<bool> cancelled{false}; ///< a recorder uploaded the texture where no point could go
     std::atomic<u32> settles{0};
     bool settled = false, taker_ran = false; ///< command thread only
+    /// FEAT-SGT-079 (free25c): the ticket owns its snapshot and its own untile scratch (`staging` and
+    /// `scratch` wrap them): the sequencer lets them go at the settle, so they outlive every point
+    /// replayed before it, whichever recorder's list holds the point (free25b's device fault: a ticket
+    /// copy the sequencer recorded wrote to 0x0). And the picture's image, when its entry gives it up
+    /// (into the recycle pool or freed) while the ticket is open: held here with its untile parameters
+    /// (`given_up` set; the upload still goes in) until the ticket goes, so no point ever records against
+    /// a freed or reused image.
+    std::unique_ptr<Rhi::Buffer> owned_staging, owned_scratch, held_params;
+    std::unique_ptr<Rhi::Image> held_image;
+    std::atomic<bool> given_up{false};
+    /// free25c: for the per-command checkpoint record of the copy (SHADGT_LOST_CHECKPOINTS=1).
+    u32 width = 0, height = 0, depth = 0, mips = 0, layers = 0, format = 0;
+    u64 made_job = 0, staging_size = 0;
 };
+/// FEAT-SGT-079 (free25c): `entry` gives its image up (the recycle pool or freed): an open ticket
+/// takes it and its untile parameters (held until the ticket goes). true: the image is the ticket's now.
+bool HoldImageForTicket(ImageEntry& entry);
+inline std::atomic<u64> g_s7_held{0}; ///< free25c: images a ticket held (counted)
 
 /// NAT-111: a render target a texture is made of, and where its picture goes.
 struct SourceLink {
@@ -155,6 +173,7 @@ struct SourceLink {
 
 class ImageEntry {
 public:
+    ~ImageEntry(); ///< FEAT-SGT-079 (free25c): an open S7 ticket takes the image (HoldImageForTicket)
     VideoCore::ImageInfo info;
     std::unique_ptr<Rhi::Image> image;
     /// PERF-314: a write-back's re-tiling buffers (linear and tiled scratch, tiling parameters),
@@ -183,6 +202,38 @@ public:
     std::vector<u64> sub_versions;
     /// NAT-111: on a texture, a source was drawn since the renderer last copied them in.
     std::atomic<bool> sources_dirty{false};
+    /// FEAT-SGT-079 (free30): the highest job that took `sources_dirty` (0: none). A reader of an earlier job finds
+    /// the flag clear for that later job's copy, not its own: it looks as of its job (NativeRenderer::RefreshSources).
+    std::atomic<u64> sources_clear_job{0};
+    /// FEAT-SGT-079 (free30): the picture's writes by version (job << 16 | n), so a reader sees them as of its
+    /// job: the latest 64, sorted by version; what older ones left is in the base (per mip * layers + layer once
+    /// a write of part of it is dropped; base_all before that). Made at the first write with free30 on; under
+    /// sources_mutex.
+    struct WritesByJob {
+        struct Point {
+            u64 version;
+            u16 mip, mips, layer, layers; ///< mips 0: every subresource
+        };
+        std::vector<Point> points;
+        std::vector<u64> base_subs;
+        u64 base_all = 0; ///< the highest dropped write of the whole picture
+        u64 base_top = 0; ///< the highest dropped write of any part (a reader below it is late)
+    };
+    std::unique_ptr<WritesByJob> writes_by_job;
+    /// FEAT-SGT-079 (free30): on a texture, the source versions its copies put in, by the job that recorded the
+    /// copy (key: mip << 16 | layer): the latest 128 in arrival order, the older folded into the base. Under
+    /// sources_mutex.
+    struct HeldByJob {
+        struct Point {
+            u64 job;
+            u32 key;
+            u64 version;
+        };
+        std::vector<Point> points;
+        std::vector<std::pair<u32, u64>> base;
+        u64 base_job = 0; ///< the highest job folded (a reader below it is late)
+    };
+    std::unique_ptr<HeldByJob> held_by_job;
     /// NAT-108: uploads since the renderer last looked (its report of busy textures).
     std::atomic<u32> upload_count{0};
     /// NAT-109: hash of the guest bytes last uploaded (small textures; 0: none), so a texture
@@ -214,6 +265,8 @@ public:
     /// goes. `foreign_clock`: the renderer's write clock when GPU work last wrote its memory
     /// other than into the picture.
     u64 made_frame = 0;
+    /// FEAT-SGT-079 (free18): the job that made it (0: none known; ImageRegistry::g_job_now).
+    u64 made_job = 0;
     /// DIAG-197 (diagnosis): why it was last marked stale (Stale, or 255: not yet).
     u8 last_stale = 255;
     /// FIX-202: the renderer's write clock when a storage buffer much larger than this small
@@ -278,6 +331,16 @@ public:
     /// wrote it (samples 0: the standard ones), which its layout changes must carry. Recorder
     /// thread only, set in draw order.
     mutable Vulkan::SampleLocations::Pattern written_locations{};
+    /// FEAT-SGT-079 (free26): the same positions by the job that wrote them, by any recorder: the points where
+    /// they change, sorted by job (64 at most; the earliest dropped into `base`), made at the first such write;
+    /// read as of the reader's job. Under the renderer's locations lock (NativeRenderer::NoteWrittenLocations).
+    struct LocationsByJob {
+        Vulkan::SampleLocations::Pattern base{}; ///< before the first point (from base_job on)
+        u64 base_job = 0;                         ///< 0: since ever; else readers below it miss
+        u64 max_read = 0;                         ///< the highest job that read it (a later write below: late)
+        std::vector<std::pair<u64, Vulkan::SampleLocations::Pattern>> points;
+    };
+    mutable std::unique_ptr<LocationsByJob> written_by_job;
     /// FEAT-SGT-079 (KEEPS, SHADGT_RECORDER_B_KEEPS=1): 0 in the registry, 1 taken out and kept,
     /// 2 its image and views released (the shell waits a while, so a late reader finds this).
     std::atomic<u8> keep_state{0};
@@ -302,6 +365,10 @@ public:
     /// FEAT-SGT-079 (KEEPS): a kept picture's video memory goes (views, image, write-back
     /// buffers; each freed by the device once the GPU is done), its shell stays (keep_state 2).
     void ReleaseForKeep() {
+        if (image) { // FEAT-SGT-079 (free25d): the image check's side entry (destroyed later by the device)
+            DeadHandles::Retiring(image->NativeHandle(), DeadHandles::DeadImage, "a picture released (KEEPS)",
+                                  info.guest_address, info.guest_address + info.guest_size);
+        }
         {
             std::scoped_lock lock{views_mutex};
             views.clear();
@@ -464,6 +531,13 @@ public:
     void SetImageFactory(ImageFactory factory) {
         image_factory = std::move(factory);
     }
+    /// FEAT-SGT-079 (free25e): given an image the factory made that goes unused (another thread made the
+    /// texture meanwhile), with its usage and features, before it would be destroyed; it may take the image.
+    /// Not under the registry's locks.
+    using ImageUnused = std::function<void(std::unique_ptr<Rhi::Image>&, u32, u64)>;
+    void SetImageUnused(ImageUnused unused) {
+        image_unused = std::move(unused);
+    }
     /// NAT-100: how much of a guest range is mapped (uploads copy only that much).
     void SetBackingValidator(std::function<bool(VAddr, u64)> validate) {
         backing_validator = std::move(validate);
@@ -513,7 +587,10 @@ public:
         s7_hooks = std::move(hooks);
     }
     /// FEAT-SGT-079 (S7, command thread): records a ticket's upload into `native_cmdbuf`.
-    void RecordTicket(u64 native_cmdbuf, const UploadTicket& ticket);
+    /// FEAT-SGT-079 (free25e): false (nothing recorded, counted in s7_refused) when a region is outside the
+    /// image the ticket took (its description, captured with the regions at the take).
+    bool RecordTicket(u64 native_cmdbuf, const UploadTicket& ticket);
+    std::atomic<u64> s7_refused{0}; ///< free25e: S7 copies refused, regions outside the image (must be 0)
     /// FEAT-SGT-079 (S7): uploads left on the recorder by reason, tickets made, their bytes, and
     /// the recorder's time on them (ns).
     /// Unchanged: its bytes hash as its last upload's (as today, nothing recorded); tickets_all
@@ -583,6 +660,12 @@ public:
     /// (null: off). Set once, before any reader can see it in use.
     static inline std::atomic<u64 (*)(const std::atomic<u64>&, u8)> g_gen_read{nullptr};
     static inline std::atomic<void (*)(std::atomic<u64>&, u8, u64)> g_gen_bump{nullptr};
+    /// FEAT-SGT-079 (free18; null: off): the job the calling thread records, stamped on a picture made;
+    /// and a render target made at an address where a texture of guest memory was made by a later job
+    /// (the target's job should have come first: that texture holds memory, not what the GPU drew).
+    static inline std::atomic<u64 (*)()> g_job_now{nullptr};
+    static inline std::atomic<void (*)(const ImageEntry& texture, const VideoCore::ImageInfo& target, u64 job)>
+        g_target_behind{nullptr};
 
     /// NAT-100: whether uploads are queued (RecordUploads has work).
     bool HasPendingUploads() {
@@ -661,6 +744,8 @@ public:
         upload_frame_now.store(frame, std::memory_order_relaxed);
     }
     std::atomic<u64> upload_frame_now{0};
+    /// FEAT-SGT-079 (free8): memory writes older than a picture's last write, left out (GpuWrote).
+    std::atomic<u64> older_writes_skipped{0};
     void QueueUploadForUse(ImageEntry& entry) {
         if (s7_hooks.use) [[unlikely]] s7_hooks.use(entry); // FEAT-SGT-079 (S7): a use
         if (entry.from_cpu && UploadDue(entry)) {
@@ -795,6 +880,7 @@ private:
     std::vector<std::unique_ptr<ImageEntry>>* keep_out = nullptr; ///< FEAT-SGT-079 (KEEPS)
     Rhi::Device& device;
     ImageFactory image_factory;
+    ImageUnused image_unused; ///< FEAT-SGT-079 (free25e)
     std::function<bool(VAddr, u64)> backing_validator;
     std::function<u64(VAddr, u64)> memory_clamp;
     std::function<void(ImageEntry&)> upload_hook;

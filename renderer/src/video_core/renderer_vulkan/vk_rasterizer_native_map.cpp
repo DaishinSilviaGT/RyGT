@@ -3,6 +3,7 @@
 // the switch off no hook calls in here. At SHADGT_RECORDER_B_DOWNSTREAM=9 (S9) the page books
 // kept here are the sequencer's own: it places and records region and mirror page copies from them.
 #include "video_core/renderer_vulkan/vk_rasterizer_native_internal.h"
+#include "video_core/renderer_vulkan/vk_lost_book.h" // FEAT-SGT-079 (free15)
 #include "core/guest_hash.h" // FEAT-SGT-079 (SHADGT_RECORDER_B_CHURN=1)
 #include <cstring>
 #include <map>
@@ -179,6 +180,10 @@ struct V1Intent {
     u64 seq = 0, job = 0;
     bool in_ring = false;
     std::vector<V1Entry> removed, added;
+    /// FEAT-SGT-079 (free24): the live index after this intent (what the publisher's v1_known became), and
+    /// its place in the publish order (seq may be keyed by job: MapJobKeys).
+    std::shared_ptr<const std::vector<V1Entry>> full;
+    u64 arrival = 0;
 };
 using V1Map = std::map<VAddr, std::pair<VAddr, void*>>; ///< begin -> (end, Mirror)
 /// A recorder thread's mirror view (flat, as the live index), rebuilt when the version moves or
@@ -250,6 +255,7 @@ struct V1GenBook {
 V1GenBook g_v1_gen;
 struct V1GenThread {
     std::array<u64, V1GenKinds> version{~u64{0}, ~u64{0}, ~u64{0}, ~u64{0}}, job{}, value{};
+    std::array<u64, V1GenKinds> ahead{}; ///< FEAT-SGT-079 (free14): the later jobs' bumps left out of value
     std::array<bool, V1GenKinds> filtered{};
     bool off = false;
     std::array<u64, V1GenKinds> reads{}, checks{};
@@ -264,6 +270,17 @@ void V1GenFlush(V1GenThread& t) {
     for (u32 k = 0; k < V1GenKinds; ++k) add(g.reads[k], t.reads[k]), add(g.checks[k], t.checks[k]);
     add(g.outside, t.outside), add(g.differs, t.differs), add(g.off_reads, t.off_reads);
     add(g.fast, t.fast), add(g.kept, t.kept);
+}
+// FEAT-SGT-079 (free14): a buffer generation (which 0 and 1) read as of a job that leaves later
+// jobs' bumps out is shown with how many it leaves out in the top bits. The memos store and
+// compare what is shown: a value read with nothing left out (outside a job, the live counter, or a
+// job with no later bump) and one read as of a job leaving bumps out were the same number when
+// they told different things. A memo made from the live map (live L, a later job's region change
+// in it) then answered a lower job after a bump that job must see (as of it: L + 1 - 1 = L) with
+// a buffer released since. The memos only compare for equality (the sums of generations too).
+u64 V1GenShown(u64 value, u64 ahead, u8 which) {
+    if (ahead == 0 || which > 1) return value;
+    return value + (std::min<u64>(ahead, 0xffff) << 48);
 }
 } // namespace
 
@@ -336,7 +353,7 @@ struct NativeRenderer::MapBooks {
     // 4. The sequencer's shadow.
     Counter seq{0};
     std::mutex queue_mutex; ///< leaf
-    std::map<u64, std::shared_ptr<MapEvent>> queued;
+    std::multimap<u64, std::shared_ptr<MapEvent>> queued; // FEAT-SGT-079 (free11): job keys may repeat
     Counter events_marked{}, events_queued{}, queued_applied{}, queue_dropped{};
     /// Sequencer only: the page books by page (dirty: the first and the last seq that filed
     /// it since it was taken).
@@ -358,6 +375,18 @@ struct NativeRenderer::MapBooks {
     std::array<Counter, 2> s9_tickets{}, s9_ticket_pages{}, s9_ticket_bytes{}, s9_recorder_ns{}, s9_left{};
     std::array<Counter, 2> s9_slots{}, s9_pages{}, s9_bytes{}, s9_skipped{}, s9_empty{}, s9_missing{};
     std::array<Counter, 2> s9_twice{}, s9_uses{}, s9_use_early{};
+    /// FEAT-SGT-079 (free10): of the skipped pages, those copied all the same (LostCopiesKept).
+    std::array<Counter, 2> s9_kept{};
+    /// free10: a ticket's pages the book has not due are copied anyway while draws may run out of
+    /// turn (FREE=2 or 3; at level 1 a skip does not occur). SHADGT_RECORDER_B_FREE_S9_SKIP=1
+    /// (test): skipped as in free9.
+    static bool LostCopiesKept() {
+        static const bool kept = [] {
+            const char* env = std::getenv("SHADGT_RECORDER_B_FREE_S9_SKIP");
+            return Native::LockTime::FreeConfigured() >= 2 && !(env && env[0] == '1');
+        }();
+        return kept;
+    }
     /// Region pages: copy kind against the recorder's old choice and the model against the live
     /// books (both must be 0 in turn), the recorder's choice used where the ticket cannot carry
     /// the sequencer's (must be 0), runs the sequencer found itself, pages whose downloads it
@@ -418,6 +447,7 @@ struct NativeRenderer::MapBooks {
     Counter s14_kept_pages{}, s14_no_region{}, s14_ns{}, s14_file_ns{};
     // FEAT-SGT-079 (S15): per writer kind (NativeRenderer::S15Kind) and count (S15Count).
     std::array<std::array<Counter, NativeRenderer::S15Counts>, NativeRenderer::S15Kinds> s15{};
+    Counter s15_filtered_writes{}; ///< FEAT-SGT-079 (free12): filtered makes for a write
     Counter s15_plans_refused{}, s15_ns{};
     std::atomic<u64> s12_kept_count{}; ///< s12_kept's size, read with no lock (S14)
     // FEAT-SGT-079 (S12): regions taken out, kept whole by the intent (seq) that took them out
@@ -426,9 +456,16 @@ struct NativeRenderer::MapBooks {
     struct S12Kept {
         std::vector<NativeRenderer::RegionNode> nodes;
         u64 job = 0, bytes = 0;
+        /// FEAT-SGT-079 (free7): with draws free, the highest job taken after the unlink: every
+        /// job up to it is recorded before the regions go (a higher job's free draw may still
+        /// read one through a memo); 0: not asked.
+        u64 stamp = 0;
+        u64 flight = 0; ///< free9: DrawPipe::FlightMark() at the (last) unlink
         bool applied = false;
         std::chrono::steady_clock::time_point at;
     };
+    u64 s12_free_keys = 0; ///< FEAT-SGT-079 (free7): keys of regions kept with no intent (under s12_mutex)
+    Counter s12_free_kept{}, s12_free_waits{}, s12_free_late{}; ///< free7: kept with no intent, sweeps that waited for the stamp, freed by the 1 s limit
     std::mutex s12_mutex;
     std::map<u64, S12Kept> s12_kept;
     std::unordered_set<const void*> s12_alive;
@@ -441,6 +478,7 @@ struct NativeRenderer::MapBooks {
     std::array<Counter, 2> s12_retired{};
     Counter s12_retired_bytes{}, s12_no_intent{}, s12_freed{}, s12_freed_bytes{}, s12_unrecorded{};
     Counter s12_no_witness{}, s12_view_kept{}, s12_view_freed{}, s12_recorder_ns{}, s12_ns{};
+    Counter s12_view_live{}; ///< FEAT-SGT-079 (free11): of free9's "freed", those the live map still holds
     std::atomic<u64> s12_longest_jobs{}, s12_longest_us{};
     std::atomic<u64> s12_max_job{}; ///< s10_max_job, for the 10 s line's sweep
     /// 0: every job below `job` is recorded; 1: one is not; 2: the job books cannot say.
@@ -489,6 +527,24 @@ struct NativeRenderer::MapBooks {
             for (auto it = s12_kept.begin(); it != s12_kept.end();) {
                 const u32 lower = it->second.applied ? S12Lower(it->second.job) : 1;
                 if (lower == 1) {
+                    ++it;
+                    continue;
+                }
+                // FEAT-SGT-079 (free7): and every job up to the stamp recorded (books unable to
+                // say: waited up to 1 s, then freed, counted).
+                if (const u64 stamp = it->second.stamp; stamp != 0) {
+                    // (as KEEPS's KeepLower: no job past the stamp taken yet, its books may be unwritten)
+                    const u32 up_to = MapPipe::JobsTaken() <= stamp ? 2u : S12Lower(stamp + 1);
+                    if (up_to == 1 || (up_to == 2 && from - it->second.at < std::chrono::seconds{1})) {
+                        Add(s12_free_waits);
+                        ++it;
+                        continue;
+                    }
+                    if (up_to == 2) Add(s12_free_late);
+                }
+                // FEAT-SGT-079 (free9): and no job begun before the unlink still runs.
+                if (!MapPipe::FlightClear(it->second.flight)) {
+                    Add(s12_free_waits);
                     ++it;
                     continue;
                 }
@@ -544,6 +600,16 @@ struct NativeRenderer::MapBooks {
     std::atomic<u64> v1_version{0};
     V1Map v1_map;
     u64 v1_max_job = 0;
+    /// FEAT-SGT-079 (free24): intents are diffs against the live index in publish order, applied in seq
+    /// order, which MapJobKeys makes job order; two recorders' changes of one entry published in the other
+    /// order do not match there (counted), and the sequencer's index then stayed apart from the live one
+    /// for good, every whole view compare differing and the views off. Sequencer only: the live index after
+    /// the last intent published that it applied (by arrival, counted under the map lock held
+    /// exclusively); when the log empties every published intent is applied, and the index is set from it.
+    u64 v1_arrivals = 0; ///< publishers (buffer_map_mutex held exclusively)
+    u64 v1_full_seq = 0; ///< (the arrival)
+    std::shared_ptr<const std::vector<V1Entry>> v1_full;
+    Counter v1_resyncs{}, v1_resync_differs{};
     std::atomic<bool> v1_poisoned{false}; ///< an intent past the log's cap: views stay off
     std::array<Counter, 2> v1_published{};
     Counter v1_removed{}, v1_added{}, v1_applied{}, v1_out_of_order{}, v1_mismatch{}, v1_log_over{};
@@ -557,6 +623,7 @@ struct NativeRenderer::MapBooks {
     // and its ns.
     std::array<Counter, 2> val_noted{}, val_no_book{}, val_own_pending{}, val_checked{}, val_differs{};
     Counter val_outside{}, val_no_ring{}, val_dropped{}, val_markers{}, val_ring_bytes{}, val_recorder_ns{};
+    Counter val_repeats{}; ///< FEAT-SGT-079 (free4): an answer already pending in the same job, not recorded again
     Counter val_held{}, val_seq_ns{};
     /// Sequencer: a batch met in replay order. Each answer is compared with what the books it
     /// applied answer for the same range (changes queued with a lower number applied first, as Run).
@@ -628,7 +695,8 @@ struct NativeRenderer::MapBooks {
         for (const auto& [lo, hi, ptr] : in->removed) {
             const auto it = v1_map.find(lo);
             if (it == v1_map.end() || it->second.first != hi || it->second.second != ptr) matched = false;
-            if (it != v1_map.end()) v1_map.erase(it);
+            // free24: only the entry it took out (another Mirror put in there since by a lower job stays).
+            if (it != v1_map.end() && it->second.second == ptr) v1_map.erase(it);
         }
         for (const auto& [lo, hi, ptr] : in->added) {
             if (v1_map.contains(lo)) matched = false;
@@ -643,10 +711,27 @@ struct NativeRenderer::MapBooks {
             }
         }
         Add(v1_applied);
+        // free24: the live index after the highest intent applied, as a map (set below if the log empties).
+        if (in->full && in->arrival > v1_full_seq) {
+            v1_full_seq = in->arrival;
+            v1_full = in->full;
+        }
+        V1Map full_map;
+        if (v1_full) {
+            for (const auto& [lo, hi, ptr] : *v1_full) full_map[lo] = {hi, ptr};
+        }
         auto snapshot = std::make_shared<const V1Map>(v1_map);
         {
             std::scoped_lock lock{v1_mutex};
             v1_log.erase(in->seq);
+            if (v1_full && v1_log.empty()) { // every intent published is applied: the live index's state
+                Add(v1_resyncs);
+                if (full_map != v1_map) {
+                    Add(v1_resync_differs);
+                    v1_map = std::move(full_map);
+                    snapshot = std::make_shared<const V1Map>(v1_map);
+                }
+            }
             v1_snapshot = std::move(snapshot);
             v1_version.fetch_add(1, std::memory_order_release);
         }
@@ -1180,7 +1265,10 @@ struct NativeRenderer::MapBooks {
             std::vector<VAddr> due;
             std::ranges::set_intersection(t.pages, chosen, std::back_inserter(due));
             Add(s9_skipped[m], t.pages.size() - due.size());
-            if (due.size() == t.pages.size()) {
+            if (due.size() != t.pages.size() && LostCopiesKept()) { // FEAT-SGT-079 (free10): as regions
+                Add(s9_kept[m], t.pages.size() - due.size());
+                for (const auto& c : t.mirror_copies) copy(c, c.at, c.at + c.size);
+            } else if (due.size() == t.pages.size()) {
                 for (const auto& c : t.mirror_copies) copy(c, c.at, c.at + c.size);
             } else {
                 for (const auto& c : t.mirror_copies) {
@@ -1198,6 +1286,36 @@ struct NativeRenderer::MapBooks {
                 const VAddr page = t.pages[i];
                 if (!std::ranges::binary_search(chosen, page)) {
                     Add(s9_skipped[m]);
+                    // FEAT-SGT-079 (free10): with draws out of turn (FREE=2 or 3) the book's events
+                    // carry arrival numbers, not job order, and a page the recorder found due is
+                    // met as "filed after the take" (free9 run: 10 to 46 such pages per 10 s at level
+                    // 3, 0 at level 1). The ticket's page is copied with the recorder's own choice
+                    // and material (as before S9); the book keeps it dirty for a later take.
+                    if (!LostCopiesKept()) continue;
+                    Add(s9_kept[m]);
+                    const MapTakeNote::PageData& kd = t.data[i];
+                    const u64 kept_bytes = std::min<u64>(4096, t.limit - page);
+                    const u8 kept_kind = t.kinds[i];
+                    const auto kept_snap = [&](u64 off, u64 len) {
+                        if (kept_kind & 16) return; // the whole page comes from its download
+                        copy({kd.upload, kd.upload_offset, page, kept_bytes}, page + off, page + off + len);
+                    };
+                    switch (kept_kind & 7) {
+                    case 1:
+                    case 4:
+                        kept_snap(0, kept_bytes);
+                        break;
+                    case 2:
+                        for (const auto& c : kd.whole) copy(c, c.at, c.at + c.size);
+                        break;
+                    case 5:
+                        for (const auto& [off, len] : kd.runs) kept_snap(off, len);
+                        break;
+                    default:
+                        break;
+                    }
+                    if ((kept_kind & 7) != 1 && (kept_kind & 8)) download_pages.push_back(i);
+                    ++copied_pages;
                     continue;
                 }
                 const MapTakeNote::PageData& d = t.data[i];
@@ -1384,8 +1502,475 @@ void NativeRenderer::MapStampPage(MapBook book, VAddr page, bool changed) {
     Map().Stamp(book, page, MapBooks::Writer(), changed);
 }
 
+// FEAT-SGT-079 (free11): the map shadow's numbers by job, not by arrival, while draws may run out of
+// turn (FREE=2 or 3; SHADGT_RECORDER_B_FREE_ARRIVAL_KEYS=1, a test: by arrival as in free10). A
+// recorder in job j numbers its n-th event of that job j << 32 | n * 4096. Any other event (no
+// job: CPU writes, the mapping thread, a recorder between jobs) is placed at the lowest job a
+// recorder is in now, right after that job's last number so far (+1..4095): after what that job
+// did before it, before what it does next and before every higher job. With no job running: at
+// the next job not yet taken. The sequencer meets the owners' markers in job order, so the
+// numbers it meets rise; in turn they keep arrival order as before. A job's events past 2^20
+// keep its last number.
+static bool MapJobKeys() {
+    static const bool on = [] {
+        const char* env = std::getenv("SHADGT_RECORDER_B_FREE_ARRIVAL_KEYS");
+        return Native::LockTime::FreeConfigured() >= 2 && !(env && env[0] == '1');
+    }();
+    return on;
+}
+static constexpr u64 MapKeyShift = 32, MapKeyStep = 4096;
+static thread_local u64 t_map_key_job = 0;
+static thread_local u64 t_map_key_n = 0;
+/// free11: each running job's last number, by job % 64 (checked against the job it holds).
+/// free12: every number given in a job's range (its own and the no-job ones placed there): the
+/// highest, raised only (a CAS), so the no-job numbers are unique per job and never ratchet past it.
+static std::array<std::atomic<u64>, 64> g_map_key_last{};
+static thread_local u64 t_map_key_last_free = 0; ///< free11: a recorder's last number, either kind
+/// FEAT-SGT-079 (free12): the no-job gaps: numbers past the next step of the job they were placed
+/// in (more than 4,095 there while it issued nothing: must be 0), and numbers given while a higher
+/// job ran (an upper bound on the writes filed before a take they may follow; not 0 while two
+/// recorders are in different jobs: the must-be-0 for that stays S9's "not due" with S9_SKIP=1).
+static std::atomic<u64> g_map_key_spill{0}, g_map_key_ahead{0};
+
+/// free12: the next number in job `job`'s range at or after `from`, unique there.
+static u64 MapKeyIn(u64 job, u64 from) {
+    std::atomic<u64>& slot = g_map_key_last[job % 64];
+    u64 cur = slot.load(std::memory_order_acquire);
+    u64 key;
+    bool spilled;
+    do {
+        const u64 start = cur >> MapKeyShift == job ? std::max(cur, from) : from;
+        key = start + 1;
+        spilled = (key & (MapKeyStep - 1)) == 0; // past 4,095: into the job's next step
+        if (spilled) ++key;
+    } while (!slot.compare_exchange_weak(cur, key, std::memory_order_acq_rel));
+    if (spilled) g_map_key_spill.fetch_add(1, std::memory_order_relaxed); // after the job's next event
+    return key;
+}
+/// free12: a job's own number recorded as its range's highest (raised only).
+static void MapKeyRaise(u64 job, u64 key) {
+    std::atomic<u64>& slot = g_map_key_last[job % 64];
+    u64 cur = slot.load(std::memory_order_acquire);
+    while ((cur >> MapKeyShift != job || cur < key) &&
+           !slot.compare_exchange_weak(cur, key, std::memory_order_acq_rel)) {
+    }
+}
+
+// FEAT-SGT-079 (free11): the cleared-meta book's job, under the same switch as the map keys.
+u64 NativeRenderer::ClearedMetaJob() {
+    if (!MapJobKeys()) return 0;
+    return t_ctx && !MapPipe::JobItem() ? MapPipe::JobNumber() : 0;
+}
+
+// FEAT-SGT-079 (free13): fast clears decided by the sequencer (see NoteClearedMeta).
+bool NativeRenderer::ClearsDownstream() {
+    static const bool on = [] {
+        const char* env = std::getenv("SHADGT_RECORDER_B_FREE_CLEARS_HERE");
+        return Native::LockTime::FreeConfigured() >= 2 && !(env && env[0] == '1');
+    }();
+    return on;
+}
+
+u64 NativeRenderer::NextClearSerial() {
+    static std::atomic<u64> next{0};
+    return next.fetch_add(1, std::memory_order_relaxed) + 1;
+}
+
+void NativeRenderer::NoteClearedMetaDownstream(VAddr address) {
+    Stream* const s = t_ctx ? &t_ctx->stream : nullptr;
+    CommandRing* const ring = s && s->list ? s->cmd.Ring() : nullptr;
+    if (ring && (ring == a_ring.get() || ring == b_ring.get())) {
+        // A pass still open into the cleared target ends here: the next draw begins one, whose
+        // replay takes the clear (a recorder-side take made the state differ, to the same end).
+        if (s->rendering) {
+            bool names = false;
+            for (u32 i = 0; i < s->render.num_color_attachments; ++i) {
+                names |= s->render.color_attachments[i].clear_meta == address;
+            }
+            names |= s->render.depth_stencil_attachment.clear_meta == address;
+            if (names) EndRendering();
+        }
+        seq_clears.counts[0].fetch_add(1, std::memory_order_relaxed);
+        const u64 job = ClearedMetaJob();
+        ring->RecordMarker([this, address, job](Scheduler&) {
+            LostBook::Add(LostBook::ClearSets); // FEAT-SGT-079 (free15)
+            SeqClearSet(address, job);
+        });
+        return;
+    }
+    // No owner's ring open here: applied now, in arrival order (counted: must be 0).
+    seq_clears.counts[1].fetch_add(1, std::memory_order_relaxed);
+    LostBook::Add(LostBook::ClearSetsNoRing); // FEAT-SGT-079 (free15)
+    SeqClearSet(address, 0);
+}
+
+// FEAT-SGT-079 (free13): SHADGT_RECORDER_B_FREE_HANDLES (see HandlesCheckStart).
+namespace {
+std::atomic<NativeRenderer*> g_handles_owner{nullptr}; ///< FEAT-SGT-079 (free14): the release hook's
+} // namespace
+
+void NativeRenderer::HandlesCheckStart(NativeRenderer* renderer) {
+    // FEAT-SGT-079 (free25, SHADGT_LOST_CHECKPOINTS=1): the command checkpoints' job and recorder.
+    if (LostBook::CommandsOn()) {
+        LostBook::job_of.store(+[]() -> u64 { return t_ctx && !MapPipe::JobItem() ? MapPipe::JobNumber() : 0; },
+                               std::memory_order_release);
+        LostBook::owner_of.store(+[]() -> u32 { return u32(ThreadOwner()); }, std::memory_order_release);
+    }
+    const char* env = std::getenv("SHADGT_RECORDER_B_FREE_HANDLES");
+    const u32 level = Native::LockTime::FreeConfigured();
+    // FEAT-SGT-079 (free14, SHADGT_RECORDER_B_RELEASE_BUMPS; on at a configured FREE of 2 or 3,
+    // =0 off): a buffer released bumps the buffer generations as a change with no job (every job
+    // sees it), before it is destroyed. A memo (GuestBuffer's, the order memo, the bind and route
+    // memos) then never answers with a buffer released after it was made, whatever job reads it:
+    // the generations read as of a job leave later jobs' bumps out, and the region, mirror and
+    // view drops are such bumps, while the buffer's release is not as of any job. The hard
+    // generation too: a revalidation (PERF-GT7-047) reads the change log, which a release is not in.
+    const char* bumps_env = std::getenv("SHADGT_RECORDER_B_RELEASE_BUMPS");
+    const bool bumps = bumps_env && *bumps_env ? bumps_env[0] == '1' : level == 2 || level == 3;
+    if (bumps) {
+        g_handles_owner.store(renderer, std::memory_order_release);
+        Native::DeadHandles::g_release.store(+[] {
+            NativeRenderer* const r = g_handles_owner.load(std::memory_order_acquire);
+            if (!r) return;
+            // The count, then the hard generation, then the generation: a reader between the two
+            // bumps sees the generation unmoved, or (after both) a hard generation that stops a
+            // revalidation; never a moved generation with the hard one as it was.
+            release_bumped.fetch_add(1, std::memory_order_acq_rel);
+            if (g_v1_generations.load(std::memory_order_relaxed)) {
+                V1GenBumpNoJob(r->buffer_hard_generation.value, 1);
+                V1GenBumpNoJob(r->buffer_generation.value, 0);
+            } else {
+                r->buffer_hard_generation.value.fetch_add(1, std::memory_order_acq_rel);
+                r->buffer_generation.value.fetch_add(1, std::memory_order_acq_rel);
+            }
+        }, std::memory_order_release);
+        Native::DeadHandles::release_bumps.store(true, std::memory_order_release);
+        LOG_WARNING(Render_Vulkan, "FEAT-SGT-079 free14: SHADGT_RECORDER_B_RELEASE_BUMPS on (level {}): a buffer "
+                                   "released is a change with no job for every buffer memo", level);
+    }
+    // FEAT-SGT-079 (free15, SHADGT_RECORDER_B_LOST_BOOK; on at a configured FREE of 2 or 3, =0 off):
+    // the last submits' summaries, printed after a lost device (vk_lost_book.h).
+    const char* book_env = std::getenv("SHADGT_RECORDER_B_LOST_BOOK");
+    const bool book = book_env && *book_env ? book_env[0] == '1' : level == 2 || level == 3;
+    LostBook::on.store(book, std::memory_order_release);
+    LOG_WARNING(Render_Vulkan, "FEAT-SGT-079 free15: lost book {}, sequencer checkpoints {}, mark floor {}, "
+                               "HUD layer clears by the sequencer {}", book ? "on" : "off",
+                LostBook::checkpoints.load(std::memory_order_relaxed) ? "on" : "off", MarkFloorOn() ? "on" : "off",
+                HudClearsBySequencer() ? "on" : "off");
+    // FEAT-SGT-079 (free16, SHADGT_RECORDER_B_PUBLISH_ASK; on at a configured FREE of 2 or 3, =0 off): the
+    // sequencer asks an owner it waits for to publish its open list (DrawPipe::AskPublish).
+    const char* ask_env = std::getenv("SHADGT_RECORDER_B_PUBLISH_ASK");
+    const bool ask = ask_env && *ask_env ? ask_env[0] == '1' : level == 2 || level == 3;
+    if (ask && renderer) {
+        publish_renderer.store(renderer, std::memory_order_release);
+        AmdGpu::DrawPipe::publish_hook.store(&NativeRenderer::PublishAskedHook, std::memory_order_release);
+    }
+    // FEAT-SGT-079 (free17, SHADGT_RECORDER_B_MARK_BOOK; on at a configured FREE of 2 or 3, =0 off): owners'
+    // marks derived from the mark book (DrawPipe::BookMark). The book itself and its must-be-0 check are
+    // kept at FREE 2/3 either way.
+    const char* book_mark_env = std::getenv("SHADGT_RECORDER_B_MARK_BOOK");
+    const bool book_mark = BookKept() && !(book_mark_env && book_mark_env[0] == '0');
+    AmdGpu::DrawPipe::book_on.store(book_mark, std::memory_order_release);
+    LOG_WARNING(Render_Vulkan, "FEAT-SGT-079 free17: mark book {} (SHADGT_RECORDER_B_MARK_BOOK)",
+                book_mark ? "on: marks from the book" : BookKept() ? "kept: free16's marks, checked" : "off");
+    // FEAT-SGT-079 (free18, SHADGT_RECORDER_B_COMPOSE_HERE=1 off; on at a configured FREE of 2 or 3): the
+    // scene/HUD role of a draw into a display by its job (ComposeByJob).
+    const char* compose_env = std::getenv("SHADGT_RECORDER_B_COMPOSE_HERE");
+    const bool compose_by_job = BookKept() && !(compose_env && compose_env[0] == '1');
+    AmdGpu::DrawPipe::frame_book_on.store(compose_by_job, std::memory_order_release);
+    LOG_WARNING(Render_Vulkan, "FEAT-SGT-079 free18: composition {} (SHADGT_RECORDER_B_COMPOSE_HERE), quiet hit "
+                               "checks {} (SHADGT_RECORDER_B_QUIET_CHECK)",
+                compose_by_job ? "by job" : "by arrival", QuietCheckOn() ? "on" : "off");
+    // FEAT-SGT-079 (free19, at a configured FREE of 2 or 3): the hang report (StartHangWatch): no job
+    // ended for 5 s prints each thread's where word once, then the owners' books.
+    Native::LockTime::StartHangWatch(
+        +[]() -> u64 {
+            u64 done = 0;
+            for (u32 o = 0; o < MapPipe::OwnerCount(); ++o) done += MapPipe::OwnerJobsDone(o);
+            return done;
+        },
+        +[] {
+            namespace L = Native::LockTime;
+            std::fprintf(stderr, "[FEAT-SGT-079 free19]   draws without mutex running %u, gates up %u, jobs taken %llu\n",
+                         L::g_free_running.load(), L::g_free_gate.load(),
+                         static_cast<unsigned long long>(MapPipe::JobsTaken()));
+            for (u32 o = 0; o < MapPipe::OwnerCount(); ++o) { // every owner, however many
+                std::fprintf(stderr,
+                             "[FEAT-SGT-079 free19]   owner %u: jobs done %llu, mark %llu, book mark %llu, "
+                             "publish asked %d\n",
+                             o, static_cast<unsigned long long>(MapPipe::OwnerJobsDone(o)),
+                             static_cast<unsigned long long>(MapPipe::OwnerMark(o)),
+                             static_cast<unsigned long long>(MapPipe::BookMark(o)), int(MapPipe::PublishAsked(o)));
+            }
+        });
+    // FEAT-SGT-079 (free18, at a configured FREE of 2 or 3): pictures stamped with the job that made them,
+    // and a render target made where a later job already made a texture of guest memory counted (must be
+    // 0: at level 1 the target's job comes first; that texture holds memory, not what the GPU drew).
+    if (BookKept()) {
+        Native::ImageRegistry::g_job_now.store(+[]() -> u64 {
+            return t_ctx && !MapPipe::JobItem() ? MapPipe::JobNumber() : 0;
+        }, std::memory_order_release);
+        Native::ImageRegistry::g_target_behind.store(
+            +[](const Native::ImageEntry& texture, const VideoCore::ImageInfo& target, u64 job) {
+                if (target_behind.fetch_add(1, std::memory_order_relaxed) >= 8) return;
+                LOG_ERROR(Render_Vulkan,
+                          "FEAT-SGT-079 free18 target behind its texture: a render target at {:#x} ({}x{}, format {}) "
+                          "made by job {} (owner {}) after a texture of guest memory there ({}x{}, made by the later "
+                          "job {}, frame {})",
+                          target.guest_address, target.size.width, target.size.height,
+                          vk::to_string(target.pixel_format), job, ThreadOwner(), texture.info.size.width,
+                          texture.info.size.height, texture.made_job, texture.made_frame);
+            },
+            std::memory_order_release);
+    }
+    LOG_WARNING(Render_Vulkan, "FEAT-SGT-079 free16: publish asks {} (SHADGT_RECORDER_B_PUBLISH_ASK), HUD layer "
+                               "clears decided {} (SHADGT_RECORDER_B_HUD_CLEAR_HERE), mark floor {} (opt-in)",
+                ask ? "on" : "off", HudClearsBySequencer() ? "by the sequencer" : "on the recorder",
+                MarkFloorOn() ? "on" : "off");
+    const bool on = env && *env ? env[0] == '1' : level == 2 || level == 3;
+    if (!on) return;
+    // free14: where the thread that takes a buffer or view out, or destroys it, is.
+    Native::DeadHandles::g_context.store(+[](Native::DeadHandles::DeadInfo& out, bool unlink) {
+        out.job = t_ctx && !MapPipe::JobItem() ? MapPipe::JobNumber() : 0;
+        out.taken = MapPipe::JobsTaken();
+        if (unlink) {
+            out.rule_job = out.job;
+            out.rule_taken = out.taken;
+            out.rule_flight = MapPipe::FlightMark();
+        }
+        static thread_local const std::string name = Common::GetCurrentThreadName(); // once a thread
+        out.thread = name;
+        out.owner = ThreadOwner();
+    }, std::memory_order_release);
+    Native::DeadHandles::track.store(true, std::memory_order_release);
+    CmdBuf::handle_check.store(&NativeRenderer::HandleCheck, std::memory_order_release);
+    LOG_WARNING(Render_Vulkan, "FEAT-SGT-079 free13: SHADGT_RECORDER_B_FREE_HANDLES on (level {}): handles in "
+                               "descriptor writes, attachments, copy destinations and binds are checked",
+                level);
+}
+
+void NativeRenderer::HandlesCheckStop(NativeRenderer* renderer) {
+    NativeRenderer* expected = renderer;
+    if (g_handles_owner.compare_exchange_strong(expected, nullptr, std::memory_order_acq_rel)) {
+        Native::DeadHandles::release_bumps.store(false, std::memory_order_release);
+    }
+}
+
+void NativeRenderer::HandleCheck(u32 site, u64 handle, u32 index) {
+    using C = CmdBuf;
+    const bool replay = (site & C::HandleAtReplay) != 0;
+    const u32 kind = site & 0xff;
+    // Which dead set a handle is judged against: buffers, image views, images (free25d: copy, clear and
+    // resolve destinations), or none (texel views: null only).
+    const int dead_kind = kind == C::HandleDescBuffer || kind == C::HandleCopyDst || kind == C::HandleFillDst ||
+                                  kind == C::HandleVertex || kind == C::HandleIndex
+                              ? Native::DeadHandles::DeadBuffer
+                          : kind == C::HandleDescView || kind == C::HandleAttachment ? Native::DeadHandles::DeadView
+                          : kind == C::HandleImageDst || kind == C::HandleClearDst || kind == C::HandleResolveDst
+                              ? Native::DeadHandles::DeadImage
+                              : Native::DeadHandles::DeadOther;
+    bool dead = false;
+    Native::DeadHandles::DeadInfo info{}; // FEAT-SGT-079 (free14): who let it go
+    if (handle != 0) {
+        dead = Native::DeadHandles::DeadWith(handle, dead_kind, info);
+        if (!dead) return;
+    }
+    // Null is allowed by Vulkan in a descriptor (the null descriptor), an unused colour slot and a
+    // vertex binding: counted, the first 4 logged. Null elsewhere and any dead handle: failures,
+    // the first 8 of each (null, dead at record, dead at replay) logged.
+    const bool null_allowed =
+        !dead && (kind <= C::HandleDescTexel || kind == C::HandleAttachment || kind == C::HandleVertex);
+    u32 book = 0;
+    if (dead) {
+        book = replay ? 3 : 2;
+    } else {
+        book = null_allowed ? 0 : 1;
+    }
+    handle_fail_counts[book].fetch_add(1, std::memory_order_relaxed);
+    if (null_allowed) {
+        // FEAT-SGT-079 (free15): by descriptor type (the site's type bits) and where checked.
+        const u32 type = (site >> C::HandleTypeShift) & 0xf; // VkDescriptorType + 1, 15 other, 0 none
+        u32 slot = 7;
+        LostBook::Count count = LostBook::NullOther;
+        switch (type) {
+        case 7: case 9: slot = 0, count = LostBook::NullUniformBuf; break;  // uniform (dynamic)
+        case 8: case 10: slot = 1, count = LostBook::NullStorageBuf; break; // storage (dynamic)
+        case 2: case 3: case 11: slot = 2, count = LostBook::NullSampled; break;
+        case 4: slot = 3, count = LostBook::NullStorageImage; break;
+        case 5: slot = 4, count = LostBook::NullUniformTexel; break;
+        case 6: slot = 5, count = LostBook::NullStorageTexel; break;
+        default: slot = kind == C::HandleAttachment ? 6 : 7; break;
+        }
+        null_by_kind[slot].fetch_add(1, std::memory_order_relaxed);
+        if (replay) null_at_replay.fetch_add(1, std::memory_order_relaxed);
+        if (!replay && (slot == 1 || slot == 3 || slot == 5)) LostBook::NoteNullDescriptor(); // FEAT-SGT-079 (free25)
+        LostBook::Add(count);
+        // The first 8 storage ones at record (a shader may write through them; with nullDescriptor
+        // a write to a null descriptor is discarded). At replay the draw is not known.
+        if (!replay && (slot == 1 || slot == 3 || slot == 5) &&
+            null_storage_logged.fetch_add(1, std::memory_order_relaxed) < 8) {
+            static constexpr const char* kType[3] = {"storage buffer", "storage image", "storage texel buffer"};
+            LOG_ERROR(Render_Vulkan,
+                      "FEAT-SGT-079 free15 null storage descriptor: {} (write index {}) at record: job {}, owner {}, "
+                      "last stage program bound on this thread {:#018x}, bind path {}",
+                      kType[(slot - 1) / 2], index, ClearedMetaJob(), ThreadOwner(), g_bind_hash,
+                      t_handle_path ? t_handle_path : "none named");
+        }
+    }
+    // free14: 64 of each dead book (the first run's 8 were all one buffer's binds).
+    const u32 cap = null_allowed ? 4u : dead ? 64u : 8u;
+    if (handle_logged[book].fetch_add(1, std::memory_order_relaxed) >= cap) return;
+    static constexpr const char* kSite[C::HandleSiteCount] = {
+        "descriptor buffer", "descriptor image view", "descriptor texel view", "attachment",
+        "buffer copy destination", "fill destination", "clear destination", "resolve destination",
+        "vertex buffer", "index buffer", "image copy destination"};
+    const int owner = ThreadOwner();
+    const u64 job_now = replay ? 0 : ClearedMetaJob();
+    const u64 taken_now = MapPipe::JobsTaken();
+    const std::string context =
+        replay ? fmt::format("at replay on the sequencer (the recording draw's job, owner and stretch are not known "
+                             "here; jobs taken now {})", taken_now)
+               : fmt::format("at record: job {}, owner {}, level {} (configured {}), {}, bind path {}{}{}", job_now,
+                             owner < 0 ? std::string{"none"} : std::to_string(owner),
+                             Native::LockTime::FreeLevelOf(job_now), Native::LockTime::FreeConfigured(),
+                             Native::LockTime::FreeLock::Unlocked() ? "in the lock-free stretch"
+                                                                    : "under `mutex` (or not a free draw)",
+                             t_handle_path ? t_handle_path : "none named", t_handle_detail ? ", found by " : "",
+                             t_handle_detail ? t_handle_detail : "");
+    // FEAT-SGT-079 (free14): who let it go: the rule that took it out (with the job, jobs taken and
+    // flight mark there), where it was destroyed (thread, job, jobs taken), and how many jobs were
+    // taken between the destroy and this use.
+    std::string state = "null";
+    if (dead) {
+        const auto signed_gap = [](u64 now, u64 then) {
+            return now >= then ? fmt::format("{}", now - then) : fmt::format("-{}", then - now);
+        };
+        const std::string unlink =
+            info.rule ? fmt::format("taken out by {} (guest {:#x}..{:#x}) on job {}, jobs taken {}, flight mark {}",
+                                    info.rule, info.begin, info.end, info.rule_job, info.rule_taken, info.rule_flight)
+                      : std::string{"taken out where no rule is noted"};
+        state = fmt::format("destroyed and not made again (retired): {}; destroyed (#{}) at {} on thread {} (owner {}), "
+                            "job {}, jobs taken {}; jobs taken since the destroy {}{}",
+                            unlink, info.serial, info.site ? info.site : "a site with no label", info.thread,
+                            info.owner < 0 ? std::string{"none"} : std::to_string(info.owner), info.job, info.taken,
+                            signed_gap(taken_now, info.taken),
+                            replay || job_now == 0 || info.rule_job == 0
+                                ? std::string{}
+                                : fmt::format(", this job {} the unlinking job by {}",
+                                              job_now >= info.rule_job ? "after" : "before",
+                                              job_now >= info.rule_job ? job_now - info.rule_job
+                                                                       : info.rule_job - job_now));
+    }
+    LOG_ERROR(Render_Vulkan, "FEAT-SGT-079 free13 handle check: {} {} handle {:#x} (index {}) {} | object state: {}",
+              null_allowed ? "null (Vulkan allows it here)" : dead ? "DEAD" : "NULL",
+              kSite[std::min<u32>(kind, C::HandleSiteCount - 1)], handle, index, context, state);
+}
+
+void NativeRenderer::NoteOrder(OrderSite site, u64 key) {
+    const u64 job = ClearedMetaJob();
+    if (job == 0) return;
+    const u64 full = key * 0x9E3779B97F4A7C15ull ^ (u64(site) << 56) ^ u64(site);
+    const u32 shard = u32(full >> 60) & 15u;
+    std::scoped_lock lock{order_book.mutex[shard]};
+    Native::LockTime::LeafHold leaf_hold_1872{Native::LockTime::LeafOrderBook}; // FEAT-SGT-079 (free26)
+    u64& last = order_book.last[shard][full];
+    if (job < last) {
+        order_book.late[site].fetch_add(1, std::memory_order_relaxed);
+        if (site == OrderClearPending) LostBook::NoteClearPendingLate(key, job, last); // FEAT-SGT-079 (free15)
+        return;
+    }
+    last = job;
+}
+
+void NativeRenderer::SeqClearJob(u64 job) {
+    // Under seq_clears.mutex.
+    if (job == 0) return;
+    if (job < seq_clears.last_job) {
+        seq_clears.counts[7].fetch_add(1, std::memory_order_relaxed);
+        return;
+    }
+    seq_clears.last_job = job;
+}
+
+void NativeRenderer::SeqClearSet(VAddr address, u64 job) {
+    std::scoped_lock lock{seq_clears.mutex};
+    SeqClearJob(job);
+    seq_clears.pending.insert(address);
+    seq_clears.taken_by.erase(address);
+}
+
+bool NativeRenderer::SeqClearTake(VAddr address, u64 serial, u64 job) {
+    if (address >> 63) {
+        // FEAT-SGT-079 (free15; free16: not with SHADGT_RECORDER_B_HUD_CLEAR_HERE=1): a HUD picture (HudClearKey): the first pass begin replayed into it
+        // for a newer frame or generation clears it; a pass begun again in the same draw likewise.
+        const u64 picture = (address >> 40) & 0x7fffff, gen = address & 0xffffffffffull;
+        std::scoped_lock lock{seq_clears.mutex};
+        auto [it, fresh] = seq_clears.hud_taken.try_emplace(picture, gen, serial);
+        bool clear = fresh;
+        if (!fresh) {
+            auto& [last_gen, by] = it->second;
+            // A newer frame (or a newer generation of the same frame); 32-bit frames wrap after years.
+            const bool newer = (gen & 0xffffffff) != (last_gen & 0xffffffff)
+                                   ? s32(u32(gen) - u32(last_gen)) > 0
+                                   : (gen >> 32) > (last_gen >> 32);
+            if (newer) {
+                last_gen = gen, by = serial, clear = true;
+            } else if (gen == last_gen) {
+                clear = by == serial;
+            } else {
+                seq_clears.hud_counts[2].fetch_add(1, std::memory_order_relaxed);
+            }
+        }
+        seq_clears.hud_counts[clear ? 0 : 1].fetch_add(1, std::memory_order_relaxed);
+        if (clear) Vulkan::LostBook::Add(Vulkan::LostBook::ClearSets);
+        return clear;
+    }
+    seq_clears.counts[2].fetch_add(1, std::memory_order_relaxed);
+    std::scoped_lock lock{seq_clears.mutex};
+    SeqClearJob(job);
+    if (const auto by = seq_clears.taken_by.find(address); by != seq_clears.taken_by.end() && by->second == serial) {
+        seq_clears.counts[4].fetch_add(1, std::memory_order_relaxed);
+        return true; // the same draw's pass, begun again
+    }
+    if (seq_clears.pending.erase(address) == 0) return false;
+    seq_clears.taken_by[address] = serial;
+    seq_clears.counts[3].fetch_add(1, std::memory_order_relaxed);
+    return true;
+}
+
 u64 NativeRenderer::MapSeq() {
-    return Map().seq.fetch_add(1, std::memory_order_relaxed) + 1;
+    const u64 arrival = Map().seq.fetch_add(1, std::memory_order_relaxed) + 1;
+    if (!MapJobKeys()) return arrival;
+    const u64 job = t_ctx && !MapPipe::JobItem() ? MapPipe::JobNumber() : 0;
+    if (job != 0) {
+        if (t_map_key_job != job) t_map_key_job = job, t_map_key_n = 0;
+        t_map_key_n = std::min<u64>(t_map_key_n + 1, (u64{1} << MapKeyShift) / MapKeyStep - 1);
+        const u64 key = job << MapKeyShift | t_map_key_n * MapKeyStep;
+        MapKeyRaise(job, key);
+        t_map_key_last_free = key;
+        return key;
+    }
+    // No job. FEAT-SGT-079 (free12, was a global max that ratcheted: one number placed at a high
+    // job pinned every later one above it). A recorder (a ring owner) between jobs or in a job
+    // item: right after its own last number, in that job's range (its markers on its ring stay
+    // rising). Any other thread (no ring): after the lowest running job's highest number so far,
+    // or at the next job not taken when none runs. Unique in that job's range (MapKeyIn), never a
+    // multiple of the step, so never equal to a job's own number.
+    u64 job_at = 0, from = 0;
+    if (t_ctx && t_map_key_last_free != 0) {
+        job_at = t_map_key_last_free >> MapKeyShift;
+        from = t_map_key_last_free;
+    } else if (const u64 low = MapPipe::LowestRunningJob(); low != 0) {
+        job_at = low;
+        from = low << MapKeyShift;
+        if (MapPipe::HighestRunningJob() > low) g_map_key_ahead.fetch_add(1, std::memory_order_relaxed);
+    } else {
+        job_at = MapPipe::JobsTaken() + 1;
+        from = job_at << MapKeyShift;
+    }
+    const u64 key = MapKeyIn(job_at, from);
+    if (t_ctx) t_map_key_last_free = key;
+    return key;
 }
 
 void NativeRenderer::MapEmit(std::shared_ptr<MapEvent> event) {
@@ -1569,6 +2154,15 @@ void NativeRenderer::ValNote(u8 kind, VAddr address, u64 size, const void* answe
         return;
     }
     p.job = job, p.ring = ring, p.serial = s.serial;
+    // FEAT-SGT-079 (free4): one record per distinct answer in a job (the first, the lowest seq);
+    // the last 64 pending are looked at.
+    for (size_t i = p.list.size(), k = 0; i-- > 0 && k < 64; ++k) {
+        const ValAnswer& a = p.list[i];
+        if (a.address == address && a.size == size && a.answer == answer && a.kind == kind) {
+            MapBooks::Add(b.val_repeats);
+            return;
+        }
+    }
     p.list.push_back({address, size, answer, MapSeq(), kind});
     MapBooks::Add(b.val_noted[kind]);
 }
@@ -1617,12 +2211,13 @@ void NativeRenderer::ReportValidate() {
     LOG_WARNING(Render_Vulkan,
                 "FEAT-SGT-079 validate in 10 s (region/mirror): answers recorded {}; not recorded: outside a "
                 "job {}, no owner's ring {}, no sequencer book (view off) {}, own change not handed over "
-                "yet {}; dropped before the hand-over (job or list ended) {}; markers {} ({} KiB of ring); "
-                "the sequencer checked {}: the answer would differ {} (must be 0 in turn); not checkable "
+                "yet {}, the same answer already pending in the job {}; dropped before the hand-over (job or list ended) {}; markers {} ({} KiB of ring); "
+                "the sequencer checked {}: the answer would differ {} (must be 0 in turn; out of turn, FREE=2 or 3, a lower job's change the "
+                "answer was taken before); not checkable "
                 "(a lower job's region intent held) {}; recorder {} us, sequencer {} us",
                 two(b.val_noted[0], b.val_noted[1]), B::Take(b.val_outside), B::Take(b.val_no_ring),
                 two(b.val_no_book[0], b.val_no_book[1]), two(b.val_own_pending[0], b.val_own_pending[1]),
-                B::Take(b.val_dropped), B::Take(b.val_markers), B::Take(b.val_ring_bytes) >> 10,
+                B::Take(b.val_repeats), B::Take(b.val_dropped), B::Take(b.val_markers), B::Take(b.val_ring_bytes) >> 10,
                 two(b.val_checked[0], b.val_checked[1]), two(b.val_differs[0], b.val_differs[1]),
                 B::Take(b.val_held), B::Take(b.val_recorder_ns) / 1000, B::Take(b.val_seq_ns) / 1000);
 }
@@ -1640,7 +2235,7 @@ void NativeRenderer::ReportS9() {
                 "earlier slot 0 (none: no user slots at this level), later 0 (a slot places only its own "
                 "ticket), slots that copied nothing {} (must be 0); pages copied {} ({} KiB); page set "
                 "differs (no earlier slot exists at this level, so a skip is a lost copy): ticket pages its "
-                "book had not due {} (must be 0); region pages decided {}: copy kind differs from the recorder's old choice {} "
+                "book had not due {} (must be 0; free10: copied all the same {}); region pages decided {}: copy kind differs from the recorder's old choice {} "
                 "(must be 0 in turn), the model on the live books differs {} (must be 0), the recorder's "
                 "choice used (the ticket lacked the material for the sequencer's) {} (must be 0), runs "
                 "the sequencer found {}, pages with downloads copied {}; checks: pages its book had due "
@@ -1654,7 +2249,7 @@ void NativeRenderer::ReportS9() {
                 slots, slots, two(b.s9_empty[0], b.s9_empty[1]),
                 two(b.s9_pages[0], b.s9_pages[1]),
                 fmt::format("{}/{}", B::Take(b.s9_bytes[0]) >> 10, B::Take(b.s9_bytes[1]) >> 10),
-                two(b.s9_skipped[0], b.s9_skipped[1]), B::Take(b.s9_kind_pages), B::Take(b.s9_kind_differs),
+                two(b.s9_skipped[0], b.s9_skipped[1]), two(b.s9_kept[0], b.s9_kept[1]), B::Take(b.s9_kind_pages), B::Take(b.s9_kind_differs),
                 B::Take(b.s9_model_differs), B::Take(b.s9_fallback), B::Take(b.s9_runs_here),
                 B::Take(b.s9_download_pages), two(b.s9_missing[0], b.s9_missing[1]),
                 two(b.s9_use_early[0], b.s9_use_early[1]), two(b.s9_uses[0], b.s9_uses[1]),
@@ -1718,6 +2313,15 @@ void NativeRenderer::S10Rebuilt() {
         const auto made = b.s10_made_by.find(extent.first);
         if (in->job != 0 && made != b.s10_made_by.end() && made->second > in->job) {
             MapBooks::Add(b.s10_fallback); // a higher job made it: the sequencer holds this one
+            // FEAT-SGT-079 (free10): at FREE=2 or 3 (a test) the first few, a line each: a
+            // lower job's map change after a higher job's, in arrival order.
+            static std::atomic<u32> logged{};
+            if (Native::LockTime::FreeConfigured() >= 2 && logged.fetch_add(1, std::memory_order_relaxed) < 8) {
+                LOG_WARNING(Render_Vulkan,
+                            "FEAT-SGT-079 free10: job {} (owner {}) took out the extent {:#x}-{:#x} that "
+                            "the higher job {} made: a region map change in arrival order",
+                            in->job, ThreadOwner(), extent.first, extent.second, made->second);
+            }
         }
         if (made != b.s10_made_by.end()) b.s10_made_by.erase(made);
     }
@@ -1774,6 +2378,10 @@ void NativeRenderer::S10Read(VAddr begin, VAddr end) {
     if (region_view) {
         return; // FEAT-SGT-079 (S11): RegionOver reads the view and checks it (S11Over)
     }
+    // FEAT-SGT-079 (free7): its checks read the live index: in a draw without `mutex`, under the map
+    // lock (taken before the view's own locks, as the index's writers take them).
+    std::shared_lock<Native::LockTime::LeafSharedMutex> check_lock{buffer_map_mutex, std::defer_lock};
+    if (Native::LockTime::FreeCheckNeedsMap()) check_lock.lock();
     const auto from = std::chrono::steady_clock::now();
     MapBooks& b = Map();
     const bool in_job = t_ctx && !MapPipe::JobItem();
@@ -1931,6 +2539,8 @@ bool NativeRenderer::S11Over(VAddr address, u64 size, Region*& found) {
     if ((sample || S11FullCheck()) && !v.keeps) {
         ++v.checks;
         Native::LockTime::NoteFreeRead(Native::LockTime::FreeViewCheck); // FEAT-SGT-079 (free3): a check (check-only class)
+        std::shared_lock<Native::LockTime::LeafSharedMutex> check_lock{buffer_map_mutex, std::defer_lock};
+        if (Native::LockTime::FreeCheckNeedsMap()) check_lock.lock(); // FEAT-SGT-079 (free7): the live index
         const size_t j = size_t(std::upper_bound(region_begins.begin(), region_begins.end(), address) -
                                 region_begins.begin());
         Region* live = nullptr;
@@ -2008,6 +2618,8 @@ bool NativeRenderer::S13Over(VAddr begin, VAddr end, u8 kind, RegionList& out) {
     if ((sample || S11FullCheck()) && !v.filtered) {
         ++t.n[kind][S13Checks];
         Native::LockTime::NoteFreeRead(Native::LockTime::FreeViewCheck); // FEAT-SGT-079 (free3): a check (check-only class)
+        std::shared_lock<Native::LockTime::LeafSharedMutex> check_lock{buffer_map_mutex, std::defer_lock};
+        if (Native::LockTime::FreeCheckNeedsMap()) check_lock.lock(); // FEAT-SGT-079 (free7): the live map
         auto it = regions.upper_bound(begin);
         if (it != regions.begin() && std::prev(it)->second.end > begin) --it;
         size_t k = 0;
@@ -2188,7 +2800,7 @@ void NativeRenderer::ReportS14() {
 
 // FEAT-SGT-079 (S15): each writer kind counted where it runs: a recorder in a job, a recorder
 // outside one, the mapping thread (unmap), any other thread (the sequencer has no writer).
-bool NativeRenderer::S15Start(u8 kind, S14Extents* out) {
+bool NativeRenderer::S15Start(u8 kind, S14Extents* out, bool write) {
     S15Note(kind, S15Called);
     const bool in_job = t_ctx && !MapPipe::JobItem() && MapPipe::JobNumber() != 0;
     S15Note(kind, in_job ? S15InJob
@@ -2208,6 +2820,9 @@ bool NativeRenderer::S15Start(u8 kind, S14Extents* out) {
     if (v.off || v.filtered) {
         // A filtered view's plan names regions the live map no longer holds: today's plan.
         S15Note(kind, v.off ? S15ViewOff : S15Filtered);
+        // FEAT-SGT-079 (free12): a filtered make is done on the live map in arrival order (S10's
+        // fall-back when it takes in a higher job's region); those for a write counted apart.
+        if (!v.off && write) MapBooks::Add(b.s15_filtered_writes);
         return false;
     }
     out->clear();
@@ -2275,10 +2890,11 @@ void NativeRenderer::ReportS15() {
     }
     LOG_INFO(Render_Vulkan,
              "FEAT-SGT-079 downstream S15 in 10 s (makes in a job carry out the plan from the view"
-             "{}): {}; write-back plans refused in a job {} (must be 0 in turn); recorder {} us, "
+             "{}): {}; write-back plans refused in a job {} (must be 0 in turn); free12: filtered makes "
+             "for a write {} (the filtered ones are done on the live map in arrival order); recorder {} us, "
              "sequencer 0",
              S11FullCheck() ? ", every one compared" : ", one in 4 compared", kinds,
-             B::Take(b.s15_plans_refused), B::Take(b.s15_ns) / 1000);
+             B::Take(b.s15_plans_refused), B::Take(b.s15_filtered_writes), B::Take(b.s15_ns) / 1000);
 }
 
 void NativeRenderer::S11Build(u64 job) {
@@ -2340,6 +2956,7 @@ void NativeRenderer::S11Build(u64 job) {
     const bool keeps = !unseen.empty() && S12();
     std::unique_lock<std::mutex> kept_lock;
     if (keeps) kept_lock = std::unique_lock{b.s12_mutex};
+    std::vector<void*> not_kept; // FEAT-SGT-079 (free11): freed, or still in the live map
     for (const auto& [lo, hi] : map) {
         const auto p = ptrs.find(lo);
         void* ptr = p != ptrs.end() ? p->second : nullptr;
@@ -2349,7 +2966,7 @@ void NativeRenderer::S11Build(u64 job) {
             if (keeps && b.s12_alive.contains(ptr)) {
                 MapBooks::Add(b.s12_view_kept); // a lower job's view keeps its region
             } else {
-                if (keeps) MapBooks::Add(b.s12_view_freed); // must be 0
+                if (keeps) not_kept.push_back(ptr);
                 ptr = nullptr; // freed when the live map took it out (before S12)
             }
         }
@@ -2358,6 +2975,19 @@ void NativeRenderer::S11Build(u64 job) {
         v.ptrs.push_back(ptr);
     }
     if (kept_lock.owns_lock()) kept_lock.unlock();
+    // FEAT-SGT-079 (free11): free9's "met one already freed" also counted a region the live map
+    // still holds: one a lower job made after the higher job's change it overlaps (a lower job's
+    // map change in arrival order: S10's fall-back). Told apart here, with s12_mutex released
+    // (the map lock is taken before it elsewhere); either way the live index answers.
+    if (!not_kept.empty()) {
+        // As the whole-view check below: the map lock only for a draw without `mutex` holding none.
+        std::shared_lock<Native::LockTime::LeafSharedMutex> live_lock{buffer_map_mutex, std::defer_lock};
+        if (Native::LockTime::FreeCheckNeedsMap()) live_lock.lock();
+        for (void* ptr : not_kept) {
+            const bool live = std::ranges::find(region_ptrs, ptr) != region_ptrs.end();
+            MapBooks::Add(live ? b.s12_view_live : b.s12_view_freed); // freed: must be 0
+        }
+    }
     v.version = version;
     v.job = job;
     v.max_job = max_job;
@@ -2373,6 +3003,8 @@ void NativeRenderer::S11Build(u64 job) {
         // change is covered, not only the sampled ones.
         MapBooks::Add(b.s11_wholes);
         Native::LockTime::NoteFreeRead(Native::LockTime::FreeViewCheck); // FEAT-SGT-079 (free3): a check (check-only class)
+        std::shared_lock<Native::LockTime::LeafSharedMutex> check_lock{buffer_map_mutex, std::defer_lock};
+        if (Native::LockTime::FreeCheckNeedsMap()) check_lock.lock(); // FEAT-SGT-079 (free7): the live index
         bool same = v.begins == region_begins && v.ends == region_ends && v.ptrs.size() == region_ptrs.size();
         for (size_t i = 0; same && i < v.ptrs.size(); ++i) same = v.ptrs[i] == region_ptrs[i];
         if (region_writers && b.s14_started.load(std::memory_order_relaxed)) { // FEAT-SGT-079 (S14): the take-in count too
@@ -2400,22 +3032,64 @@ void NativeRenderer::S11Build(u64 job) {
 // no view at or below the stamp can reach it then. A lower job's view that left the intent out
 // keeps the region (S11Build), so it reads its own job's region, not the successor. In turn no
 // view leaves an intent out: the keeping side is not exercised, only retire -> free.
+// FEAT-SGT-079 (free12): a region taken out of the live map is marked kept at once, before the
+// index rebuild publishes the intent that took it out. S12Retire marked it only at the make's
+// end, after its copies were recorded: a lower job's view built in between met the intent but
+// not the mark, left the region out (free9's "met one already freed", 7,354 in the load window)
+// and kept that view to its next change, its lookups answered by the live index with the higher
+// job's new region, which in GPU order that job's list fills only later. Taken with the map lock
+// held (the order is the map lock, then s12_mutex); S12Retire keeps it marked, S12Unhold clears
+// one never retired.
+void NativeRenderer::S12Hold(const void* ptr) {
+    MapBooks& b = Map();
+    std::scoped_lock lock{b.s12_mutex};
+    b.s12_alive.insert(ptr);
+}
+void NativeRenderer::S12Unhold(const std::vector<RegionNode>& nodes) {
+    MapBooks& b = Map();
+    std::scoped_lock lock{b.s12_mutex};
+    for (const auto& node : nodes) b.s12_alive.erase(&node.mapped());
+}
+
 void NativeRenderer::S12Retire(std::vector<RegionNode>&& nodes, u32 site) {
     const auto from = std::chrono::steady_clock::now();
     MapBooks& b = Map();
     u64 bytes = 0;
-    for (const auto& node : nodes) bytes += node.mapped().end - node.mapped().begin;
+    for (const auto& node : nodes) {
+        bytes += node.mapped().end - node.mapped().begin;
+        if (node.mapped().buffer) { // FEAT-SGT-079 (free14): the handle check's unlink
+            Native::DeadHandles::Retiring(node.mapped().buffer->NativeHandle(), Native::DeadHandles::DeadBuffer,
+                                          site == 0 ? "a region taken out by a make (merge or grow; S12 keeps it)"
+                                                    : "a region taken out by a drop (S12 keeps it)",
+                                          node.mapped().begin, node.mapped().end);
+        }
+    }
     MapBooks::Add(b.s12_retired[std::min<u32>(site, 1)], nodes.size());
     MapBooks::Add(b.s12_retired_bytes, bytes);
     const S12Last last = std::exchange(t_s12_last, S12Last{});
-    if (last.seq == 0) {
+    // FEAT-SGT-079 (free7): with draws running without `mutex`, a draw of a job already taken may
+    // still read one of these regions through a memo (its generation test passed before the
+    // unlink): they are kept until every job up to the highest taken now is recorded, intent or not.
+    namespace L = Native::LockTime;
+    const bool free_on = L::FreeConfigured() == 3 && L::g_free_allowed.load(std::memory_order_relaxed);
+    const u64 stamp = free_on ? std::max(MapPipe::JobsTaken(), MapPipe::JobNumber()) : 0;
+    if (last.seq == 0 && !free_on) {
         MapBooks::Add(b.s12_no_intent, nodes.size()); // no intent to tie them to: freed now, as before
+        S12Unhold(nodes); // FEAT-SGT-079 (free12): marked when taken out
         return;
     }
     {
         std::scoped_lock lock{b.s12_mutex};
-        auto& kept = b.s12_kept[last.seq];
+        // free7: no intent: a key of its own past every intent's, already applied.
+        const u64 key = last.seq != 0 ? last.seq : (u64{1} << 63) | ++b.s12_free_keys;
+        auto& kept = b.s12_kept[key];
+        if (last.seq == 0) {
+            kept.applied = true;
+            MapBooks::Add(b.s12_free_kept, nodes.size());
+        }
         kept.job = last.job;
+        kept.stamp = std::max(kept.stamp, stamp);
+        kept.flight = MapPipe::FlightMark(); // FEAT-SGT-079 (free9)
         kept.at = from;
         kept.bytes += bytes;
         for (auto& node : nodes) {
@@ -2427,6 +3101,20 @@ void NativeRenderer::S12Retire(std::vector<RegionNode>&& nodes, u32 site) {
         b.s12_bytes_peak = std::max(b.s12_bytes_peak, b.s12_bytes_now);
     }
     MapBooks::Add(b.s12_recorder_ns, MapNs(from));
+}
+
+// FEAT-SGT-079 (free22): see the declaration; under s12_mutex, as the sweep that frees them.
+void NativeRenderer::S12KeptOf(u64 job, VAddr begin, VAddr end, std::vector<const Region*>& out) {
+    if (job == 0) return;
+    MapBooks& b = Map();
+    std::scoped_lock lock{b.s12_mutex};
+    for (const auto& [key, kept] : b.s12_kept) {
+        if (kept.job != job) continue;
+        for (const auto& node : kept.nodes) {
+            const Region& old = node.mapped();
+            if (old.buffer && old.begin < end && old.end > begin) out.push_back(&old);
+        }
+    }
 }
 
 void NativeRenderer::ReportS12() {
@@ -2455,14 +3143,25 @@ void NativeRenderer::ReportS12() {
                 "sequencer {} ({} MB), longest kept {} jobs, {} us; at their intent's apply a lower job "
                 "not yet recorded {} (must be 0 in turn), job books unable to say (freed on the apply; "
                 "must be 0) {}; view builds that kept a taken-out region {} (0 in turn), that met one already freed "
-                "{} (must be 0); now kept {} regions under {} intents, {} MB (peak {} MB), oldest {} ms, "
-                "kept 10 s or more {} (must be 0); recorders {} us, sequencer {} us",
+                "{} (must be 0; free11: and that met one the live map still holds, made by a lower job after the "
+                "higher job's change {}, 0 in turn); now kept {} regions under {} intents, {} MB (peak {} MB), oldest {} ms, "
+                "kept 10 s or more {} (must be 0); recorders {} us, sequencer {} us | free7 (draws without "
+                "`mutex`): kept with no intent {}, sweeps that kept them for a job taken at the unlink "
+                "{}, freed by the 1 s limit with the job books unable to say {} (must be 0)",
                 B::Take(b.s12_retired[0]), B::Take(b.s12_retired[1]), B::Take(b.s12_retired_bytes) >> 20,
                 B::Take(b.s12_no_intent), B::Take(b.s12_freed), B::Take(b.s12_freed_bytes) >> 20,
                 B::Take(b.s12_longest_jobs), B::Take(b.s12_longest_us), B::Take(b.s12_unrecorded),
-                B::Take(b.s12_no_witness), B::Take(b.s12_view_kept), B::Take(b.s12_view_freed), regions_now,
+                B::Take(b.s12_no_witness), B::Take(b.s12_view_kept), B::Take(b.s12_view_freed), B::Take(b.s12_view_live), regions_now,
                 kept_now, bytes_now >> 20, bytes_peak >> 20, oldest_ms, old, B::Take(b.s12_recorder_ns) / 1000,
-                B::Take(b.s12_ns) / 1000);
+                B::Take(b.s12_ns) / 1000, B::Take(b.s12_free_kept), B::Take(b.s12_free_waits),
+                B::Take(b.s12_free_late));
+}
+
+void NativeRenderer::S12SequencerSweep() {
+    // FEAT-SGT-079 (free7): regions kept for a job taken at their unlink, or with no intent, go
+    // once those jobs are recorded: asked at each submit, as KEEPS's.
+    MapBooks& b = Map();
+    if (b.s12_kept_count.load(std::memory_order_relaxed) != 0) b.S12Sweep();
 }
 
 void NativeRenderer::S11Unpublished() {
@@ -2520,6 +3219,8 @@ void NativeRenderer::V1Rebuilt() {
     }
     in->job = MapBooks::Writer().job;
     in->seq = MapSeq();
+    in->full = std::make_shared<const std::vector<V1Entry>>(now); // FEAT-SGT-079 (free24)
+    in->arrival = ++b.v1_arrivals;
     b.v1_known = std::move(now);
     MapBooks::Add(b.v1_published[in->job != 0 ? 0 : 1]);
     MapBooks::Add(b.v1_removed, in->removed.size());
@@ -2625,6 +3326,8 @@ bool NativeRenderer::V1Holding(VAddr address, u64 size, Mirror*& found) {
         if (all) {
             MapBooks::Add(b.v1_wholes);
             Native::LockTime::NoteFreeRead(Native::LockTime::FreeViewCheck); // FEAT-SGT-079 (free2): the check reads the live index
+            std::shared_lock<Native::LockTime::LeafSharedMutex> check_lock{buffer_map_mutex, std::defer_lock};
+            if (Native::LockTime::FreeCheckNeedsMap()) check_lock.lock(); // FEAT-SGT-079 (free7)
             bool same = v.begins == mirror_begins && v.ends == mirror_ends && v.ptrs.size() == mirror_ptrs.size();
             for (size_t i = 0; same && i < v.ptrs.size(); ++i) same = v.ptrs[i] == mirror_ptrs[i];
             if (!same) {
@@ -2652,6 +3355,8 @@ bool NativeRenderer::V1Holding(VAddr address, u64 size, Mirror*& found) {
     if ((sample || S11FullCheck()) && !v.filtered) {
         ++v.checks;
         Native::LockTime::NoteFreeRead(Native::LockTime::FreeViewCheck); // FEAT-SGT-079 (free2): the check reads the live index
+        std::shared_lock<Native::LockTime::LeafSharedMutex> check_lock{buffer_map_mutex, std::defer_lock};
+        if (Native::LockTime::FreeCheckNeedsMap()) check_lock.lock(); // FEAT-SGT-079 (free7)
         const size_t j = size_t(std::upper_bound(mirror_begins.begin(), mirror_begins.end(), address) -
                                 mirror_begins.begin());
         void* const live = j != 0 && address >= mirror_begins[j - 1] && address + size <= mirror_ends[j - 1]
@@ -2678,7 +3383,8 @@ bool NativeRenderer::V1Holding(VAddr address, u64 size, Mirror*& found) {
 
 // FEAT-SGT-079 (S16, views2): a generation as of a recorder's job: the live counter less the
 // logged bumps of jobs after its own. Every read of the counters goes through here (the memos'
-// stores and compares alike), so one job sees one value. One read in 64 (every one with
+// stores and compares alike), so one job sees one value (free14: for the buffer generations, one
+// value while no later job bumps them; a later job's bump changes what is shown, V1GenShown). One read in 64 (every one with
 // SHADGT_RECORDER_B_VIEW_CHECK=1) is recomputed under the book's lock and compared with the
 // value this thread holds; with no later job's bump logged it is also the live counter. A
 // difference turns this thread's values off (the live counters) until its next job.
@@ -2720,6 +3426,7 @@ u64 NativeRenderer::V1GenRead(const std::atomic<u64>& value, u8 which) {
         const u64 top = g.max_job.load(std::memory_order_acquire);
         if (job >= top && t.job[which] >= top) {
             t.job[which] = job;
+            t.ahead[which] = 0; // FEAT-SGT-079 (free14): no later job's bump for either
             ++t.kept;
         }
     }
@@ -2729,10 +3436,12 @@ u64 NativeRenderer::V1GenRead(const std::atomic<u64>& value, u8 which) {
         {
             std::scoped_lock lock{g.m};
             bool left = false;
-            t.value[which] = value.load(std::memory_order_relaxed) - g.Ahead(which, job, &left);
+            t.ahead[which] = g.Ahead(which, job, &left); // FEAT-SGT-079 (free14): kept, for the shown value
+            t.value[which] = value.load(std::memory_order_relaxed) - t.ahead[which];
             t.version[which] = g.version.load(std::memory_order_relaxed);
             t.filtered[which] = left;
         }
+        if (t.ahead[which] != 0 && which <= 1) v1_shown_apart.fetch_add(1, std::memory_order_relaxed);
         t.job[which] = job;
         if (t.filtered[which]) g.filtered.fetch_add(1, std::memory_order_relaxed); // in turn: 0
         g.rebuilds.fetch_add(1, std::memory_order_relaxed);
@@ -2741,18 +3450,20 @@ u64 NativeRenderer::V1GenRead(const std::atomic<u64>& value, u8 which) {
     const bool sample = (++t.reads[which] & 63) == 0;
     if (sample || S11FullCheck()) {
         ++t.checks[which];
-        u64 live = 0, at_job = 0;
+        u64 live = 0, at_job = 0, ahead_now = 0;
         bool left = false, moved = false;
         {
             std::scoped_lock lock{g.m};
             live = value.load(std::memory_order_relaxed);
-            at_job = live - g.Ahead(which, job, &left);
+            ahead_now = g.Ahead(which, job, &left);
+            at_job = live - ahead_now;
             moved = g.version.load(std::memory_order_relaxed) != t.version[which];
         }
         // A bump since the held value was made (between the version test and the lock): refreshed,
         // no difference counted.
         if (moved) {
             t.value[which] = at_job;
+            t.ahead[which] = ahead_now; // FEAT-SGT-079 (free14)
             t.version[which] = ~u64{0};
         } else if (at_job != t.value[which] || (!left && live != t.value[which])) {
             ++t.differs;
@@ -2769,7 +3480,18 @@ u64 NativeRenderer::V1GenRead(const std::atomic<u64>& value, u8 which) {
         }
     }
     if (sample) V1GenFlush(t);
-    return t.value[which];
+    return V1GenShown(t.value[which], t.ahead[which], which); // FEAT-SGT-079 (free14)
+}
+
+// FEAT-SGT-079 (free14): a bump made as a change with no job, whatever job the calling thread is
+// in (seen by every job): a buffer released. Under the book's lock as V1GenBump's.
+void NativeRenderer::V1GenBumpNoJob(std::atomic<u64>& value, u8 which) {
+    V1GenBook& g = g_v1_gen;
+    which &= V1GenKinds - 1;
+    std::scoped_lock lock{g.m};
+    value.fetch_add(1, std::memory_order_acq_rel);
+    g.bumps_free[which].fetch_add(1, std::memory_order_relaxed);
+    g.version.fetch_add(1, std::memory_order_release);
 }
 
 void NativeRenderer::V1GenBump(std::atomic<u64>& value, u8 which, u64 n) {
@@ -2931,14 +3653,16 @@ void NativeRenderer::ReportV1() {
                 "0 in turn); lookups from the view {}, outside a job (live) {}, view off (live) {}, "
                 "answered live for an entry a left-out intent took out {} (must be 0 in turn); checked "
                 "{}{}, differs {} (must be 0); now: intents not yet applied {}, the sequencer's index {} "
-                "mirrors; recorders {} us, sequencer {} us",
+                "mirrors; recorders {} us, sequencer {} us | free24: the sequencer's index set from the live "
+                "state when its log emptied {} (it differed {})",
                 B::Take(b.v1_published[0]), B::Take(b.v1_published[1]), B::Take(b.v1_removed),
                 B::Take(b.v1_added), B::Take(b.v1_emitted[0]), B::Take(b.v1_emitted[1]), B::Take(b.v1_applied),
                 B::Take(b.v1_out_of_order), B::Take(b.v1_mismatch), B::Take(b.v1_log_over), B::Take(b.v1_builds),
                 B::Take(b.v1_wholes), B::Take(b.v1_whole_differs), B::Take(b.v1_filtered), B::Take(b.v1_lookups),
                 B::Take(b.v1_outside), B::Take(b.v1_off_lookups), B::Take(b.v1_stale), B::Take(b.v1_checks),
                 S11FullCheck() ? " (every lookup)" : " (one in 64)", B::Take(b.v1_differs), log_now, map_now,
-                B::Take(b.v1_recorder_ns) / 1000, B::Take(b.v1_ns) / 1000);
+                B::Take(b.v1_recorder_ns) / 1000, B::Take(b.v1_ns) / 1000, B::Take(b.v1_resyncs),
+                B::Take(b.v1_resync_differs));
     V1GenBook& g = g_v1_gen;
     MapBooks::V1GenSweep();
     size_t gen_log = 0;
@@ -3165,7 +3889,10 @@ void NativeRenderer::ReportMap() {
                 "with no ring): page set differs {} (must be 0; pages it would skip {}, add {}), "
                 "slots that would skip {}, copy kind differs {} of {} pages (must be 0), the model "
                 "on the live books differs {} (must be 0); mirror takes {} ({} pages): page set "
-                "differs {} (skip {}, add {}), slots that would skip {}; sequencer time {} us",
+                "differs {} (skip {}, add {}), slots that would skip {}; free12: numbers with no job "
+                "past the lowest job's next step {}, with no job while a higher job ran (may be filed "
+                "before that job's take though written after it) {} (both must be 0 for job order to "
+                "be exact); sequencer time {} us",
                 B::Take(b.jobs_checked[0]), B::Take(b.jobs_checked[1]), B::Take(b.jobs_unsampled),
                 B::Take(b.reads_checked[0]), B::Take(b.reads_checked[1]), MapReadCap,
                 B::Take(b.reads_clipped), by_book, both(0, 1, 0, 4), both(1, 2, 0, 4),
@@ -3177,7 +3904,9 @@ void NativeRenderer::ReportMap() {
                 B::Take(b.would_add[0]), B::Take(b.slot_skips[0]), B::Take(b.kind_differs),
                 B::Take(b.kind_pages), B::Take(b.model_differs), B::Take(b.takes[1]),
                 B::Take(b.take_pages[1]), B::Take(b.set_differs[1]), B::Take(b.would_skip[1]),
-                B::Take(b.would_add[1]), B::Take(b.slot_skips[1]), B::Take(b.shadow_ns) / 1000);
+                B::Take(b.would_add[1]), B::Take(b.slot_skips[1]),
+                g_map_key_spill.exchange(0, std::memory_order_relaxed),
+                g_map_key_ahead.exchange(0, std::memory_order_relaxed), B::Take(b.shadow_ns) / 1000);
 }
 
 // FEAT-SGT-079 (SHADGT_RECORDER_B_CHURN=1, counting only): what the region and mirror page copies

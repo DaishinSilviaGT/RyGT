@@ -63,6 +63,7 @@ void NativeRenderer::QueueWriteback(const Native::ImageEntry* entry) {
         if (!WbQueued(entry)) {
             Native::LockTime::NoteFreeRead(Native::LockTime::FreeWritebackQueued); // FEAT-SGT-079 (free3): queued
             WbQueue().push_back(const_cast<Native::ImageEntry*>(entry));
+            WbHint(WbQueue()); // FEAT-SGT-079 (free27)
         } else {
             Native::LockTime::NoteFreeRead(Native::LockTime::FreeWritebackRead); // FEAT-SGT-079 (free3): already queued: the shared list read only
         }
@@ -131,6 +132,7 @@ void NativeRenderer::WritebacksBefore(VAddr address, u64 size) {
         }
         if (!WbQueued(entry)) {
             WbQueue().push_back(entry);
+            WbHint(WbQueue()); // FEAT-SGT-079 (free27)
         }
         writebacks_due = true;
         if (s5_books.load(std::memory_order_relaxed)) [[unlikely]] { // FEAT-SGT-079 (S5): pulled forward here
@@ -222,6 +224,7 @@ void NativeRenderer::WritebackForCpu(const Native::ImageEntry* entry) {
     }
     TagWriteback(entry, false); // FEAT-SGT-079
     WbQueue().push_back(const_cast<Native::ImageEntry*>(entry));
+    WbHint(WbQueue()); // FEAT-SGT-079 (free27)
     static std::atomic<u32> logged{};
     if (const u32 n = logged++; n < 64) {
         LOG_WARNING(Render_Vulkan, "FIX-GT7-041: picture {:#x} {}x{} goes back for the CPU ({} so far)",
@@ -263,6 +266,13 @@ void NativeRenderer::FlushWritebacks() {
     // FEAT-SGT-079 (SHADGT_RECORDER_B_GATE2): this context's own queue joins the shared one here;
     // pictures drawn by a later job stay queued (put back when this returns).
     std::vector<Native::ImageEntry*> held;
+    struct Hints { // FEAT-SGT-079 (free27): what the queues hold once this returns (after the requeue)
+        NativeRenderer& r;
+        ~Hints() {
+            r.wb_shared_hint = !r.writebacks.empty();
+            r.Ctx().wb_own_hint = !r.Ctx().writebacks.empty();
+        }
+    } hints{*this};
     struct Requeue {
         std::vector<Native::ImageEntry*>& to;
         std::vector<Native::ImageEntry*>& held;
@@ -1012,6 +1022,8 @@ struct NativeRenderer::S5Books {
     std::atomic<u64> s7_run{0}, s7_uploaded{0}, s7_uploaded_bytes{0}, s7_replaced{0};
     std::atomic<u64> s7_unused_bytes{0}, s7_same{0}, s7_earlier{0}, s7_later{0};
     std::atomic<u64> s7_twice{0}, s7_marks{0}, s7_cancelled{0}, s7_after{0}, s7_ct_ns{0};
+    std::atomic<u64> s7_given_up{0}, s7_into_held{0}; ///< FEAT-SGT-079 (free25c)
+    std::atomic<u64> s7_late{0}; ///< FEAT-SGT-079 (free28): points left by S5Uses for tickets S7Collect had not seen
     std::atomic<u64> s7_settled_all{0};
     /// Command thread only: per picture, the last upload it knows of.
     struct S7Book {
@@ -1215,15 +1227,34 @@ struct NativeRenderer::S5Books {
             }
         }
         s7_settled_all.fetch_add(1, std::memory_order_relaxed);
+        if (t.given_up.load(std::memory_order_acquire)) { // FEAT-SGT-079 (free25c)
+            s7_given_up.fetch_add(1, std::memory_order_relaxed);
+            if (upload) s7_into_held.fetch_add(1, std::memory_order_relaxed); // into the held image: alive
+        }
         if (upload) {
-            registry.RecordTicket(cmd, t);
-            s7_uploaded.fetch_add(1, std::memory_order_relaxed);
-            s7_uploaded_bytes.fetch_add(t.size, std::memory_order_relaxed);
+            if (LostBook::CommandsOn()) { // FEAT-SGT-079 (free25c): the copy's record
+                LostBook::t_copy_from = {.from = taker ? 1u : 2u, .img_w = t.width, .img_h = t.height,
+                                         .img_d = t.depth, .img_mips = t.mips, .img_layers = t.layers,
+                                         .img_format = t.format, .given_up = t.given_up.load() ? 1u : 0u,
+                                         .untiled = t.untile ? 1u : 0u, .made_job = t.made_job,
+                                         .src_size = t.staging_size,
+                                         .ticket_job = t.key, .ticket_gen = t.gen};
+            }
+            const bool recorded = registry.RecordTicket(cmd, t); // free25e: false: refused (counted there)
+            LostBook::t_copy_from = {};
+            if (recorded) {
+                s7_uploaded.fetch_add(1, std::memory_order_relaxed);
+                s7_uploaded_bytes.fetch_add(t.size, std::memory_order_relaxed);
+            }
         } else {
             s7_unused_bytes.fetch_add(t.size, std::memory_order_relaxed);
         }
         (taker ? s7_same : s7_earlier).fetch_add(1, std::memory_order_relaxed);
         t.met.store(true, std::memory_order_release);
+        // FEAT-SGT-079 (free25c): its buffers go now, from the sequencer (the device frees them once the
+        // GPU ran what it recorded here and before); later points do nothing.
+        t.owned_staging.reset();
+        t.owned_scratch.reset();
         const u64 spent = u64(std::chrono::duration_cast<std::chrono::nanoseconds>(
                                   std::chrono::steady_clock::now() - from).count());
         s7_ct_ns.fetch_add(spent, std::memory_order_relaxed);
@@ -1359,17 +1390,51 @@ void NativeRenderer::S5Inited(Stream& s, std::vector<u64>& inited) {
     S5Mark(s, {.kind = S5InitDone, .key = S5Job(), .list = std::move(inited)});
 }
 
+namespace {
+std::shared_ptr<Native::UploadTicket> OpenTicket(Native::ImageEntry& entry); // FEAT-SGT-079 (free28)
+} // namespace
+
 void NativeRenderer::S5Uses(Stream& s, std::span<const Native::ImageEntry* const> bound) {
     S5Books* const books = s5_books.load(std::memory_order_relaxed);
     if (!books || bound.empty() || !s.list) {
         return;
     }
     constexpr u64 mask = S5Books::TableSize - 1;
+    // FEAT-SGT-079 (free28): the upload counts are read first, then the open tickets looked for. A ticket the other
+    // recorder took after this work's S7Collect (it waited for `mutex` there, or the ticket came between) moves the
+    // count only after it is published (TakeTicket), so a count read here that is ahead of the books always finds
+    // its ticket below: its point goes before this work (a later user's point; the settle runs there if this list
+    // replays first) and before the use's marker. Before, such a user had no point and could replay ahead of the
+    // copy: S5's "a user replayed before its upload" (free25c 2, 1; free25d 26, 0, 13, 1).
+    std::array<u64, 32> serials{};
+    for (std::size_t i = 0; i < bound.size() && i < serials.size(); ++i) {
+        if (bound[i] && bound[i]->from_cpu) serials[i] = bound[i]->s5_uploads.load(std::memory_order_acquire);
+    }
+    if (S7() && s.cmd.Ring()) {
+        std::vector<std::shared_ptr<Native::UploadTicket>> late;
+        for (const Native::ImageEntry* entry : bound) {
+            if (!entry || !entry->from_cpu) continue;
+            auto ticket = OpenTicket(const_cast<Native::ImageEntry&>(*entry));
+            if (!ticket || std::ranges::find(s.s7_pointed, ticket) != s.s7_pointed.end() ||
+                std::ranges::find(late, ticket) != late.end()) {
+                continue;
+            }
+            late.push_back(std::move(ticket));
+        }
+        if (!late.empty()) {
+            EndRendering();
+            for (auto& ticket : late) S7Point(s, std::move(ticket), false);
+            books->s7_late.fetch_add(late.size(), std::memory_order_relaxed);
+            s.pipelines.Invalidate(); // the command thread may bind the untiling pipeline here
+            ForgetBindings(s);
+        }
+    }
     u64 key = ~u64{0};
-    for (const Native::ImageEntry* entry : bound) {
+    for (std::size_t i = 0; i < bound.size(); ++i) {
+        const Native::ImageEntry* entry = bound[i];
         if (!entry) continue;
         if (entry->from_cpu) {
-            const u64 serial = entry->s5_uploads.load(std::memory_order_relaxed);
+            const u64 serial = i < serials.size() ? serials[i] : entry->s5_uploads.load(std::memory_order_acquire);
             const u64 id = serial ? entry->s5_id.load(std::memory_order_relaxed) : 0;
             if (id != 0 && books->upload_met[id & mask].load(std::memory_order_relaxed) != (id << 24 | (serial & 0xffffff))) {
                 if (key == ~u64{0}) key = S5Job();
@@ -1677,7 +1742,13 @@ void NativeRenderer::ReportS7() {
                 "multi-sample {}, layered hashes {}, GPU region or grid {}, no snapshot memory or push "
                 "bindings {}, list not replayed by the command thread {}, not wholly CPU-readable {}; "
                 "noted for the books {}, tickets they cancelled {} | checks (must be 0): a user replayed "
-                "before its upload {}, settled twice {} | command thread on uploads {} us",
+                "before its upload {}, settled twice {} | command thread on uploads {} us | free25c: images an open "
+                "ticket held (its entry gave the image up) {} since the start, tickets settled with their image "
+                "held {} (uploaded into the held image {}; it stays alive until the ticket goes) | free25e (must be 0): "
+                "S7 copies refused, regions outside the image {}; pooled images not of their pool's shape (dropped) {}; "
+                "free28 (not an error): points for tickets taken after the work looked (left before its use markers) {}; "
+                "stale pool books found under a new image's handle {} | images made for a texture another thread had "
+                "made: back to the pool {}, books forgotten {}; views kept without their image {} (not errors)",
                 take(registry->s7_tickets), take(registry->s7_ticket_bytes) >> 10,
                 take(registry->s7_snapshot_ns) / 1000, take(registry->s7_unchanged), take(b->s7_points[0]),
                 take(b->s7_points[1]), take(b->s7_run), take(b->s7_uploaded), take(b->s7_uploaded_bytes) >> 10,
@@ -1685,7 +1756,11 @@ void NativeRenderer::ReportS7() {
                 take(b->s7_later), take(b->s7_after), made > settled ? made - settled : 0, take(left[1]),
                 take(left[2]), take(left[3]), take(left[4]), take(left[5]), take(left[6]), take(left[7]),
                 take(left[8]), take(b->s7_marks), take(b->s7_cancelled), b->use_early.load(std::memory_order_relaxed),
-                take(b->s7_twice), take(b->s7_ct_ns) / 1000);
+                take(b->s7_twice), take(b->s7_ct_ns) / 1000,
+                Native::g_s7_held.load(std::memory_order_relaxed), take(b->s7_given_up), take(b->s7_into_held),
+                registry->s7_refused.load(std::memory_order_relaxed),
+                recycle_wrong_shape.load(std::memory_order_relaxed), take(b->s7_late), recycle_stale_keys.load(std::memory_order_relaxed),
+                take(recycle_returned), take(recycle_forgotten), RecycleQuarantined());
 }
 
 void NativeRenderer::ReportS6() {
@@ -1733,6 +1808,7 @@ void NativeRenderer::ChunkFlushCheck() {
     // Long lists are run and submitted as they grow, so the GPU starts on them (as the old
     // path's SubmitChunkIfNeeded does).
     if (Ctx().stream.commands >= SpliceAfter) {
+        Native::LockTime::FreeTakeAt(Native::LockTime::PointSplice); // FEAT-SGT-079 (free21): `mutex`'s
         if (r.liverpool->SecondQueueOn() && SecondOwnerHere()) {
             // FEAT-SGT-079: the second owner does not submit: its list goes with the next
             // submit, and the first owner's next hand-over feeds the GPU (`unfed`).
@@ -1782,6 +1858,7 @@ void NativeRenderer::ChunkFlushCheck() {
             second_feeds_left.fetch_add(1, std::memory_order_relaxed);
             return;
         }
+        Native::LockTime::FreeTakeAt(Native::LockTime::PointSplice); // FEAT-SGT-079 (free21): `mutex`'s
         if (feeds_downstream) {
             FeedPointAfterSplice(false);
             return;

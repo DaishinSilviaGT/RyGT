@@ -581,6 +581,11 @@ public:
     /// was open beside the one that gave it up has been published, and is timed then. A chunk
     /// recorded at the same time may so keep a bind to a buffer the other chunk dropped.
     virtual void HoldRetires(bool) {}
+    /// FEAT-SGT-079 (free25d): an image whose first layout change a list took after the image was given up
+    /// is destroyed only once that list's submit can be done (not on its retire mark alone).
+    virtual void HoldInitedImages(bool) {}
+    /// free25d: destroys put off so since the last call.
+    virtual u64 TakeInitHeld() { return 0; }
     /// FEAT-SGT-079: a chunk was published (or the frame ended).
     virtual void RotateRetires() {}
     /// FEAT-SGT-079 (S3): while the hold is on and `mark` is set, an object given up takes the

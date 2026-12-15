@@ -17,9 +17,17 @@
 #include <array>
 #include <atomic>
 #include <bit>
+#include <chrono>
 #include <cstdint>
+#include <cstdio>
 #include <cstdlib>
 #include <mutex>
+#include <optional>
+#include <shared_mutex>
+#include <string>
+#include <thread>
+
+#include "common/thread.h"
 
 #if defined(_MSC_VER) || defined(__x86_64__) || defined(_M_X64)
 #include <intrin.h>
@@ -29,6 +37,19 @@ namespace Native::LockTime {
 
 /// Read at first use (as the other switches are), then a constant.
 inline bool On() {
+    // FEAT-SGT-079 (free30): the machinery (the recorder's job state, the free hold) runs with
+    // SHADGT_RECORDER_B_FREE=2 or 3 as well; its clocks, counts and 10 s lines only with LOCKTIME=1 (Timed).
+    static const bool on = [] {
+        const char* env = std::getenv("SHADGT_RECORDER_B_LOCKTIME");
+        if (env && env[0] == '1') return true;
+        const char* free = std::getenv("SHADGT_RECORDER_B_FREE");
+        return free && (free[0] == '2' || free[0] == '3');
+    }();
+    return on;
+}
+/// FEAT-SGT-079 (free30): the clocks, per-draw counts, classifications and 10 s lines (SHADGT_RECORDER_B_LOCKTIME=1;
+/// off by default). Nothing a draw decides reads them.
+inline bool Timed() {
     static const bool on = [] {
         const char* env = std::getenv("SHADGT_RECORDER_B_LOCKTIME");
         return env && env[0] == '1';
@@ -199,6 +220,185 @@ inline std::uint64_t Ticks() {
     return __rdtsc();
 }
 
+/// FEAT-SGT-079 (free19, at a configured FREE of 2 or 3): the hang report. A thread writes a where
+/// word (what it does now: a wait or a hold, a detail, since when) into a slot of its own before
+/// each lock take and wait the report knows of; a watchdog (StartHangWatch) reads the words racily
+/// when no job has ended for 5 s and prints them once (stderr), so a hang names itself. Off (FREE 0
+/// or 1): one test of a constant per site.
+enum WhereAt : std::uint8_t {
+    AtNone, AtJob, AtMutexWait, AtMutexHeld, AtFreeWait, AtFreeHeld, AtTurn, AtStopWait, AtYield,
+    AtQueueWait, AtSeqIdle, AtSeqBusy, AtSeqFollow, AtPushWait, AtStageWait, AtBuildWait,
+    AtLookupWait, AtLookupHeld, AtGateWait, AtTickWait, AtMapWait,
+    AtSeqList, AtSubmit, AtSeqSpin, AtGcWait, AtGcDecode, AtFlip, AtPresentWait, AtGpuWait,
+    AtRingSpace, // FEAT-SGT-079 (free25b)
+    AtCount
+};
+inline constexpr std::array<const char*, AtCount> kWhereNames{
+    "nothing known",
+    "in a job",
+    "waiting for `mutex` (detail: site)",
+    "holding `mutex` (detail: site)",
+    "a draw without `mutex` waiting for it (detail: cause << 8 | point)",
+    "a draw holding `mutex` since its take point (detail: cause << 8 | point)",
+    "waiting for its turn",
+    "in a stop wait",
+    "yielding to a mapping change",
+    "waiting for work (its queue)",
+    "the sequencer idle",
+    "the sequencer replaying",
+    "the sequencer waiting for an owner's list or mark",
+    "waiting for ring space (Push; detail: queue)",
+    "waiting for a stage item or the jobs (detail: site)",
+    "waiting for a pipeline build (detail: low bits of its hash)",
+    "waiting for the pipeline lookup lock (detail: site)",
+    "holding the pipeline lookup lock (detail: site)",
+    "waiting for the draws without `mutex` (gate)",
+    "waiting for a submit tick",
+    "waiting for buffer_map_mutex (detail: 1 exclusive, 2 shared)",
+    // FEAT-SGT-079 (free20)
+    "the sequencer replaying a list (detail: owner << 20 | its last job, low 20 bits)",
+    "in the queue submit (vkQueueSubmit; detail: the submit's highest job, low 24 bits)",
+    "the sequencer waiting for an ordered chunk (detail: its number, low 24 bits)",
+    "the GC thread waiting for the game's submits",
+    "the GC thread decoding the game's command buffers (detail: queue)",
+    "presenting a flip",
+    "waiting for a presented frame's fence (detail: site)",
+    "waiting for GPU work (vkWaitSemaphores; detail: the tick, low 24 bits)",
+    // FEAT-SGT-079 (free25b): CommandRing::WaitForSpace (the sequencer frees space only past what it replayed)
+    "waiting for command ring space (detail: 1 holding `mutex` for a free draw, 0 otherwise)",
+};
+inline bool WhereOn() {
+    static const bool on = [] {
+        const char* env = std::getenv("SHADGT_RECORDER_B_FREE");
+        return Timed() && env && (env[0] == '2' || env[0] == '3'); // free30: the hang report is a diagnostic
+    }();
+    return on;
+}
+struct alignas(64) WhereSlot {
+    std::atomic<std::uint32_t> word{0}; ///< WhereAt << 24 | detail
+    std::atomic<std::uint64_t> since{0}; ///< Ticks() when written
+    std::array<char, 48> name{};
+    std::atomic<std::uint32_t> leaves{0}; ///< FEAT-SGT-079 (free26): the leaf locks the thread holds (LeafLock bits)
+};
+inline constexpr std::uint32_t kWhereSlots = 64;
+inline std::array<WhereSlot, kWhereSlots> g_where{};
+inline std::atomic<std::uint32_t> g_where_count{0};
+inline thread_local WhereSlot* t_where = nullptr;
+inline thread_local bool t_where_refused = false;
+inline WhereSlot* WhereMine() {
+    if (t_where || t_where_refused) return t_where;
+    const std::uint32_t at = g_where_count.fetch_add(1, std::memory_order_relaxed);
+    if (at >= kWhereSlots) {
+        t_where_refused = true;
+        return nullptr;
+    }
+    WhereSlot& w = g_where[at];
+    const std::string name = Common::GetCurrentThreadName();
+    std::snprintf(w.name.data(), w.name.size(), "%s", name.empty() ? "(unnamed)" : name.c_str());
+    t_where = &w;
+    return t_where;
+}
+/// Writes this thread's where word; returns the one before (0: none, or off).
+inline std::uint32_t SetWhere(WhereAt at, std::uint32_t detail = 0) {
+    if (!WhereOn()) return 0;
+    WhereSlot* w = WhereMine();
+    if (!w) return 0;
+    const std::uint32_t before = w->word.load(std::memory_order_relaxed);
+    w->word.store(std::uint32_t(at) << 24 | (detail & 0xffffff), std::memory_order_relaxed);
+    w->since.store(Ticks(), std::memory_order_relaxed);
+    return before;
+}
+/// Puts back a word SetWhere returned.
+inline void RestoreWhere(std::uint32_t word) {
+    if (!WhereOn() || !t_where) return;
+    t_where->word.store(word, std::memory_order_relaxed);
+    t_where->since.store(Ticks(), std::memory_order_relaxed);
+}
+/// The where word for a scope, the one before put back at its end.
+class WhereScope {
+public:
+    explicit WhereScope(WhereAt at, std::uint32_t detail = 0) {
+        if (!WhereOn()) return;
+        on = true;
+        before = SetWhere(at, detail);
+    }
+    ~WhereScope() {
+        if (on) RestoreWhere(before);
+    }
+    WhereScope(const WhereScope&) = delete;
+    WhereScope& operator=(const WhereScope&) = delete;
+
+private:
+    std::uint32_t before = 0;
+    bool on = false;
+};
+/// FEAT-SGT-079 (free26, at a configured FREE of 2 or 3): a rule in code, not an audit. A draw without `mutex`
+/// that goes to take it (a mark, a hard ordered bit, a site or a take point: FreeEscalate) must hold no leaf
+/// lock: the holder of `mutex` may want that lock, and both stop (free25's lock-up: views_mutex). The leaf
+/// locks a free draw can hold are marked by LeafHold beside their lock; a take that finds one held is counted
+/// by (lock, cause, point) on the phase line ("took `mutex` while holding a leaf lock", must be 0), the first
+/// 8 logged, and waits for `mutex` 10 s at most (then goes on without it, as with a map lock, free7). The
+/// hang report prints each thread's held leaf locks. LeafMap: buffer_map_mutex (t_free_leaf, free7).
+enum LeafLock : std::uint8_t {
+    LeafMap, LeafViews, LeafRecycle, LeafHudDepth, LeafLocations, LeafStencilOwners, LeafKnownMeta, LeafOrderBook,
+    LeafRegistryShard, LeafRegistryChanges, LeafSuperseded, LeafLongSets, LeafLocks
+};
+inline constexpr std::array<const char*, LeafLocks> kLeafNames{
+    "buffer_map_mutex", "views_mutex", "recycle_mutex", "hud_depth_mutex", "locations_mutex", "stencil_owners_mutex",
+    "known_meta_mutex", "order_book shard", "registry shard", "registry changes_mutex", "superseded_mutex",
+    "long_sets_mutex"};
+inline thread_local std::uint32_t t_leaf_mask = 0;
+inline thread_local std::array<std::uint8_t, LeafLocks> t_leaf_depth{};
+inline void LeafPublish() {
+    if (WhereSlot* w = WhereMine()) w->leaves.store(t_leaf_mask, std::memory_order_relaxed);
+}
+/// Marks a leaf lock held for a scope (declared right after the lock); Leave/Enter around an early unlock.
+class LeafHold {
+public:
+    explicit LeafHold(LeafLock lock) : l{lock} {
+        if (WhereOn()) Enter();
+    }
+    // Enter: marks it held (again); Leave: not held (an early unlock, or a lock not taken).
+    ~LeafHold() {
+        if (in) Leave();
+    }
+    void Enter() {
+        if (in || !WhereOn()) return;
+        in = true;
+        if (t_leaf_depth[l]++ == 0) t_leaf_mask |= 1u << l, LeafPublish();
+    }
+    void Leave() {
+        if (!in) return;
+        in = false;
+        if (--t_leaf_depth[l] == 0) t_leaf_mask &= ~(1u << l), LeafPublish();
+    }
+    LeafHold(const LeafHold&) = delete;
+    LeafHold& operator=(const LeafHold&) = delete;
+
+private:
+    LeafLock l;
+    bool in = false;
+};
+/// [lock][cause][point or bit, low 6 bits]: takes of `mutex` by a free draw holding the lock (must be 0).
+inline std::array<std::array<std::array<std::atomic<std::uint32_t>, 64>, 4>, LeafLocks> g_leaf_takes{};
+inline std::atomic<std::uint64_t> g_leaf_takes_all{0};
+inline void NoteLeafTake(std::uint32_t mask, std::uint32_t cause, std::uint32_t at) {
+    g_leaf_takes_all.fetch_add(1, std::memory_order_relaxed);
+    std::string held;
+    for (std::uint32_t l = 0; l < LeafLocks; ++l) {
+        if ((mask >> l & 1) == 0) continue;
+        g_leaf_takes[l][cause & 3][at & 63].fetch_add(1, std::memory_order_relaxed);
+        held += held.empty() ? "" : ", ";
+        held += kLeafNames[l];
+    }
+    static std::atomic<std::uint32_t> logged{0};
+    if (logged.fetch_add(1, std::memory_order_relaxed) >= 8) return;
+    std::fprintf(stderr,
+                 "[FEAT-SGT-079 free26] a draw without `mutex` went to take it holding a leaf lock (%s) at cause %u "
+                 "point %u (0 mark or take point, 1 hard ordered bit, 2 site; must be 0)\n",
+                 held.c_str(), cause & 3, at & 0xff);
+    std::fflush(stderr);
+}
 /// One thread's counts. Each is written by its own thread only (a plain add); the report reads
 /// them and keeps the last values it saw, so nothing is ever reset.
 struct alignas(64) Slot {
@@ -246,6 +446,16 @@ inline Shared g_shared{};
 inline Overlap g_jobs{};    ///< recorders in a job: time with 2 or more
 inline Overlap g_waiting{}; ///< threads waiting for `mutex`: time with 1 or more (then one holds it)
 inline std::atomic<std::uint8_t> g_holder_kind{Kinds};
+/// FEAT-SGT-079 (free20): for the hang report (written only while it is on): the sequencer's command being
+/// run (its exec function), and the list it replays (owner, first and last job; 0 outside a list). Its own line.
+struct alignas(64) SeqNow {
+    std::atomic<const void*> exec{nullptr};
+    std::atomic<std::uint64_t> owner{0}, first{0}, last{0};
+};
+inline SeqNow g_seq_now;
+#ifdef _WIN32
+extern "C" char __ImageBase; ///< the module's base (the linker's), to print it module-relative
+#endif
 inline std::atomic<std::uint64_t> g_frames{0};
 /// Set by the renderer: a handle for the calling thread the report can read CPU time with.
 inline std::atomic<std::uint64_t (*)()> g_thread_handle{nullptr};
@@ -336,11 +546,17 @@ inline void Leave(Overlap& o, std::uint32_t at, std::uint64_t now, std::uint64_t
 class WaitScope {
 public:
     explicit WaitScope(Bucket bucket) {
-        if (!On() || !t_state.slot) return;
+        // FEAT-SGT-079 (free19): the hang report's word for the wait (turn, stop, yield, queue).
+        if (WhereOn() && (bucket == Turn || bucket == StopWait || bucket == Yield || bucket == QueueWait)) {
+            where_on = true;
+            where_before = SetWhere(bucket == Turn ? AtTurn : bucket == StopWait ? AtStopWait : bucket == Yield ? AtYield : AtQueueWait);
+        }
+        if (!Timed() || !t_state.slot) return; // free30
         which = bucket;
         start = Ticks();
     }
     ~WaitScope() {
+        if (where_on) RestoreWhere(where_before); // FEAT-SGT-079 (free19)
         if (start == 0) return;
         const std::uint64_t took = Ticks() - start;
         ThreadState& s = t_state;
@@ -361,20 +577,26 @@ public:
 private:
     Bucket which = Turn;
     std::uint64_t start = 0;
+    std::uint32_t where_before = 0; ///< FEAT-SGT-079 (free19)
+    bool where_on = false;
 };
 
 /// FEAT-SGT-079 (free1, SHADGT_RECORDER_B_FREE=1 with the switch above; stage 1, counting only:
 /// nothing changes what a job does). Draws are the free candidates; at the job's end each is
 /// classed by what it did (ordered1) and by the state only `mutex` protects that it touched: the
 /// DIAG-SGT-023 sites g_free_site_mask names (entered at all), and the marks NoteFreeRead sets
-/// where a site passes its per-job early tests. Values 2 and 3 (skip the turn, skip `mutex`) are
-/// not built and count as 1.
+/// where a site passes its per-job early tests. free4: values 2 (draws skip the turn) and 3 (draws
+/// also run without `mutex` until a mark needs it) change behaviour; see FreeLevelOf.
 inline char FreeAsked() {
     static const char value = [] {
         const char* env = std::getenv("SHADGT_RECORDER_B_FREE");
         return env && env[0] >= '1' && env[0] <= '9' ? env[0] : '\0';
     }();
     return value;
+}
+/// FEAT-SGT-079 (free30): a phase-line count, kept only when timed (a shared atomic per draw otherwise).
+inline void Count(std::atomic<std::uint64_t>& c, std::uint64_t n = 1) {
+    if (Timed()) c.fetch_add(n, std::memory_order_relaxed);
 }
 inline bool FreeOn() {
     return FreeAsked() != '\0' && On();
@@ -431,14 +653,26 @@ enum FreeRead : std::uint8_t {
     FreeHudOpen,       ///< free2: a HUD draw opens or extends the batch (other recorders branch on it)
     FreeRegionLive,    ///< free3: a region lookup or walk answered from the live index (no view answer)
     FreeWritebackRead, ///< free3: QueueWriteback of a picture already queued (the shared list read only)
+    // free6: points where a draw without `mutex` takes it (FreeTake); not marks: free1 never counts them
+    FreeOneOff,        ///< a draw with no pipeline (one-off books, skipped-draw work) or OneOffDiagAll
+    FreeDrawTail,      ///< the draw past its pipeline's install (targets, bindings, pass, emit: not free yet)
+    // free7: take points (FreeTake), as free6's
+    FreeIndirect,      ///< an indirect draw's arguments (ResolveIndirect: not audited free)
+    FreeDisplayTail,   ///< a draw into a display buffer or a HUD map, with DLSS asked, a low-resolution composition or a frame dump on
+    FreeMapWrite,      ///< buffer_map_mutex taken exclusively (a region or mirror index change: work)
+    FreeRareWork,      ///< rare work not audited free: DepthStandIn's picture, a depth twin's sync, a hi-res UI display
+    FreeBindTail,      ///< the draw past its bindings (vertices, HUD batch, prepare, pass, emit: not free yet)
     FreeReads
 };
+static_assert(FreeReads <= 64);
 /// free2: the batch that converts each mark (0: work found, which makes the job not free and stays).
 inline constexpr std::array<std::uint8_t, FreeReads> kFreeBatch{
     1, 1, 1, 1, 1,                         // clamp, bind hash, HUD flag, drop flag, arena counters
     2, 0, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0,    // texture flags .. HUD close
     2, 0, 0, 0, 0, 0, 0,                   // picture written .. S8 way back (batch 3's are work now)
-    0, 4, 4, 4, 0, 0, 4, 0, 0, 4, 0};      // layer check .. write-back read
+    0, 4, 4, 4, 0, 0, 4, 0, 0, 4, 0,       // layer check .. write-back read
+    0, 0,                                  // free6: one-off, draw tail (take points)
+    0, 0, 0, 0, 0};                        // free7: indirect .. bind tail (take points)
 /// The marks of batches 1 to k ([k]). The sites left in kMutexOnlySites are all work: never left out.
 inline constexpr std::array<std::uint64_t, 5> kFreeBatchMask = [] {
     std::array<std::uint64_t, 5> m{};
@@ -451,6 +685,8 @@ inline constexpr std::uint64_t kFreeEasy = kFreeBatchMask[1];
 /// free3: our own checks against the live index: still run and counted by mark, but a job they
 /// touch is not counted as touched for them (B's sequencer-side answer check is their successor).
 inline constexpr std::uint64_t kFreeCheckOnly = std::uint64_t{1} << FreeViewCheck;
+/// free7: live index reads that need no `mutex` while the map lock is held (NoteFreeRead).
+inline constexpr std::uint64_t kFreeUnderMap = std::uint64_t{1} << FreeRegionLive | std::uint64_t{1} << FreeMirrorLive;
 struct FreeCounts {
     using C = std::atomic<std::uint64_t>;
     /// net ticks: ordered1's net (the job's time less its stop, yield and lock waits)
@@ -477,6 +713,486 @@ inline FreeCounts g_free{};
 /// The DIAG-SGT-023 sites that read or write state only `mutex` protects, counted when entered
 /// (set by the report from ordered_timing.h's inventory).
 inline std::atomic<std::uint64_t> g_free_site_mask{0};
+
+/// FEAT-SGT-079 (free4, SHADGT_RECORDER_B_FREE=2 or 3 with LOCKTIME=1; test, off by default). The
+/// configured level: 0 off, 1 count only, 2 draws skip the turn (and the first owner's leave item
+/// does), 3 draws also run without `mutex` from the end of RecordDraw's preamble until a point
+/// that needs it (a free mark, a hard ordered bit, a mutex-only site, a main-ring command), where
+/// the draw takes `mutex` and keeps it to its end. Non-draw jobs keep the turn and their own
+/// whole-job lock. The renderer allows 2 and 3 only with its prerequisites (g_free_allowed).
+inline std::uint32_t FreeConfigured() {
+    static const std::uint32_t level = [] {
+        if (!FreeOn()) return 0u;
+        const char c = FreeAsked();
+        return c == '2' ? 2u : c == '3' ? 3u : 1u;
+    }();
+    return level;
+}
+/// free4: set by the renderer once its prerequisites hold (logged there); until then 2 and 3 act as 1.
+inline std::atomic<bool> g_free_allowed{false};
+/// free4 (SHADGT_RECORDER_B_FREE_ALT): 0 = the configured level for every job; otherwise
+/// boundary << 8 | level before << 4 | level from the boundary on (jobs numbered from it).
+inline std::atomic<std::uint64_t> g_free_switch{0};
+/// free4: why the level fell back to 1 for good (0: it did not): 1 a mark waited 1 s for `mutex`,
+/// 3 a recorder waited 100 ms for ring space with no run open (2, a turn's 2 s, is counted only).
+inline std::atomic<std::uint32_t> g_free_fallback{0};
+inline void FreeFallback(std::uint32_t why) {
+    std::uint32_t none = 0;
+    g_free_fallback.compare_exchange_strong(none, why, std::memory_order_relaxed);
+}
+/// free4: the level job `job` runs at (read once per job, by its recorder).
+inline std::uint32_t FreeLevelOf(std::uint64_t job) {
+    const std::uint32_t c = FreeConfigured();
+    if (c < 2) return c;
+    if (!g_free_allowed.load(std::memory_order_relaxed) || g_free_fallback.load(std::memory_order_relaxed) != 0) {
+        return 1;
+    }
+    const std::uint64_t v = g_free_switch.load(std::memory_order_acquire);
+    std::uint32_t level = v == 0 ? c : std::uint32_t(job >= (v >> 8) ? (v & 15) : ((v >> 4) & 15));
+    // The mutex-only sites are set at the first report: until then a draw would not stop at them.
+    if (level == 3 && g_free_site_mask.load(std::memory_order_relaxed) == 0) level = 2;
+    return level;
+}
+/// free10 (SHADGT_RECORDER_B_FREE_TURN=1; test, off by default): draws at level 2 or 3 keep the
+/// turn, as at level 1 (jobs recorded in job order); level 3 still runs them without `mutex`. A
+/// bisect: what level 3 gets wrong with it off and right with it on is decided in arrival order.
+inline bool FreeKeepsTurn() {
+    static const bool on = [] {
+        const char* env = std::getenv("SHADGT_RECORDER_B_FREE_TURN");
+        return env && env[0] == '1';
+    }();
+    return on;
+}
+/// free10: whether job `job`'s draws skip the turn (level 2 or 3, FREE_TURN off).
+inline bool FreeSkipsTurn(std::uint64_t job) {
+    return FreeLevelOf(job) >= 2 && !FreeKeepsTurn();
+}
+/// free10 (SHADGT_RECORDER_B_FREE_UI=1; test, off by default): a draw into a display buffer, a
+/// high-resolution UI proxy's address, or with DLSS asked keeps `mutex` from its start (not
+/// opened). It keeps the lock, not the job order: FREE_TURN is the order's bisect.
+inline bool FreeUiLocked() {
+    static const bool on = [] {
+        const char* env = std::getenv("SHADGT_RECORDER_B_FREE_UI");
+        return env && env[0] == '1';
+    }();
+    return on;
+}
+/// free4: a draw running without `mutex` on this thread (m set) and whether it took it since.
+struct FreeHold {
+    std::recursive_mutex* m = nullptr;
+    bool held = false;
+    std::uint32_t rec = 0;  ///< free6: the recorder slot (FreeLock::Open)
+    std::uint64_t from = 0; ///< free6: when it let `mutex` go (ticks)
+};
+/// free6: the recorder slots the phase line counts by (slots past it count in the last).
+inline constexpr std::uint32_t kFreeRecorders = 8;
+/// free6: the phase line's counts, taken (exchanged) by FreeFrame at each phase's end. cls: took
+/// `mutex` at a mark / hard ordered bit / mutex-only site / main-ring command; by_*: the mark or
+/// take point, the first hard bit, the site; per recorder slot: draws opened, their ticks without
+/// `mutex`, their ticks from opening to their end.
+struct FreePhase {
+    using C = std::atomic<std::uint64_t>;
+    std::array<C, 4> cls{};
+    std::array<C, FreeReads> by_read{};
+    std::array<C, OrdBits> by_bit{};
+    std::array<C, 64> by_site{};
+    std::array<C, kFreeRecorders> opened{}, free_ticks{}, open_ticks{};
+    std::array<C, kFreeRecorders> ended_free{}; ///< free7: draws that reached their end without `mutex`
+    /// FEAT-SGT-079 (free21, FREE_DEPTH=2): the draws past their bindings, by recorder slot: those that went on
+    /// without `mutex` (no reason to take it there), and the takes by reason (FreeTailReason); then where such a
+    /// draw took it later in its tail at a point of its own (FreeTailPoint; the marks are counted by point too).
+    std::array<C, kFreeRecorders> tail_clean{};
+    std::array<C, 16> tail_reason{};
+    std::array<C, 8> tail_point{};
+    C fallbacks{}; ///< free7: fall-backs to level 1 (a take point waited 10 s)
+    /// FEAT-SGT-079 (free23): the display family's takes (FreeDisplayTail) by what the draw is, the first that
+    /// holds in kDisplayKindNames' order (they add up to the take's count).
+    std::array<C, 8> display_kind{};
+    /// FEAT-SGT-079 (free23): a binder job's placeholder reached on the sequencer after a later job's of the same
+    /// binder (its commands already replayed there): skipped, not replayed again (must be 0).
+    C binder_late{};
+    /// FEAT-SGT-079 (free25): targets off the memo resolved by a free draw: found without `mutex`, and the takes
+    /// there for a make (or a superseded picture) and for a new view; "HUD map" class draws gone on free.
+    C targets_found{}, targets_make{}, targets_view{}, hud_map_free{};
+    /// FEAT-SGT-079 (free26): multi-sample depth positions kept by job: writes, reads as of a job, reads below
+    /// every point kept (must be 0; written_locations used), change points dropped past 64, and writes by a
+    /// job below one that already read, changing what it got (late: must be 0; that reader drew with stale
+    /// positions, nothing orders the two recorders' jobs here).
+    C loc_writes{}, loc_reads{}, loc_misses{}, loc_drops{}, loc_late{};
+    /// FEAT-SGT-079 (free27): new lists begun by a draw without `mutex`: without it, and taking it by
+    /// reason; indirect draws that looked their arguments up without it.
+    C region_free{}, region_due{}; ///< free28: region uses with no due pages in range done free; uses that found some
+    C held_free{}, held_in_range{}; ///< free29: uses with held marks in the region, none in range (free); some in range
+    /// free30: source refreshes as of the job; of them with copies (took `mutex`), with none (did not); a source
+    /// written by a later job (the flag set again); a reader below the kept history (late); quiet binds refused
+    /// because a later job took the flag; picks that differ from the live versions' (a source written by a later job
+    /// counted as newer there, or held by a later job's copy there).
+    C src_asof{}, src_asof_copies{}, src_asof_none{}, src_later{}, src_late{}, src_not_quiet{}, src_differs{};
+    C begin_free{}, begin_lost{}, indirect_free{}, indirect_drawn_free{}, indirect_skipped_free{}, indirect_again{};
+    std::array<C, 4> begin_take{}; ///< by FreeBeginReason (declared below; checked there)
+};
+/// FEAT-SGT-079 (free23): FreePhase::display_kind's names.
+enum DisplayKind : std::uint32_t { KindDisplay, KindHudMap, KindTemporal, KindComposition, KindDumpOrExposure, DisplayKinds };
+inline constexpr std::array<const char*, DisplayKinds> kDisplayKindNames{
+    "display target", "HUD map (multisampled, with depth)", "DLSS asked (any draw)", "low-resolution composition",
+    "frame dump or exposure log"};
+inline FreePhase g_free_phase{};
+inline thread_local FreeHold t_free{};
+/// free4: this thread is inside an opened draw (counted in g_free_running), with mutex or not.
+inline thread_local bool t_free_open = false;
+/// free7: map locks (LeafSharedMutex: buffer_map_mutex, either mode) this thread holds. A take
+/// point reached with one held is a lock-order fault (the holder of `mutex` may want the map lock):
+/// counted with SHADGT_RECORDER_B_FREE_LEAF=1 (test, off by default), must be 0.
+inline thread_local std::uint32_t t_free_leaf = 0;
+/// free8: the stop rule's flag for this recorder (NativeRenderer::turn_free_waiting), set by its
+/// work (TurnWork): 1 while a draw of it waits for `mutex` in FreeEscalate. Null: not a recorder.
+inline thread_local std::atomic<std::uint32_t>* t_free_waiting = nullptr;
+inline bool FreeLeafCheck() {
+    static const bool on = [] {
+        const char* env = std::getenv("SHADGT_RECORDER_B_FREE_LEAF");
+        return env && env[0] == '1';
+    }();
+    return on;
+}
+/// free7: [0] take points reached holding a map lock (FreeLeafCheck; must be 0), [1] of them that
+/// waited 10 s and went on without `mutex` (counted always; must be 0).
+inline std::array<std::atomic<std::uint64_t>, 2> g_free_leaf{};
+/// free7 (SHADGT_RECORDER_B_FREE_DEPTH, with FREE=3; test): where a free draw takes `mutex` again
+/// at the latest. 0: free6's point, right past its pipeline (FreeDrawTail); 1: past its
+/// bindings (FreeBindTail), the stretch between taking it only where it touches
+/// something `mutex` guards (the marks, hard ordered bits, mutex-only sites and the take points).
+/// FEAT-SGT-079 (free21): 2 (the default at a configured FREE of 3; 1 elsewhere, and =1 restores free20): past
+/// its bindings only for a reason (FreeTailReason); a draw with none goes on to its end without `mutex`, taking
+/// it only where it touches something it guards. The write clock is then one atomic add (as CONVERT).
+inline std::uint32_t FreeDepth() {
+    static const std::uint32_t depth = [] {
+        const char* env = std::getenv("SHADGT_RECORDER_B_FREE_DEPTH");
+        if (env && env[0] >= '0' && env[0] <= '2') return std::uint32_t(env[0] - '0');
+        return FreeConfigured() == 3 ? 2u : 1u;
+    }();
+    return depth;
+}
+/// FEAT-SGT-079 (free25, SHADGT_RECORDER_B_FREE25; on at a configured FREE of 3, =0 restores free24): a free
+/// draw's targets off the memo found without `mutex` (only a make, a new view or a superseded picture takes
+/// it), and a multisampled draw with depth (the "HUD map" class) no longer takes it at the display family's take.
+inline bool Free25On() {
+    static const bool on = [] {
+        const char* env = std::getenv("SHADGT_RECORDER_B_FREE25");
+        return FreeConfigured() == 3 && !(env && env[0] == '0');
+    }();
+    return on;
+}
+/// FEAT-SGT-079 (free26, SHADGT_RECORDER_B_FREE26; on with free25, =0 restores free25): a multi-sample depth's
+/// sample positions kept by job (written_locations as of the reader's job), so a multi-sample draw has no
+/// "samples" reason to take `mutex` past its bindings.
+inline bool Free26On() {
+    static const bool on = [] {
+        const char* env = std::getenv("SHADGT_RECORDER_B_FREE26");
+        return Free25On() && !(env && env[0] == '0');
+    }();
+    return on;
+}
+/// FEAT-SGT-079 (free27, SHADGT_RECORDER_B_FREE27; on with free26, =0 restores free26): a draw without
+/// `mutex` begins a new list without it (its own ring's list, the opening full barrier as a command the
+/// sequencer runs at the list's place) unless something there needs it (counted by reason), and looks its
+/// indirect arguments up without it (GuestBuffer's own marks and bits as for every other buffer).
+inline bool Free27On() {
+    static const bool on = [] {
+        const char* env = std::getenv("SHADGT_RECORDER_B_FREE27");
+        return Free26On() && !(env && env[0] == '0');
+    }();
+    return on;
+}
+/// FEAT-SGT-079 (free28, SHADGT_RECORDER_B_FREE28=0: as free27): a region use with no due pages in its own range
+/// goes on without `mutex` (RefreshRegion).
+inline bool Free28On() {
+    static const bool on = [] {
+        const char* env = std::getenv("SHADGT_RECORDER_B_FREE28");
+        return Free27On() && !(env && env[0] == '0');
+    }();
+    return on;
+}
+/// FEAT-SGT-079 (free29, SHADGT_RECORDER_B_FREE29=0: as free28): a region use with held flush marks in the region but
+/// none in its own range goes on without `mutex` (RefreshRegion; the marks are PERF-GT7-262's).
+inline bool Free29On() {
+    static const bool on = [] {
+        const char* env = std::getenv("SHADGT_RECORDER_B_FREE29");
+        return Free28On() && !(env && env[0] == '0');
+    }();
+    return on;
+}
+/// FEAT-SGT-079 (free30, SHADGT_RECORDER_B_FREE30=0: as free29): a texture made of render targets is brought up to
+/// date as of the reading job (the sources' writes and the copies it holds, by job), not as of arrival.
+inline bool Free30On() {
+    static const bool on = [] {
+        const char* env = std::getenv("SHADGT_RECORDER_B_FREE30");
+        return Free29On() && !(env && env[0] == '0');
+    }();
+    return on;
+}
+/// free27: why a new list in a draw without `mutex` took it after all.
+enum FreeBeginReason : std::uint8_t {
+    BeginWritebacks, ///< write-backs queued (shared or this context's) or due: the opening barrier flushes them
+    BeginMirrors,    ///< mirrors pending: made behind the opening barrier (MakePendingMirrors)
+    BeginRing,       ///< not this context's own ring yet (made here), or a shared ring (a third context on)
+    BeginOther,      ///< Intel's direct list, GPU timing (diagnosis), the second-recorder tag count
+    BeginReasons
+};
+static_assert(BeginReasons == 4, "free27: FreePhase::begin_take has one count per reason");
+inline constexpr std::array<const char*, BeginReasons> kBeginNames{"write-backs queued or due", "mirrors pending",
+                                                                   "ring not its own", "other"};
+/// FEAT-SGT-079 (free21): why a draw at its bindings' end takes `mutex` there (FREE_DEPTH=2), the first that
+/// holds, in this order; a draw with none goes on without it (the marks, hard ordered bits and sites stay).
+enum FreeTailReason : std::uint8_t {
+    TailRebind,    ///< passed over by a map change (bound again under `mutex`)
+    TailHud,       ///< a HUD draw, the HUD batch open, the HUD layer (temporal.hud_batch_open and its lists)
+    TailIndirect,  ///< an indirect draw
+    TailDisplay,   ///< a display, wide or composition target or mode (FEAT-GT7-204, WIDE-*, DLSS-GT7-001, FSR)
+    TailPrepared,  ///< a prepared draw (its own bookkeeping, PERF-GTS-398)
+    TailWrites,    ///< writes memory or storage images (GpuWrote, region write-back, QueueWriteback)
+    TailFeedback,  ///< samples one of its targets (feedback layouts, the depth snapshot, views_mutex walks)
+    TailLds,       ///< tessellation LDS emulation or a list with LDS readers (the owned-handles walk)
+    TailRuntime,   ///< the parallel runtime, frame dumps, traces, checkpoints, one-off watches
+    TailSamples,   ///< multi-sample targets or sample-position pipelines (written_locations, SampleLocationPattern)
+    TailOcclusion, ///< an open occlusion book, pending copies or a predicate (FIX-SGT-314)
+    TailReasons
+};
+inline constexpr std::array<const char*, TailReasons> kFreeTailNames{
+    "map change", "HUD", "indirect", "display/wide/composition", "prepared", "memory writes", "feedback", "LDS",
+    "runtime/dump/trace", "samples", "occlusion"};
+/// free21: points in the tail where a draw that went on takes `mutex` itself (FreeTake at the point).
+enum FreeTailPoint : std::uint8_t {
+    PointOcclusion, PointPartSync, PointReport, PointRewrite, PointProbe, PointSplice, PointCount
+};
+inline constexpr std::array<const char*, PointCount> kFreeTailPointNames{
+    "occlusion book", "part sync (held versions)", "report due", "volume rewrite ended", "probe or strip (diagnosis)",
+    "list run or GPU fed (ChunkFlushCheck)"};
+/// free7: the first fall-back of a phase: cause << 8 | point (mark, bit or site), and the kind of
+/// thread holding `mutex` then (g_holder_kind); taken by the phase line.
+inline std::atomic<std::uint32_t> g_free_fallback_at{~0u};
+inline std::atomic<std::uint8_t> g_free_fallback_holder{0xff};
+/// free4 counts: [0] draws opened (ran without `mutex`), [1..4] of them took it at a free mark /
+/// a hard ordered bit / a mutex-only site / a main-ring command, [5] reached their end without
+/// it, [6] gave up after 1 s and went on without it, [7] stayed locked (a mapping change or the
+/// present path wanted them out), [8] lock wait ticks at those points, [9] gate waits timed out.
+inline std::array<std::atomic<std::uint64_t>, 10> g_free_esc{};
+/// free4: draws running without `mutex` now, and threads that want none to (mapping changes, the
+/// present path). Both seq_cst: a draw counts itself, then looks at the gate; a gate is raised,
+/// then waits for the count.
+inline std::atomic<std::uint32_t> g_free_running{0};
+inline std::atomic<std::uint32_t> g_free_gate{0};
+/// free4: the levels the frames of a LOCKTIME window ran at (bit per level; the report takes it).
+inline std::atomic<std::uint32_t> g_free_levels_seen{0};
+/// free4: the draw on this thread takes `mutex` now and keeps it to its end. free7: it waits as
+/// long as it takes; past 10 s the level falls back to 1 until the phase ends (FreeFrame resumes
+/// it), and only a draw holding a map lock (a lock-order fault) goes on without it.
+inline void FreeEscalate(std::uint32_t cause, std::uint32_t at = ~0u) {
+    FreeHold& h = t_free;
+    if (!h.m || h.held) return;
+    const bool timed = Timed(); // free30: the counts and clocks below only with LOCKTIME=1
+    const std::uint64_t from = timed ? Ticks() : 0;
+    // free6: the phase line's counts (`at`: the mark, hard bit or site, by cause).
+    FreePhase& ph = g_free_phase;
+    if (timed) {
+        ph.free_ticks[h.rec].fetch_add(from - h.from, std::memory_order_relaxed);
+        ph.cls[cause & 3].fetch_add(1, std::memory_order_relaxed);
+        if (cause == 0 && at < FreeReads) ph.by_read[at].fetch_add(1, std::memory_order_relaxed);
+        if (cause == 1 && at < OrdBits) ph.by_bit[at].fetch_add(1, std::memory_order_relaxed);
+        if (cause == 2 && at < 64) ph.by_site[at].fetch_add(1, std::memory_order_relaxed);
+    }
+    const std::uint32_t leaf = t_free_leaf;
+    if (timed && leaf != 0 && FreeLeafCheck()) g_free_leaf[0].fetch_add(1, std::memory_order_relaxed); // free7
+    // FEAT-SGT-079 (free26): any leaf lock held here is counted, and the wait below is the timed one.
+    const std::uint32_t leaves = t_leaf_mask | (leaf != 0 ? 1u << LeafMap : 0u);
+    if (timed && leaves != 0) [[unlikely]] NoteLeafTake(leaves, cause, at);
+    // free8: the stop rule's asker counts a draw waiting here as at rest (it touches nothing until
+    // it holds `mutex`, which the asker holds): set for the wait, cleared once it holds `mutex`.
+    // Not when it holds a map lock (the fault case below): it is not at rest then. Askers hold
+    // `mutex` to their stop's end (TurnStop takes it first), so none can see the flag still set
+    // after this draw has `mutex`.
+    if (t_free_waiting && leaves == 0) t_free_waiting->store(1, std::memory_order_seq_cst);
+    SetWhere(AtFreeWait, (cause & 3) << 8 | (at & 0xff)); // FEAT-SGT-079 (free19): the hang report
+    bool got = h.m->try_lock();
+    bool long_wait = false;
+    if (!got) {
+        // free8: a short spin, then a plain blocking acquire. free7's try-and-yield loop (to see
+        // 1 s and 10 s go by) handed `mutex` over slowly: a yielding waiter loses its time slice,
+        // and the holder takes `mutex` back first. The 1 s and 10 s counts are taken when the
+        // acquire returns. Only a draw holding a map lock (a lock-order fault, counted, must be 0)
+        // keeps the timed loop: its holder may wait for that lock, so it must be able to stop.
+        for (std::uint32_t spins = 0; spins < 256 && !(got = h.m->try_lock()); ++spins) _mm_pause();
+        if (!got && leaves == 0) {
+            const auto start = std::chrono::steady_clock::now();
+            h.m->lock();
+            got = true;
+            if (t_free_waiting) t_free_waiting->store(0, std::memory_order_seq_cst);
+            const auto waited = std::chrono::steady_clock::now() - start;
+            if (waited >= std::chrono::seconds{1}) g_free_esc[6].fetch_add(1, std::memory_order_relaxed);
+            long_wait = waited >= std::chrono::seconds{10};
+        } else if (!got) {
+            const auto start = std::chrono::steady_clock::now();
+            for (std::uint32_t spins = 1; !(got = h.m->try_lock()); ++spins) {
+                std::this_thread::yield();
+                if ((spins & 63) == 0 && std::chrono::steady_clock::now() - start >= std::chrono::seconds{10}) break;
+            }
+        }
+    }
+    if (t_free_waiting) t_free_waiting->store(0, std::memory_order_seq_cst);
+    if (timed) g_free_esc[1 + (cause & 3)].fetch_add(1, std::memory_order_relaxed);
+    if (!got || long_wait) {
+        std::uint32_t none = ~0u;
+        if (g_free_fallback_at.compare_exchange_strong(none, (cause & 3) << 8 | (at & 0xff), std::memory_order_relaxed)) {
+            g_free_fallback_holder.store(g_holder_kind.load(std::memory_order_relaxed), std::memory_order_relaxed);
+        }
+        g_free_phase.fallbacks.fetch_add(1, std::memory_order_relaxed);
+        FreeFallback(1);
+        // Written by the waiting thread (free8: once it holds `mutex`, or gives up holding a map lock).
+        std::fprintf(stderr,
+                     "[FEAT-SGT-079 free8] a draw without `mutex` waited 10 s or more for it at cause %u point %u "
+                     "(free read / ordered bit / site number; map locks held %u, free26 leaf locks %#x); %s\n",
+                     cause & 3, at & 0xff, leaf, leaves, got ? "it holds it now" : "goes on without it");
+        std::fflush(stderr);
+        if (!got) {
+            // A map lock (free26: or another leaf lock) held here (a lock-order fault, must be 0): the holder may wait for it, so
+            // waiting on could never end. Counted; the rest of this draw goes on without `mutex`.
+            g_free_leaf[1].fetch_add(1, std::memory_order_relaxed);
+            h.m = nullptr;
+            return;
+        }
+    }
+    h.held = true;
+    SetWhere(AtFreeHeld, (cause & 3) << 8 | (at & 0xff)); // FEAT-SGT-079 (free19)
+    ThreadState& s = t_state;
+    const std::uint64_t now = timed ? Ticks() : 0;
+    if (timed) {
+        g_free_esc[8].fetch_add(now - from, std::memory_order_relaxed);
+        if (s.slot && s.in_job) {
+            Add(s.slot->wait[1][SiteDraw], now - from);
+            s.job_wait += now - from;
+        }
+    }
+    if (s.depth++ == 0) {
+        s.hold_kind = s.slot ? s.kind : std::uint8_t{KindOther};
+        g_holder_kind.store(s.hold_kind, std::memory_order_relaxed);
+        s.hold_start = now;
+        s.hold_site = SiteDraw;
+        s.phase_last = now;
+    }
+}
+/// free4: a mapping change or the present path: no draw runs without `mutex` while this is held
+/// (taken before `mutex`, so a draw that must still take it can). Waits up to 1 s for those running.
+class FreeGate {
+public:
+    FreeGate() {
+        if (FreeConfigured() != 3) return;
+        on = true;
+        g_free_gate.fetch_add(1);
+        const std::uint32_t own = t_free_open ? 1u : 0u; // a draw that comes here itself is not waited for
+        if (g_free_running.load() <= own) return;
+        WhereScope where{AtGateWait}; // FEAT-SGT-079 (free19)
+        const auto until = std::chrono::steady_clock::now() + std::chrono::seconds{1};
+        while (g_free_running.load() > own) {
+            if (std::chrono::steady_clock::now() >= until) {
+                g_free_esc[9].fetch_add(1, std::memory_order_relaxed);
+                timed_out = true; // free8
+                break;
+            }
+            std::this_thread::yield();
+        }
+    }
+    ~FreeGate() {
+        if (on) g_free_gate.fetch_sub(1);
+    }
+    FreeGate(const FreeGate&) = delete;
+    FreeGate& operator=(const FreeGate&) = delete;
+    /// free8: the wait gave up with draws still running without `mutex`.
+    bool TimedOut() const {
+        return timed_out;
+    }
+
+private:
+    bool on = false;
+    bool timed_out = false;
+};
+
+/// The watchdog: `progress` (jobs ended, all owners) is read every 250 ms; with no change for 5 s
+/// the where words are printed once, and again only after progress resumed. `extra` adds the
+/// caller's own state to the report (may be null). Started once.
+inline void StartHangWatch(std::uint64_t (*progress)(), void (*extra)()) {
+    if (!WhereOn() || !progress) return;
+    static std::atomic<bool> started{false};
+    if (started.exchange(true)) return;
+    std::thread([progress, extra] {
+        // Ticks per ms, measured once.
+        const std::uint64_t t0 = Ticks();
+        const auto c0 = std::chrono::steady_clock::now();
+        std::this_thread::sleep_for(std::chrono::milliseconds{100});
+        const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - c0).count();
+        const double per_ms = ms > 0 ? double(Ticks() - t0) / ms : 1.0;
+        std::uint64_t last = progress();
+        auto changed = std::chrono::steady_clock::now();
+        bool reported = false;
+        std::uint32_t reports = 0;
+        for (;;) {
+            std::this_thread::sleep_for(std::chrono::milliseconds{250});
+            const std::uint64_t now_jobs = progress();
+            const auto now = std::chrono::steady_clock::now();
+            if (now_jobs != last) {
+                last = now_jobs;
+                changed = now;
+                reported = false;
+                continue;
+            }
+            if (reported || now - changed < std::chrono::seconds{5} || reports >= 8) continue;
+            reported = true;
+            ++reports;
+            const std::uint64_t ticks = Ticks();
+            std::fprintf(stderr,
+                         "[FEAT-SGT-079 free19] hang report: no job ended for 5 s (jobs ended %llu); `mutex` holder "
+                         "kind %u (0 other, 1 recorder, 2 sequencer, 3 mapping, 4 none known); threads with no slot %u. "
+                         "Threads (where, detail, ms in it):\n",
+                         static_cast<unsigned long long>(now_jobs), unsigned(g_holder_kind.load(std::memory_order_relaxed)),
+                         unsigned(g_where_count.load(std::memory_order_relaxed) > kWhereSlots
+                                      ? g_where_count.load(std::memory_order_relaxed) - kWhereSlots
+                                      : 0u));
+            const std::uint32_t n = std::min(g_where_count.load(std::memory_order_relaxed), kWhereSlots);
+            for (std::uint32_t i = 0; i < n; ++i) {
+                const WhereSlot& w = g_where[i];
+                const std::uint32_t word = w.word.load(std::memory_order_relaxed);
+                const std::uint64_t since = w.since.load(std::memory_order_relaxed);
+                const std::uint32_t at = word >> 24;
+                std::string held; // FEAT-SGT-079 (free26): the leaf locks it holds
+                const std::uint32_t leaf_mask = w.leaves.load(std::memory_order_relaxed);
+                for (std::uint32_t l = 0; l < LeafLocks; ++l) {
+                    if (leaf_mask >> l & 1) held += std::string(held.empty() ? "; holding leaf locks: " : ", ") + kLeafNames[l];
+                }
+                std::fprintf(stderr, "[FEAT-SGT-079 free19]   %-40s %s, detail %#x, %.0f ms%s\n", w.name.data(),
+                             at < AtCount ? kWhereNames[at] : "?", word & 0xffffff,
+                             since && ticks > since ? double(ticks - since) / per_ms : 0.0, held.c_str());
+            }
+            // free20: the sequencer's last command function, module-relative (symbolize with the pdb).
+            {
+                const auto exec = reinterpret_cast<std::uintptr_t>(g_seq_now.exec.load(std::memory_order_relaxed));
+#ifdef _WIN32
+                const auto base = reinterpret_cast<std::uintptr_t>(&__ImageBase);
+#else
+                const std::uintptr_t base = 0;
+#endif
+                std::fprintf(stderr,
+                             "[FEAT-SGT-079 free20]   the sequencer's last command: module+%#llx (raw %#llx); its last "
+                             "list: owner %llu, jobs %llu-%llu\n",
+                             static_cast<unsigned long long>(exec >= base ? exec - base : 0),
+                             static_cast<unsigned long long>(exec),
+                             static_cast<unsigned long long>(g_seq_now.owner.load(std::memory_order_relaxed)),
+                             static_cast<unsigned long long>(g_seq_now.first.load(std::memory_order_relaxed)),
+                             static_cast<unsigned long long>(g_seq_now.last.load(std::memory_order_relaxed)));
+            }
+            if (extra) extra();
+            std::fflush(stderr);
+        }
+    }).detach();
+}
+
 inline void MarkFreeCandidate(bool draw) {
     if (!FreeOn()) return;
     ThreadState& s = t_state;
@@ -486,16 +1202,87 @@ inline void NoteFreeRead(FreeRead what) {
     if (!FreeOn()) return;
     ThreadState& s = t_state;
     if (s.in_job && s.free_cand) s.free_reads |= std::uint64_t{1} << what;
+    // free4: a draw without `mutex` takes it here (our own view checks do not need it). free7: nor
+    // a live index read under the map lock (its writers hold the lock exclusively), which must not
+    // take `mutex` there (the lock order is `mutex`, then the map lock).
+    if (t_free.m && !t_free.held && ((std::uint64_t{1} << what) & kFreeCheckOnly) == 0) [[unlikely]] {
+        if (t_free_leaf != 0 && ((std::uint64_t{1} << what) & kFreeUnderMap) != 0) return;
+        FreeEscalate(0, what);
+    }
 }
+/// free6: a point where a draw without `mutex` takes it (counted by point on the phase line; not
+/// a free1 mark). Nothing else is held there: FreeEscalate's 1 s try must not wait behind a leaf lock.
+inline void FreeTake(FreeRead what) {
+    if (t_free.m && !t_free.held) [[unlikely]] FreeEscalate(0, what);
+}
+/// free21: a draw in its stretch without `mutex` takes it at a tail point of its own (counted by point).
+inline void FreeTakeAt(FreeTailPoint point) {
+    if (t_free.m && !t_free.held) [[unlikely]] {
+        if (Timed()) g_free_phase.tail_point[point].fetch_add(1, std::memory_order_relaxed); // free30
+        FreeEscalate(0, FreeBindTail);
+    }
+}
+/// FEAT-SGT-079 (free18): the calling draw runs in its stretch without `mutex` now.
+inline bool FreeStretchNow() {
+    return t_free.m && !t_free.held;
+}
+/// free7: a view's check about to read the live index from a draw without `mutex` holding no map
+/// lock: it takes the map lock shared around the read (the index is rebuilt under it).
+inline bool FreeCheckNeedsMap() {
+    return t_free.m && !t_free.held && t_free_leaf == 0;
+}
+/// free7: buffer_map_mutex. Taken exclusively (an index change: work), a draw without `mutex`
+/// takes `mutex` first (FreeMapWrite), so the order stays `mutex`, then the map lock; either mode
+/// counts in t_free_leaf while held, so a take point reached under it is seen (FreeEscalate).
+class LeafSharedMutex {
+public:
+    void lock() {
+        FreeTake(FreeMapWrite);
+        const std::uint32_t where_before = SetWhere(AtMapWait, 1); // FEAT-SGT-079 (free19): the hang report
+        m.lock();
+        RestoreWhere(where_before);
+        ++t_free_leaf;
+    }
+    bool try_lock() {
+        FreeTake(FreeMapWrite);
+        if (!m.try_lock()) return false;
+        ++t_free_leaf;
+        return true;
+    }
+    void unlock() {
+        --t_free_leaf;
+        m.unlock();
+    }
+    void lock_shared() {
+        const std::uint32_t where_before = SetWhere(AtMapWait, 2); // FEAT-SGT-079 (free19): the hang report
+        m.lock_shared();
+        RestoreWhere(where_before);
+        ++t_free_leaf;
+    }
+    bool try_lock_shared() {
+        if (!m.try_lock_shared()) return false;
+        ++t_free_leaf;
+        return true;
+    }
+    void unlock_shared() {
+        --t_free_leaf;
+        m.unlock_shared();
+    }
+
+private:
+    std::shared_mutex m;
+};
 
 /// A recorder's job, around its work.
 class JobScope {
 public:
     JobScope() {
         if (!On() || !Register(KindRecorder)) return;
-        start = Ticks();
         ThreadState& s = t_state;
-        s.in_job = true;
+        s.in_job = true; // free30: what NoteOrdered and the free hold need; the rest is Timed's
+        active = true;
+        if (!Timed()) return;
+        start = Ticks();
         s.job_start = start;
         // FEAT-SGT-079 (ordered1): this job's classification starts empty.
         s.job_bits = 0;
@@ -510,7 +1297,11 @@ public:
         Enter(g_jobs, 2, start);
     }
     ~JobScope() {
-        if (start == 0) return;
+        if (!active) return;
+        if (start == 0) { // free30: not timed
+            t_state.in_job = false;
+            return;
+        }
         const std::uint64_t now = Ticks();
         Leave(g_jobs, 2, now, start);
         ThreadState& s = t_state;
@@ -606,6 +1397,7 @@ private:
     }
 
     std::uint64_t start = 0;
+    bool active = false; ///< free30: the job state was set (timed or not)
 };
 
 /// FEAT-SGT-079 (views2): where in its job a recorder's first hard bit, and its first book bit (a
@@ -617,7 +1409,7 @@ inline std::array<std::atomic<std::uint64_t>, 2 * OrdBits> g_first_bit{}; ///< [
 /// recorded. The ordered1 bit is set on entry either way.
 inline std::array<std::atomic<std::uint64_t>, 2> g_global_barrier{};
 inline void NoteGlobalBarrier(bool recorded) {
-    if (!On() || !t_state.in_job) return;
+    if (!Timed() || !t_state.in_job) return; // free30
     g_global_barrier[recorded ? 1 : 0].fetch_add(1, std::memory_order_relaxed);
 }
 /// FEAT-SGT-079 (views2): the recorders' rings' emit watch (set with the switch on): a command
@@ -629,11 +1421,23 @@ inline void NoteEmit() {
 
 /// FEAT-SGT-079 (ordered1): the calling thread's job did ordered work of this kind. Off, or
 /// outside a recorder's job (the sequencer, game threads, job threads ahead): nothing.
+/// FEAT-SGT-079 (free27): set in a scope that records only into this recorder's own list (OwnRecord).
+inline thread_local bool t_own_record = false;
+struct OwnRecord {
+    bool saved;
+    OwnRecord() noexcept : saved{t_own_record} { t_own_record = true; }
+    ~OwnRecord() { t_own_record = saved; }
+};
 inline void NoteOrdered(OrderedBit bit) {
     if (!On()) return;
     ThreadState& s = t_state;
     if (!s.in_job) return;
     const std::uint32_t m = 1u << bit;
+    // free27: GPU work recorded into this recorder's own list, which the sequencer replays at the list's place in
+    // job order (OwnRecord: a new list's opening barrier), needs no `mutex`.
+    if ((m & kOrdHard) != 0 && t_free.m && !t_free.held && !(t_own_record && (m & kOrdRecorded) != 0)) [[unlikely]]
+        FreeEscalate(1, bit); // free4 (free6: by bit)
+    if (!Timed() || !s.slot) return; // free30: what follows is the classification
     if ((m & kOrdHard) != 0 && (!s.hard_seen || (!s.book_seen && (m & kOrdRecorded) == 0))) {
         // FEAT-SGT-079 (views2): the first such bit of the job, by phase and emitted-before.
         const std::uint32_t d = s.phase_depth < s.phase_stack.size() ? s.phase_depth : std::uint32_t(s.phase_stack.size());
@@ -662,7 +1466,7 @@ inline void NoteOrdered(OrderedBit bit) {
 
 /// FEAT-SGT-079 (ordered1): the job is (also) of this kind.
 inline void NoteJobKind(JobKind kind) {
-    if (!On()) return;
+    if (!Timed()) return; // free30
     ThreadState& s = t_state;
     if (s.in_job) s.job_kinds |= std::uint8_t(1u << kind);
 }
@@ -673,6 +1477,10 @@ inline void NoteSite(std::uint32_t site) {
     ThreadState& s = t_state;
     if (!s.in_job || site >= 64) return;
     s.job_sites |= std::uint64_t{1} << site;
+    // free4: a mutex-only site entered by a draw without `mutex`: it takes it first.
+    if (t_free.m && !t_free.held && ((g_free_site_mask.load(std::memory_order_relaxed) >> site) & 1) != 0) [[unlikely]] {
+        FreeEscalate(2, site); // free6: by site
+    }
 }
 
 /// FEAT-SGT-079 (ordered1): the ordered bits set between Begin and Finish (nested scopes see
@@ -701,7 +1509,7 @@ struct OrderedWatch {
 /// FEAT-SGT-079 (ordered1): a LayersRewritten outcome (0 read only, 1 checked, 2 marked stale).
 inline void NoteLayer(std::uint32_t outcome) {
     ThreadState& s = t_state;
-    if (!s.slot || outcome >= kLayerOutcomes) return;
+    if (!Timed() || !s.slot || outcome >= kLayerOutcomes) return; // free30
     Add(s.slot->ord.layer[outcome], 1);
 }
 
@@ -709,7 +1517,7 @@ inline void NoteLayer(std::uint32_t outcome) {
 /// thread too, which is in no job and has no slot.
 inline std::array<std::atomic<std::uint64_t>, Repeats> g_repeat{};
 inline void NoteRepeat(Repeat what, std::uint64_t n) {
-    g_repeat[what].fetch_add(n, std::memory_order_relaxed);
+    if (Timed()) g_repeat[what].fetch_add(n, std::memory_order_relaxed); // free30: read only by the LOCKTIME lines
 }
 
 /// The renderer's `mutex` (a recursive mutex: a site that is another lock does not compile),
@@ -742,8 +1550,13 @@ private:
         }
         // The holder's kind for this hold: a slot's own kind, else mapping or other by the site.
         s.hold_kind = s.slot ? s.kind : site == SiteMapping ? std::uint8_t{KindMapping} : std::uint8_t{KindOther};
+        if (!Timed()) [[likely]] { // free30: the hold's depth only (the free hold reads it); no clock, no count
+            m.lock();
+            return;
+        }
         const std::uint64_t from = Ticks();
         std::uint64_t got = from;
+        where_before = SetWhere(AtMutexWait, site); // FEAT-SGT-079 (free19): the hang report
         if (!m.try_lock()) {
             const std::uint8_t holder = g_holder_kind.load(std::memory_order_relaxed);
             Enter(g_waiting, 1, from);
@@ -766,6 +1579,7 @@ private:
             }
         }
         g_holder_kind.store(s.hold_kind, std::memory_order_relaxed);
+        SetWhere(AtMutexHeld, site); // FEAT-SGT-079 (free19)
         s.hold_start = got;
         s.hold_site = site;
         s.phase_last = got;
@@ -774,8 +1588,10 @@ private:
     void Release() {
         ThreadState& s = t_state;
         if (--s.depth != 0) return;
+        if (!Timed()) [[likely]] return; // free30
         const std::uint64_t now = Ticks();
         g_holder_kind.store(Kinds, std::memory_order_relaxed);
+        RestoreWhere(where_before); // FEAT-SGT-079 (free19)
         const std::uint64_t held = now - s.hold_start;
         if (Slot* me = s.slot) {
             if (s.phase_depth != 0 && s.phase_depth <= s.phase_stack.size()) {
@@ -794,6 +1610,85 @@ private:
 
     Mutex& m;
     bool timed = false;
+    std::uint32_t where_before = 0; ///< FEAT-SGT-079 (free19)
+};
+
+/// FEAT-SGT-079 (free4): RecordDraw's hold. Taken as Lock takes it; Open (FREE=3, a draw in a job)
+/// ends it after the preamble, and the draw runs without `mutex` until FreeEscalate takes it again,
+/// to the draw's end. Not opened: exactly Lock. A gate raised (FreeGate) keeps it locked.
+class FreeLock {
+public:
+    FreeLock(std::recursive_mutex& mutex, Site site) : m{mutex} {
+        lock.emplace(mutex, site);
+    }
+    /// free6: `rec`, the calling recorder's slot, for the phase line's per-recorder counts.
+    void Open(std::uint32_t rec) {
+        if (!lock || t_free.m) return; // a draw inside a draw keeps the outer one's state
+        g_free_running.fetch_add(1);
+        if (g_free_gate.load() != 0) {
+            g_free_running.fetch_sub(1);
+            if (Timed()) g_free_esc[7].fetch_add(1, std::memory_order_relaxed);
+            return;
+        }
+        lock.reset();
+        const std::uint32_t slot = rec < kFreeRecorders ? rec : kFreeRecorders - 1;
+        t_free = FreeHold{&m, false, slot, Timed() ? Ticks() : 0}; // free30: the clock only when timed
+        t_free_open = true;
+        opened = true;
+        opened_at = t_free.from;
+        if (Timed()) {
+            g_free_esc[0].fetch_add(1, std::memory_order_relaxed);
+            g_free_phase.opened[slot].fetch_add(1, std::memory_order_relaxed);
+        }
+    }
+    /// Whether the draw runs without `mutex` now.
+    static bool Unlocked() {
+        return t_free.m != nullptr && !t_free.held;
+    }
+    ~FreeLock() {
+        if (!opened) return; // `lock` releases a hold never opened
+        FreeHold& h = t_free;
+        if (Timed()) {
+            // free6: the phase line's time, from opening to the end, and without `mutex` to it.
+            const std::uint64_t end = Ticks();
+            g_free_phase.open_ticks[h.rec].fetch_add(end - opened_at, std::memory_order_relaxed);
+            if (!h.held && h.m) {
+                g_free_phase.free_ticks[h.rec].fetch_add(end - h.from, std::memory_order_relaxed);
+                g_free_phase.ended_free[h.rec].fetch_add(1, std::memory_order_relaxed); // free7
+            }
+        }
+        if (h.held) {
+            ThreadState& s = t_state;
+            if (s.depth != 0 && --s.depth == 0 && Timed()) { // free30: the depth always, the clock when timed
+                const std::uint64_t now = Ticks();
+                g_holder_kind.store(Kinds, std::memory_order_relaxed);
+                if (Slot* me = s.slot) {
+                    if (s.phase_depth != 0 && s.phase_depth <= s.phase_stack.size()) {
+                        const std::uint8_t p = s.phase_stack[s.phase_depth - 1];
+                        if (p < Phases) Add(me->phase[p], now - s.phase_last);
+                    }
+                    Add(me->hold[s.in_job][s.hold_site], now - s.hold_start);
+                    Add(me->holds, 1);
+                }
+                s.phase_last = now;
+            }
+            m.unlock();
+        } else if (h.m && Timed()) {
+            g_free_esc[5].fetch_add(1, std::memory_order_relaxed);
+        }
+        t_free = FreeHold{};
+        t_free_open = false;
+        g_free_running.fetch_sub(1);
+        SetWhere(AtJob); // FEAT-SGT-079 (free19): the draw's end
+    }
+    FreeLock(const FreeLock&) = delete;
+    FreeLock& operator=(const FreeLock&) = delete;
+
+private:
+    std::recursive_mutex& m;
+    std::optional<Lock> lock;
+    bool opened = false;
+    std::uint64_t opened_at = 0; ///< free6
 };
 
 /// A DIAG-SGT-023 scope entered or left: while `mutex` is held, time goes to the innermost scope's
@@ -832,11 +1727,13 @@ inline void PhaseLeave() {
 class SeqScope {
 public:
     explicit SeqScope(Bucket bucket) {
-        if (!On() || !Register(KindSequencer)) return;
+        if (WhereOn()) where_before = SetWhere(bucket == SeqBusy ? AtSeqBusy : AtSeqIdle), where_on = true; // FEAT-SGT-079 (free19)
+        if (!Timed() || !Register(KindSequencer)) return; // free30
         which = bucket;
         start = Ticks();
     }
     ~SeqScope() {
+        if (where_on) RestoreWhere(where_before); // FEAT-SGT-079 (free19)
         if (start == 0) return;
         Add(t_state.slot->t[which], Ticks() - start);
         Add(t_state.slot->clock_reads, 2);
@@ -847,13 +1744,15 @@ public:
 private:
     Bucket which = SeqIdle;
     std::uint64_t start = 0;
+    std::uint32_t where_before = 0; ///< FEAT-SGT-079 (free19)
+    bool where_on = false;
 };
 
 /// A coarse phase of its own (not a DIAG-SGT-023 site), marked only when the switch is on.
 class PhaseScope {
 public:
     explicit PhaseScope(Phase phase) {
-        if (!On()) return;
+        if (!Timed()) return; // free30
         PhaseEnter(phase);
         on = true;
     }
@@ -870,10 +1769,14 @@ private:
 /// The sequencer's waits inside ReplayMerged: Wait() at each spin, Done() when it goes on.
 struct FollowClock {
     std::uint64_t from = 0;
+    std::uint32_t where_before = 0; ///< FEAT-SGT-079 (free19)
+    bool where_on = false;
     void Wait() {
-        if (from == 0 && On() && t_state.slot) from = Ticks();
+        if (!where_on && WhereOn()) where_before = SetWhere(AtSeqFollow), where_on = true; // FEAT-SGT-079 (free19)
+        if (from == 0 && Timed() && t_state.slot) from = Ticks(); // free30
     }
     void Done() {
+        if (where_on) RestoreWhere(where_before), where_on = false; // FEAT-SGT-079 (free19)
         if (from == 0) return;
         Add(t_state.slot->seq_follow, Ticks() - from);
         Add(t_state.slot->clock_reads, 2);
@@ -883,14 +1786,14 @@ struct FollowClock {
 
 /// A recorder ended a run (its leave or end item): the turn goes to the other owner.
 inline void NoteRun() {
-    if (On() && t_state.slot) Add(t_state.slot->runs, 1);
+    if (Timed() && t_state.slot) Add(t_state.slot->runs, 1); // free30
 }
 
 /// A stage lookup, counted by the kind it ends as (Set), one in 16 timed (inclusive).
 class LookupClock {
 public:
     explicit LookupClock(Lookup kind_) {
-        if (!On()) return;
+        if (!Timed()) return; // free30
         slot = t_state.slot;
         if (!slot) return;
         kind = kind_;
@@ -942,7 +1845,7 @@ private:
 
 /// An outcome, counted only.
 inline void NoteLookup(Lookup kind) {
-    if (On() && t_state.slot) Add(t_state.slot->look[kind], 1);
+    if (Timed() && t_state.slot) Add(t_state.slot->look[kind], 1); // free30
 }
 
 /// FEAT-SGT-079 (BUFMEMO): the memo-eligible shader-buffer lookups by address and key, with the
@@ -974,7 +1877,7 @@ inline Lookup NoteSeen(std::uint64_t tag, std::uint64_t frame, bool classify) {
 }
 
 inline void NoteFrame() {
-    if (On()) g_frames.fetch_add(1, std::memory_order_relaxed);
+    if (Timed()) g_frames.fetch_add(1, std::memory_order_relaxed); // free30
 }
 
 } // namespace Native::LockTime

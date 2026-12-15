@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 #include <algorithm>
+#include "video_core/renderer_vulkan/vk_lost_book.h" // FEAT-SGT-079 (free15)
 #include <atomic>
 #include <cctype>
 #include <cstdlib>
@@ -1151,6 +1152,18 @@ bool Instance::CreateDevice() {
 #endif
     // DIAG-206: the driver's report of what faulted when the device is lost.
     device_fault = add_extension(VK_EXT_DEVICE_FAULT_EXTENSION_NAME);
+    // FEAT-SGT-079 (free15, SHADGT_LOST_CHECKPOINTS=1, opt-in): a checkpoint before and after each
+    // list the sequencer replays, read back after a lost device (vk_lost_book.h). Release builds
+    // too (GPU-CHECKPOINT is debug-only and turns the ring paths off). Not with SHADGT_GPU_CHECKPOINTS
+    // in a debug build (the extension would be asked for twice).
+    if (LostBook::CheckpointsRequested()) {
+        const bool enabled = add_extension(VK_NV_DEVICE_DIAGNOSTIC_CHECKPOINTS_EXTENSION_NAME);
+        if (enabled) LostBook::notes = std::make_unique<LostBook::NoteSlot[]>(LostBook::NoteSlots); // free25b
+    if (enabled) LostBook::passes = std::make_unique<LostBook::PassNote[]>(LostBook::PassSlots); // free25d
+        LostBook::checkpoints.store(enabled, std::memory_order_release);
+        LOG_WARNING(Render_Vulkan, "FEAT-SGT-079 free15: sequencer checkpoints {}",
+                    enabled ? "on (VK_NV_device_diagnostic_checkpoints)" : "asked for, but the driver has none");
+    }
 #ifdef RYTY_GPU
 #ifndef NDEBUG
     if (Native::GpuCheckpoints::Requested()) {
@@ -2059,6 +2072,7 @@ void Instance::LogDeviceFault() const {
 #ifdef RYTY_GPU
     Native::GpuCheckpoints::Log(static_cast<VkQueue>(graphics_queue));
 #endif
+    LostBook::Dump(static_cast<VkQueue>(graphics_queue)); // FEAT-SGT-079 (free15)
     const auto get_fault =
         device_fault ? reinterpret_cast<PFN_vkGetDeviceFaultInfoEXT>(
                            VULKAN_HPP_DEFAULT_DISPATCHER.vkGetDeviceProcAddr(

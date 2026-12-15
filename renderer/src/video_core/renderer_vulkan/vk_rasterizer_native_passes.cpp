@@ -1,6 +1,12 @@
 // REFACTOR-SGT-308: NativeRenderer's command lists, rendering passes, barriers and GPU timing, moved from vk_rasterizer_native.cpp.
 #include <thread>
+#include "video_core/renderer_vulkan/vk_lost_book.h" // FEAT-SGT-079 (free15)
 #include <atomic>
+#include <csignal>
+#include <cstdio>
+#include <cstring>
+#include <exception>
+#include <string>
 
 #include "video_core/renderer_vulkan/vk_rasterizer_native_internal.h"
 
@@ -212,8 +218,10 @@ bool NativeRenderer::Downstream() const {
         return true;
     }
     static const bool logged = [] {
-        LOG_WARNING(Render_Vulkan, "FEAT-SGT-079: SHADGT_RECORDER_B_DOWNSTREAM (1-16) is off: SHADGT_RECORDER_B_QUEUE=1 "
-                                   "is not in force");
+        // FEAT-SGT-079 (free5): logged once, at the first ask that finds the second queue not set up
+        // (start-up asks come before Liverpool sets it); asks after it is set up find it on.
+        LOG_WARNING(Render_Vulkan, "FEAT-SGT-079: SHADGT_RECORDER_B_DOWNSTREAM (1-16) is off for now: the second queue "
+                                   "(SHADGT_RECORDER_B_QUEUE=1) is not set up yet (logged once)");
         return true;
     }();
     (void)logged;
@@ -420,18 +428,53 @@ void NativeRenderer::ReportRequests() {
                 "FEAT-SGT-079 downstream requests in 10 s: written: list ends {}, hand-overs {} (dropped {}, "
                 "queue full {}); run by the command thread: list ends {}, hand-overs {}, other {}; met below "
                 "the last job run {}, after their owner's next list had run {}, after waiting 50 ms for a mark "
-                "{} (waits {}), beside another owner's lower-key list {}; longest in the queue {} us; hand-over "
+                "{} (waits {}; free15: the owner waited for with a list open {}, with none {}), beside another owner's lower-key list {}; longest in the queue {} us; hand-over "
                 "records met {} (reporting a GPU feed {} and a retire rotation {}, both still done on the "
                 "recorder), at a different place than the recorder's {}; list ticks against the submit "
                 "that carried them: as allotted {}, later {}, earlier {}; lists published off the recorders: "
-                "by the game-command thread {}, by others {}",
+                "by the game-command thread {}, by others {} | free16: owners asked to publish an open list {}: published "
+                "{}, HUD batch closed {}, nothing to publish (none open, or HUD lists that go with the next main "
+                "list) {}, not on its own context {}; open flags left with no list open, cleared {} | free17: mark "
+                "book {}: lists entered {}, held back by the late test {}, full {}; lists published holding a job "
+                "at or below their owner's mark at publish (free16's mark only: the book's cannot pass a list it holds), "
+                "by owner: {}; at the sequencer, lists run after their owner's mark was relied on for one of "
+                "their jobs (a mark that lied; must be 0), by owner: {}",
                 take(d.req_written[Follow::ListEnd]), take(d.req_written[Follow::HandOver]), take(d.req_dropped),
                 take(d.req_full), take(f.req_done[Follow::ListEnd]), take(f.req_done[Follow::HandOver]),
                 other_done, take(f.req_back), take(f.req_past), take(f.req_timeouts), take(f.req_waits),
-                take(f.req_cross), take(f.req_wait_max_ns) / 1000, take(f.handovers), take(f.handover_feeds),
+                take(f.req_wait_open[0]), take(f.req_wait_open[1]), take(f.req_cross), take(f.req_wait_max_ns) / 1000, take(f.handovers), take(f.handover_feeds),
                 take(f.handover_rotations), take(f.handover_moved), take(f.tick_same), take(f.tick_later),
-                take(f.tick_earlier), take(d.unowned_where[0]), take(d.unowned_where[1]));
-    if (!S3()) {
+                take(f.tick_earlier), take(d.unowned_where[0]), take(d.unowned_where[1]), take(f.publish_asks),
+                take(publish_answers[0]), take(publish_answers[1]), take(publish_answers[2]), take(publish_answers[3]),
+                take(publish_answers[4]),
+                AmdGpu::DrawPipe::book_on.load(std::memory_order_relaxed) ? "on (the mark is the book's)"
+                    : BookKept() ? "kept (the mark is free16's, checked)" : "off",
+                take(book_lists), take(book_late), AmdGpu::DrawPipe::TakeBookFull(), [&] {
+                    std::string lies;
+                    for (auto& n : book_lies) lies += (lies.empty() ? "" : ", ") + std::to_string(take(n));
+                    return lies;
+                }(), [&] {
+                    std::string lies;
+                    for (auto& n : f.mark_lies) lies += (lies.empty() ? "" : ", ") + std::to_string(take(n));
+                    return lies;
+                }());
+    // FEAT-SGT-079 (free18): level-3 holes and the composition by job.
+    LOG_WARNING(Render_Vulkan,
+                "FEAT-SGT-079 free18: null storage buffers a stage writes {} (in a draw's stretch without `mutex` {}), "
+                "read only {}; null storage images {} (without `mutex` {}; by why: empty T# {}, no GPU mapping {}, no "
+                "format {}, geometry {}, no backing {}, special slot {}, no picture made {}, no storage use or "
+                "nothing to read {}, a picture with no storage view {}) | render targets made behind a texture of memory made by a later job {} (must "
+                "be 0) | quiet texture hits checked under `mutex` {}: another picture found {}, of them a drawn "
+                "target where the hit held a texture of memory {}, an upload due left out {} | composition by job: "
+                "roles {}, arrival order would have differed {}, frames whose HUD draws saw no scene reach the "
+                "layer {} (the gap to watch), scene draws after HUD draws of their frame {}",
+                take(null_storage_split[0]), take(null_storage_split[3]), take(null_storage_split[1]),
+                take(null_storage_split[2]), take(null_storage_split[4]), take(null_image_why[0]),
+                take(null_image_why[1]), take(null_image_why[2]), take(null_image_why[3]), take(null_image_why[4]),
+                take(null_image_why[5]), take(null_image_why[6]), take(null_image_why[7]), take(null_image_why[8]),
+                target_behind.load(std::memory_order_relaxed), take(quiet_checks[0]), take(quiet_checks[1]),
+                take(quiet_checks[2]), take(quiet_checks[3]), take(compose_counts[0]), take(compose_counts[1]),
+                take(compose_counts[2]), take(compose_counts[3]));    if (!S3()) {
         return;
     }
     // FEAT-SGT-079 (S3): list-marked retires, list-keyed list ends, the feed's shadow.
@@ -646,7 +689,232 @@ bool Rasterizer::SecondContextCurrent() const {
     return native && native->SecondContextCurrent();
 }
 
+// FEAT-SGT-079 (free4): the main ring's emit watch with SHADGT_RECORDER_B_FREE=3: a draw running
+// without `mutex` takes it before it records on the main ring (the present path and the other
+// threads that record there hold `mutex`). Keeps the LOCKS=1 count it replaces.
+static bool g_free_main_emit_counts = false;
+
+// FEAT-SGT-079 (free5): with SHADGT_RECORDER_B_FREE=2 or 3 in force, a process that ends by abort,
+// std::terminate or a CRT invalid-parameter stop (the free4 run's 0xc0000409 in ucrtbase) writes one
+// line first: the thread, its job and free level, whether it held `mutex`, the reason and a short
+// stack (module+offset), then flushes the log. Installed once (abort and invalid parameter for the
+// process; std::terminate per thread, on the recorders as they open a free draw).
+#ifdef _WIN32
+static void FreeLastGasp(const char* what) noexcept {
+    static std::atomic<bool> once{false};
+    if (once.exchange(true)) return;
+    namespace L = Native::LockTime;
+    char name[96] = "?";
+    PWSTR desc = nullptr;
+    if (SUCCEEDED(GetThreadDescription(GetCurrentThread(), &desc)) && desc) {
+        WideCharToMultiByte(CP_UTF8, 0, desc, -1, name, sizeof(name) - 1, nullptr, nullptr);
+        LocalFree(desc);
+    }
+    const u64 job = AmdGpu::DrawPipe::JobNumber();
+    const bool in_free = L::t_free.m != nullptr;
+    const bool held = L::t_state.depth != 0 || L::t_free.held;
+    char stack[1024] = "";
+    size_t used = 0;
+    void* frames[16];
+    const USHORT count = RtlCaptureStackBackTrace(1, 16, frames, nullptr);
+    for (USHORT i = 0; i < count && used + 80 < sizeof(stack); ++i) {
+        HMODULE module = nullptr;
+        char path[MAX_PATH] = "?";
+        if (GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                               static_cast<LPCSTR>(frames[i]), &module)) {
+            GetModuleFileNameA(module, path, sizeof(path));
+        }
+        const char* base = std::strrchr(path, '\\');
+        const int n = std::snprintf(stack + used, sizeof(stack) - used, " %s+0x%llx", base ? base + 1 : path,
+                                    static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(frames[i]) -
+                                                                    reinterpret_cast<uintptr_t>(module)));
+        if (n <= 0) break;
+        used += size_t(n);
+    }
+    std::fprintf(stderr,
+                 "FEAT-SGT-079 free5 last gasp: %s on thread %s; job %llu, free level %u (configured %u); in a "
+                 "free draw %d, holds `mutex` %d (LOCKTIME depth %u); stack:%s\n",
+                 what, name, static_cast<unsigned long long>(job), job ? L::FreeLevelOf(job) : 0u,
+                 L::FreeConfigured(), in_free ? 1 : 0, held ? 1 : 0, unsigned(L::t_state.depth), stack);
+    std::fflush(stderr);
+    LOG_CRITICAL(Render_Vulkan,
+                 "FEAT-SGT-079 free5 last gasp: {} on thread {}; job {}, free level {} (configured {}); in a free "
+                 "draw {}, holds `mutex` {} (LOCKTIME depth {}); stack:{}",
+                 what, name, job, job ? L::FreeLevelOf(job) : 0u, L::FreeConfigured(), in_free, held,
+                 unsigned(L::t_state.depth), stack);
+    Common::Log::Flush();
+    std::this_thread::sleep_for(std::chrono::milliseconds{200});
+    Common::Log::Flush();
+}
+
+static void FreeOnTerminate() {
+    const char* what = "std::terminate";
+    std::string text;
+    if (const std::exception_ptr e = std::current_exception()) {
+        try {
+            std::rethrow_exception(e);
+        } catch (const std::exception& x) {
+            text = std::string{"std::terminate, exception: "} + x.what();
+            what = text.c_str();
+        } catch (...) {
+            what = "std::terminate, a non-std exception";
+        }
+    }
+    FreeLastGasp(what);
+    std::abort();
+}
+#endif
+
+void NativeRenderer::FreeThreadGasp() {
+#ifdef _WIN32
+    thread_local bool installed = false;
+    if (installed || !Native::LockTime::g_free_allowed.load(std::memory_order_relaxed)) return;
+    installed = true;
+    std::set_terminate(&FreeOnTerminate);
+#endif
+}
+
+#ifdef _WIN32
+// FEAT-SGT-079 (free9): an access violation (the free8 crash) is neither abort nor terminate: the
+// process's unhandled-exception filter writes the line too, then hands over to the filter that was
+// there (the launcher's FATAL report). Not a vectored handler: those see every fault first, also
+// the ones a guarded copy or the page watch handle.
+static LPTOP_LEVEL_EXCEPTION_FILTER g_free_prev_filter = nullptr;
+static LONG WINAPI FreeUnhandledFilter(EXCEPTION_POINTERS* info) {
+    char what[128] = "unhandled exception";
+    if (info && info->ExceptionRecord) {
+        const EXCEPTION_RECORD& e = *info->ExceptionRecord;
+        std::snprintf(what, sizeof(what), "unhandled exception 0x%08lx at %p (access %llu of %p)",
+                      static_cast<unsigned long>(e.ExceptionCode), e.ExceptionAddress,
+                      static_cast<unsigned long long>(e.NumberParameters >= 2 ? e.ExceptionInformation[0] : 0),
+                      e.NumberParameters >= 2 ? reinterpret_cast<void*>(e.ExceptionInformation[1]) : nullptr);
+    }
+    FreeLastGasp(what);
+    return g_free_prev_filter ? g_free_prev_filter(info) : EXCEPTION_CONTINUE_SEARCH;
+}
+#endif
+
+static void FreeInstallGasp() {
+#ifdef _WIN32
+    g_free_prev_filter = SetUnhandledExceptionFilter(&FreeUnhandledFilter); // FEAT-SGT-079 (free9)
+    std::signal(SIGABRT, [](int) { FreeLastGasp("abort (SIGABRT)"); });
+    _set_invalid_parameter_handler(
+        [](const wchar_t*, const wchar_t*, const wchar_t*, unsigned, uintptr_t) {
+            FreeLastGasp("CRT invalid parameter");
+            std::abort(); // with a handler set the CRT would return to the caller
+        });
+    _set_purecall_handler([] { FreeLastGasp("pure virtual call"); });
+#endif
+}
+void NativeRenderer::FreeMainEmit() {
+    Native::LockTime::FreeEscalate(3);
+    if (g_free_main_emit_counts) CountSecondEmit();
+}
+
+void NativeRenderer::FreeCheckAllowed() {
+    // FEAT-SGT-079 (free4): on the frame thread (FindDisplay, under `mutex`), until decided once.
+    namespace L = Native::LockTime;
+    static bool decided = false;
+    if (decided || L::FreeConfigured() < 2) return;
+    bool strict = false;
+    {
+        std::scoped_lock order_lock{order_mutex}; // merge_follow's stops and mode are set under it
+        if (!r.liverpool->SecondQueueOn() || !merge_follow.stops) return; // not started yet
+        strict = merge_follow.strict;
+    }
+    decided = true;
+    const char* missing = !Downstream()                    ? "SHADGT_RECORDER_B_DOWNSTREAM (1-16)"
+                          : !strict                        ? "SHADGT_RECORDER_B_FOLLOW=1"
+                          : !KeepsOn()                     ? "SHADGT_RECORDER_B_KEEPS=1"
+                          : !L::FreeConvert()              ? "SHADGT_RECORDER_B_CONVERT=1"
+                          : LatePublishEvery() != 0        ? "SHADGT_RECORDER_B_LATE_PUBLISH off"
+                          : !AmdGpu::DrawPipe::JobBooksOn() ? "SHADGT_RECORDER_B_NUMBERS=2"
+                                                           : nullptr;
+    if (missing) {
+        LOG_WARNING(Render_Vulkan, "FEAT-SGT-079 free4: SHADGT_RECORDER_B_FREE={} is not in force (needs {}): "
+                                   "level 1 (count only)",
+                    L::FreeConfigured(), missing);
+        return;
+    }
+    free_renderer = this;
+    CommandRing::space_wait_hook.store(&NativeRenderer::FreeSpaceWait, std::memory_order_relaxed);
+    L::g_free_allowed.store(true, std::memory_order_release);
+    FreeInstallGasp(); // FEAT-SGT-079 (free5)
+    FreeThreadGasp();
+    LOG_WARNING(Render_Vulkan,
+                "FEAT-SGT-079 free4: SHADGT_RECORDER_B_FREE={} in force: draws do not wait for the turn{}; the "
+                "first owner's hand-over does not either; the sequencer orders the lists by job number and a "
+                "closed run waits up to 50 ms for an owner's earlier lists; the second owner asks the first to "
+                "open a run",
+                L::FreeConfigured(),
+                L::FreeConfigured() == 3 ? " and run without `mutex` from the end of their preamble until a "
+                                           "free mark, a hard ordered bit, a mutex-only site or a main-ring "
+                                           "command needs it (then to the draw's end)"
+                                         : "");
+    // FEAT-SGT-079 (free10): the bisect switches, when set.
+    if (L::FreeKeepsTurn() || L::FreeUiLocked()) {
+        LOG_WARNING(Render_Vulkan,
+                    "FEAT-SGT-079 free10: bisect switches: SHADGT_RECORDER_B_FREE_TURN={} (draws keep the "
+                    "turn: jobs recorded in job order), SHADGT_RECORDER_B_FREE_UI={} (draws into a display "
+                    "buffer or a UI proxy, or with DLSS asked, keep `mutex` from their start)",
+                    L::FreeKeepsTurn() ? 1 : 0, L::FreeUiLocked() ? 1 : 0);
+    }
+}
+
+// FEAT-SGT-079 (free4): the level of this thread's job; an item with no number (the second owner's
+// end item) takes the highest job taken.
+static u32 FreeLevelHere() {
+    const u64 job = AmdGpu::DrawPipe::JobNumber();
+    return Native::LockTime::FreeLevelOf(job != 0 ? job : AmdGpu::DrawPipe::JobsTaken());
+}
+
+bool NativeRenderer::FreeRoutesRuns() const {
+    // FEAT-SGT-079 (free4): the second owner's job runs out of turn: it writes nothing on the main ring.
+    return Native::LockTime::g_free_allowed.load(std::memory_order_relaxed) &&
+           AmdGpu::Liverpool::OnSecondRecorder() &&
+           FreeLevelHere() >= 2;
+}
+
+void NativeRenderer::FreeAskRun() {
+    // FEAT-SGT-079 (free4): under order_mutex. The first owner opens it at its next job boundary,
+    // or at once if it waits for work.
+    free_run_asks.fetch_add(1, std::memory_order_relaxed);
+    if (!free_run_wanted.exchange(true, std::memory_order_acq_rel)) AmdGpu::DrawPipe::AskFirstOwner();
+}
+
+void NativeRenderer::FreeFirstCall() {
+    if (!free_run_wanted.exchange(false, std::memory_order_acq_rel)) return;
+    free_run_opened.fetch_add(1, std::memory_order_relaxed);
+    Native::LockTime::Lock lock{mutex, Native::LockTime::SiteLists}; // as at a hand-over (mutex, then order_mutex)
+    OpenRunForSecond();
+}
+
+void NativeRenderer::FreeSpaceWait() {
+    // FEAT-SGT-079 (free4): a ring's producer waited 100 ms for space. If it is the second owner and
+    // its lists wait for a run the first owner has not opened (it may wait for `mutex` this thread
+    // holds), it opens the run itself: the main ring then has two writers for a moment (a risk
+    // taken over a hang). Counted; the level falls back to 1 (logged once by FreeFrame).
+    NativeRenderer* self = free_renderer;
+    if (!self || !AmdGpu::Liverpool::OnSecondRecorder() || !self->free_run_wanted.load(std::memory_order_acquire)) {
+        return;
+    }
+    std::unique_lock lock{self->order_mutex, std::try_to_lock};
+    if (!lock.owns_lock()) return;
+    if (!self->order_run_open && !self->order_shutdown && self->r.scheduler.CommandThreadRing()) {
+        self->OpenMergedRunLocked();
+        self->free_run_last_resort.fetch_add(1, std::memory_order_relaxed);
+        Native::LockTime::FreeFallback(3);
+    }
+}
+
 void NativeRenderer::LeaveToOwner(bool second) {
+    // FEAT-SGT-079 (free4): at level 2 or 3 the two owners' hand-overs can run at once (and beside
+    // the other owner's draws): each takes `mutex` for the whole of it.
+    std::optional<Native::LockTime::Lock> free_hold;
+    if (FreeLevelHere() >= 2) {
+        FreeThreadGasp(); // FEAT-SGT-079 (free5): both recorders, at FREE=2 too
+        free_hold.emplace(mutex, Native::LockTime::SiteLists);
+    }
     // FEAT-SGT-079 (SHADGT_RECORDER_B_QUEUE=1): the first owner's own leave item, on its thread.
     const bool queue_leave = second && RecorderBMode() != 0 && r.liverpool->SecondQueueOn();
     if (queue_leave) {
@@ -663,6 +931,12 @@ void NativeRenderer::LeaveToOwner(bool second) {
             if (CommandRing* main_ring = r.scheduler.CommandThreadRing(); main_ring && locks_line) {
                 main_ring->SetEmitWatch(&CountSecondEmit);
                 r.scheduler.submit_watch = &CountSecondSubmit;
+            }
+            // FEAT-SGT-079 (free4): FREE=3 configured: the watch that makes a free draw take `mutex`.
+            if (CommandRing* main_ring = r.scheduler.CommandThreadRing();
+                main_ring && Native::LockTime::FreeConfigured() == 3) {
+                g_free_main_emit_counts = locks_line;
+                main_ring->SetEmitWatch(&FreeMainEmit);
             }
         }
     }
@@ -1206,24 +1480,38 @@ bool NativeRenderer::StopRuleOn() {
     return on;
 }
 
+// FEAT-SGT-079 (free9): the stop rule's recorder index: the recorder's slot (0 the first, 1 the
+// second, ...; UseRecorderSlot), the last index shared past kStopRecorders.
+u32 NativeRenderer::StopIndex() {
+    return std::min<u32>(t_recorder_slot, kStopRecorders - 1);
+}
+
 NativeRenderer::TurnWork::TurnWork(NativeRenderer& renderer) : n{renderer}, on{StopRuleOn()} {
     if (!on || t_work_depth++ != 0) {
         return;
     }
-    me = AmdGpu::Liverpool::OnSecondRecorder() ? 1 : 0;
+    me = StopIndex(); // free9
+    Native::LockTime::t_free_waiting = &n.turn_free_waiting[me]; // FEAT-SGT-079 (free8)
+    // free9: any other recorder asking (N-shaped).
+    const auto others_ask = [&] {
+        for (u32 o = 0; o < kStopRecorders; ++o) {
+            if (o != me && n.turn_stop_from[o].load() != 0) return true;
+        }
+        return false;
+    };
     for (;;) {
         // In a work first, then the test: the asker sets its flag first, then tests this one.
         n.turn_in_work[me].store(1);
-        if (n.turn_stop_from[1 - me].load() == 0) {
+        if (!others_ask()) {
             return;
         }
         n.turn_in_work[me].store(0);
         n.stop_parks.fetch_add(1, std::memory_order_relaxed);
         Native::LockTime::WaitScope stop_time{Native::LockTime::StopWait}; // FEAT-SGT-079 (LOCKTIME)
         const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds{2};
-        while (n.turn_stop_from[1 - me].load() != 0) {
+        while (others_ask()) {
             if (std::chrono::steady_clock::now() > deadline) {
-                n.stop_gave_up.fetch_add(1, std::memory_order_relaxed);
+                n.stop_gave_up.fetch_add(1, std::memory_order_relaxed); n.phase_stop_gave_up.fetch_add(1, std::memory_order_relaxed); // free8
                 n.turn_in_work[me].store(1);
                 return;
             }
@@ -1235,6 +1523,7 @@ NativeRenderer::TurnWork::TurnWork(NativeRenderer& renderer) : n{renderer}, on{S
 NativeRenderer::TurnWork::~TurnWork() {
     if (on && --t_work_depth == 0) {
         n.turn_in_work[me].store(0);
+        Native::LockTime::t_free_waiting = nullptr; // FEAT-SGT-079 (free8)
     }
 }
 
@@ -1243,16 +1532,20 @@ NativeRenderer::TurnStop::TurnStop(NativeRenderer& renderer, u32 site)
     if (!on || t_stop_depth++ != 0) {
         return;
     }
-    me = AmdGpu::Liverpool::OnSecondRecorder() ? 1 : 0;
+    // FEAT-SGT-079 (free8): a draw without `mutex` takes it before it asks (`mutex`, then the
+    // stop): an asker always holds `mutex` to its stop's end, so a draw of the other recorder
+    // waiting for `mutex` is at rest for it (at_rest below), and two askers never wait on each other.
+    Native::LockTime::FreeTake(Native::LockTime::FreeMapWrite);
+    me = StopIndex(); // free9
     n.stop_requests.fetch_add(1, std::memory_order_relaxed);
     n.stop_site_requests[site & 7].fetch_add(1, std::memory_order_relaxed);
     seen_generation = n.buffer_generation;
     seen_hard_generation = n.buffer_hard_generation;
     seen_unmap_generation = n.unmap_generation.load();
-    const u32 mine = me + 1, theirs = 2 - me;
+    const u32 mine = me + 1;
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds{2};
     const auto give_up = [&] {
-        n.stop_gave_up.fetch_add(1, std::memory_order_relaxed);
+        n.stop_gave_up.fetch_add(1, std::memory_order_relaxed); n.phase_stop_gave_up.fetch_add(1, std::memory_order_relaxed); // free8
         disturbed = true;
         ++t_stop_disturbed;
     };
@@ -1264,7 +1557,7 @@ NativeRenderer::TurnStop::TurnStop(NativeRenderer& renderer, u32 site)
             held = true;
             break;
         }
-        if (holder != theirs) {
+        if (holder == mine) {
             break; // (not reached: a thread's nested requests do not get here)
         }
         n.stop_collisions.fetch_add(1, std::memory_order_relaxed);
@@ -1277,7 +1570,7 @@ NativeRenderer::TurnStop::TurnStop(NativeRenderer& renderer, u32 site)
         n.turn_yielded[me].store(1); // "go": this one is before any lock
         bool late = false;
         Native::LockTime::WaitScope stop_time{Native::LockTime::StopWait}; // FEAT-SGT-079 (LOCKTIME)
-        while (n.stop_holder.load() == theirs) {
+        for (u32 h = n.stop_holder.load(); h != 0 && h != mine; h = n.stop_holder.load()) {
             if (std::chrono::steady_clock::now() > deadline) {
                 late = true;
                 break;
@@ -1294,10 +1587,22 @@ NativeRenderer::TurnStop::TurnStop(NativeRenderer& renderer, u32 site)
         return;
     }
     n.turn_stop_from[me].fetch_add(1);
-    // The other is at rest: not in a work (parked at a work's start or between works), or it
-    // gave "go" inside its own request.
+    // Every other recorder is at rest: not in a work (parked at a work's start or between works),
+    // or it gave "go" inside its own request.
+    // free8: or it waits for `mutex` (this thread holds it to the stop's end: see above).
+    // free9: N-shaped: each other recorder (StopIndex), not the one other.
     const auto at_rest = [&] {
-        return n.turn_in_work[1 - me].load() == 0 || n.turn_yielded[1 - me].load() != 0;
+        bool all = true;
+        for (u32 o = 0; o < kStopRecorders && all; ++o) {
+            if (o == me) continue;
+            if (n.turn_free_waiting[o].load() != 0) {
+                n.stop_free_waits.fetch_add(1, std::memory_order_relaxed);
+                n.turn_passed_over[o].fetch_add(1, std::memory_order_seq_cst); // its draw binds again
+                continue;
+            }
+            all = n.turn_in_work[o].load() == 0 || n.turn_yielded[o].load() != 0;
+        }
+        return all;
     };
     if (at_rest()) {
         return;
@@ -1473,26 +1778,46 @@ void NativeRenderer::RecorderBDeal(bool dispatch, const AmdGpu::Regs& regs) {
     }
 }
 
-void NativeRenderer::AcquireList(Stream& s) {
+void NativeRenderer::FreeBeginTake(u32 reason) {
+    namespace L = Native::LockTime;
+    if (!L::FreeStretchNow()) return;
+    Native::LockTime::Count(L::g_free_phase.begin_take[std::min<u32>(reason, L::BeginReasons - 1)]);
+    L::FreeTake(L::FreeNewList);
+}
+
+bool NativeRenderer::AcquireList(Stream& s, bool free_begin) {
     s.s6_made_seen = 0; // FEAT-SGT-079 (S6): a new list leaves its own init point
     s.s7_pointed.clear(); // FEAT-SGT-079 (S7): and its own upload points
-    chunk_tag_check.recorder_in_second += ContextIndex() != 0 &&
-                                          !AmdGpu::Liverpool::OnSecondRecorder(); // FEAT-SGT-079
+    if (ContextIndex() != 0 && !AmdGpu::Liverpool::OnSecondRecorder()) { // FEAT-SGT-079
+        ++chunk_tag_check.recorder_in_second;
+    }
+    // FEAT-SGT-079 (free27): only into the context of this thread's own recorder slot (a list begun in another
+    // slot's context, the fallback when the turn was not its own, takes `mutex`).
+    if (free_begin && ContextIndex() != (AmdGpu::Liverpool::OnSecondRecorder() ? 1u : 0u)) {
+        FreeBeginTake(Native::LockTime::BeginOther);
+        free_begin = false;
+    }
     if (S3()) NoteListBegun(s); // FEAT-SGT-079 (S3): open from here, for retire marks
+    // FEAT-SGT-079 (free27): without `mutex` only the first two contexts' own rings (one recorder each;
+    // a third context would share b_ring), once made.
+    if (free_begin && (ContextIndex() > 1 || !(ContextIndex() == 0 ? a_ring : b_ring))) {
+        FreeBeginTake(Native::LockTime::BeginRing);
+        free_begin = false;
+    }
     if (ContextIndex() != 0 && RecorderBOwnRing() && RingEnabled() &&
         r.scheduler.CommandThreadRing() && !Native::GpuCheckpoints::Requested() &&
         !Scheduler::ThreadRing()) { // FEAT-SGT-079
         if (!b_ring) {
             b_ring = r.scheduler.NewWorkerRing();
             // FEAT-SGT-079 (views2, SHADGT_RECORDER_B_LOCKTIME=1): commands recorded in a job, counted
-            if (Native::LockTime::On()) b_ring->SetEmitWatch(&Native::LockTime::NoteEmit);
+            if (Native::LockTime::Timed()) b_ring->SetEmitWatch(&Native::LockTime::NoteEmit);
         }
         if (auto* list = device->AcquireDeferredCommandList(b_ring.get())) {
             s.list = list;
             list->Begin();
             s.cmd = CmdBuf{b_ring.get(),
                            reinterpret_cast<const vk::CommandBuffer*>(list->NativeHandleSlot())};
-            return;
+            return free_begin;
         }
     }
     // The first context's lists through a ring of its own, once the second context exists.
@@ -1502,7 +1827,7 @@ void NativeRenderer::AcquireList(Stream& s) {
         !ParallelRecordingRequested()) {
         if (!a_ring) {
             a_ring = r.scheduler.NewWorkerRing();
-            if (Native::LockTime::On()) a_ring->SetEmitWatch(&Native::LockTime::NoteEmit); // FEAT-SGT-079 (views2)
+            if (Native::LockTime::Timed()) a_ring->SetEmitWatch(&Native::LockTime::NoteEmit); // FEAT-SGT-079 (views2)
             LOG_WARNING(Render_Vulkan, "FEAT-SGT-079: the first context records through its own command "
                                        "ring too; the main ring carries the order of the chunks");
         }
@@ -1511,9 +1836,10 @@ void NativeRenderer::AcquireList(Stream& s) {
             list->Begin();
             s.cmd = CmdBuf{a_ring.get(),
                            reinterpret_cast<const vk::CommandBuffer*>(list->NativeHandleSlot())};
-            return;
+            return free_begin;
         }
     }
+    if (free_begin) FreeBeginTake(Native::LockTime::BeginRing); // FEAT-SGT-079 (free27): the shared paths
     const bool enabled = RingEnabled();
     static const bool logged = [enabled] {
         if (enabled && ParallelRecordingRequested())
@@ -1532,7 +1858,7 @@ void NativeRenderer::AcquireList(Stream& s) {
                 s.list = list;
                 list->Begin();
                 s.cmd = CmdBuf{ring, reinterpret_cast<const vk::CommandBuffer*>(list->NativeHandleSlot())};
-                return;
+                return false;
             }
         }
     }
@@ -1540,6 +1866,7 @@ void NativeRenderer::AcquireList(Stream& s) {
     s.list = device->AcquireCommandList(Native::Rhi::CommandListLevel::Secondary);
     s.list->Begin();
     s.cmd = CmdBuf{vk::CommandBuffer{Handle<VkCommandBuffer_T>(s.list->NativeHandle())}};
+    return false;
 }
 
 void NativeRenderer::BeginAhead() {
@@ -1581,7 +1908,35 @@ NativeRenderer::Stream& NativeRenderer::Begin() {
     if (s.list) {
         return s;
     }
-    Native::LockTime::NoteFreeRead(Native::LockTime::FreeNewList); // FEAT-SGT-079 (free1)
+    // FEAT-SGT-079 (free27): a draw without `mutex` begins its list without it, unless something there needs it
+    // (each taken by reason, before anything is changed): write-backs queued (the opening barrier flushes them),
+    // mirrors pending (made behind it), Intel's direct list, GPU timing, a parallel sidecar or occlusion pending
+    // (the barrier's EndRendering), and in AcquireList another slot's context or a ring not this context's own. Otherwise the opening barrier goes into its own list (OpeningBarrierFree), which
+    // the sequencer replays at the list's place in job order.
+    namespace L = Native::LockTime;
+    bool free_begin = L::Free27On() && L::FreeStretchNow();
+    if (free_begin) {
+        const auto take = [&](u32 reason) {
+            FreeBeginTake(reason);
+            free_begin = false;
+        };
+        // The full barrier's EndRendering has work only with a parallel-recording sidecar or occlusion pending.
+        if (r.instance.IsIntel() || GpuTimeOn() || FindParallelRuntime(this) ||
+            (occlusion && occlusion->book.HasPending())) {
+            take(L::BeginOther);
+        } else if (wb_shared_hint || Ctx().wb_own_hint || writebacks_due) {
+            take(L::BeginWritebacks);
+        } else {
+            bool pending = false;
+            {
+                std::scoped_lock lock{mirror_queue_mutex};
+                pending = !pending_mirrors.empty();
+            }
+            if (pending) take(L::BeginMirrors);
+        }
+    } else {
+        L::NoteFreeRead(L::FreeNewList); // FEAT-SGT-079 (free1)
+    }
     // Zero permanently disables receipts after incarnation overflow.
     s.upload_incarnation=s.upload_incarnation && s.upload_incarnation!=UINT64_MAX ? s.upload_incarnation+1 : 0;
     UploadMemoFor(this).Clear(); // new list: old upload-buffer bindings cannot be reused
@@ -1595,8 +1950,9 @@ NativeRenderer::Stream& NativeRenderer::Begin() {
             reinterpret_cast<u64>(static_cast<VkCommandBuffer>(direct)));
         s.list = s.wrapped_list.get();
     } else {
-        AcquireList(s); // PERF-GT7-018
+        free_begin = AcquireList(s, free_begin); // PERF-GT7-018 (free27: false once it took `mutex`)
     }
+    BookListBegun(s); // FEAT-SGT-079 (free17)
     if (!s.lds_readers.empty()) {
         // PERF-GT7-060: a list ends through EndRendering, which records them; none may be left.
         static std::atomic<u32> logged{};
@@ -1620,9 +1976,42 @@ NativeRenderer::Stream& NativeRenderer::Begin() {
     ForgetBindings(s); // OPT-014
     s.full_barrier_mark = ~u64{0}; // PERF-SGT-447: a list's first full barrier is always recorded
     // What was recorded before this list (earlier lists, the presenter) is finished first.
+    if (free_begin && L::FreeStretchNow()) {
+        OpeningBarrierFree(s); // FEAT-SGT-079 (free27): no write-backs queued, no mirrors pending (seen above)
+        Native::LockTime::Count(L::g_free_phase.begin_free);
+        return s;
+    }
+    if (free_begin) Native::LockTime::Count(L::g_free_phase.begin_lost); // free27: taken in between
     GlobalBarrier();
     MakePendingMirrors(); // NAT-150: behind the barrier the list starts with anyway
     return s;
+}
+
+void NativeRenderer::OpeningBarrierFree(Stream& s) {
+    // FEAT-SGT-079 (free27): GlobalBarrierWith for a new list begun without `mutex`: nothing is rendering yet and
+    // nothing was recorded into the list, so the barrier is always recorded; no write-backs to flush (the hints
+    // said none queued) and no GPU timing (that took `mutex`). Its ordered bit needs no `mutex`: the barrier is in
+    // this recorder's own list, which the sequencer replays at its place in job order.
+    Native::OrderedTiming::Scope ordered_timing{Native::OrderedTiming::GlobalBarrier}; // DIAG-SGT-023
+    ++s.resource_recording_serial;
+    Native::LockTime::OwnRecord own_record;
+    Native::LockTime::NoteOrdered(Native::LockTime::OrdGlobalBarrier);
+    Native::LockTime::NoteGlobalBarrier(true);
+    const vk::MemoryBarrier2 barrier{
+        .srcStageMask = vk::PipelineStageFlagBits2::eAllCommands,
+        .srcAccessMask = vk::AccessFlagBits2::eMemoryWrite,
+        .dstStageMask = vk::PipelineStageFlagBits2::eAllCommands,
+        .dstAccessMask = vk::AccessFlagBits2::eMemoryRead | vk::AccessFlagBits2::eMemoryWrite,
+    };
+    s.cmd.pipelineBarrier2(vk::DependencyInfo{.memoryBarrierCount = 1, .pMemoryBarriers = &barrier});
+    CommandRing* const ring = s.cmd.Ring();
+    s.full_barrier_ring = ring; // PERF-SGT-447
+    if (ring) s.full_barrier_mark = ring->Recorded();
+    s.written.clear();
+    s.buffers_written = false;
+    s.attach_dirty.clear();
+    s.read.clear();
+    s.run_texels.Clear();
 }
 namespace {
 constexpr u64 GridBlockSize = 0xd5c00;
@@ -2090,9 +2479,10 @@ void NativeRenderer::FlushLdsReaders(u32) {
     const RenderState current = s.render;
     RenderState resumed = current;
     for (u32 i = 0; i < resumed.num_color_attachments; ++i)
-        resumed.color_attachments[i].is_clear = false;
+        resumed.color_attachments[i].is_clear = false, resumed.color_attachments[i].clear_meta = 0; // free13
     resumed.depth_stencil_attachment.depth_clear = false;
     resumed.depth_stencil_attachment.stencil_clear = false;
+    resumed.depth_stencil_attachment.clear_meta = 0; // FEAT-SGT-079 (free13): a resumed pass loads
     if (s.rendering) { s.cmd.endRendering(); s.rendering = false; }
     for (const auto& reader : readers) {
         if (reader.tail_size) s.list->FillBuffer(reader.scratch, reader.tail_offset, reader.tail_size, 0);
@@ -2243,6 +2633,7 @@ void NativeRenderer::EndRendering(u32 reason, [[maybe_unused]] std::source_locat
         Ctx().stream.rendering = false;
     }
     if (occlusion && occlusion->book.HasPending()) {
+        Native::LockTime::FreeTakeAt(Native::LockTime::PointOcclusion); // FEAT-SGT-079 (free21): `mutex`'s
         FlushOcclusion(); // FIX-SGT-314
     }
 }
@@ -2428,6 +2819,80 @@ void NativeRenderer::BeginRendering(const RenderState& state) {
         .clearValue = vk::ClearValue{.depthStencil =
                                          vk::ClearDepthStencilValue{.stencil = db.clear_value[1]}},
     };
+    // FEAT-SGT-079 (free13): attachments whose fast clear the sequencer decides: the begin is a
+    // command that takes the pending clears when it is replayed (in job order) and sets each one's
+    // load op there; this draw's serial makes a pass begun again in the same draw get the same
+    // answer.
+    bool decided_later = false;
+    for (u32 i = 0; i < state.num_color_attachments; ++i) {
+        decided_later |= state.color_attachments[i].clear_meta != 0;
+    }
+    decided_later |= (db.has_depth || db.has_stencil) && db.clear_meta != 0 && !read_only_depth;
+    if (decided_later) {
+        struct Metas {
+            std::array<u64, 8> color{};
+            u64 depth = 0;
+            u32 depth_if = 0;
+        } metas;
+        for (u32 i = 0; i < state.num_color_attachments; ++i) {
+            metas.color[i] = state.color_attachments[i].clear_meta;
+        }
+        // A read-only depth pass cannot clear: it takes nothing (the clear stays pending).
+        metas.depth = read_only_depth ? 0 : db.clear_meta;
+        metas.depth_if = db.clear_if;
+        const u32 count = state.num_color_attachments;
+        const vk::Rect2D area{.offset = {0, 0}, .extent = {state.width, state.height}};
+        const u32 layers = state.num_layers;
+        const bool has_depth = db.has_depth, has_stencil = db.has_stencil;
+        const u64 serial = t_clear_serial;
+        const u64 job = ClearedMetaJob();
+        if (!s.cmd.Ring()) SeqClearNoRing();
+        // FEAT-SGT-079 (free25d): this begin had no checkpoint (free25 put one in beginRendering only): one
+        // now, with its attachments; the load ops the sequencer decides are added where it is replayed.
+        const u64 pass_note = s.cmd.PassBeginCheckpoint(
+            vk::RenderingInfo{.renderArea = area,
+                              .layerCount = layers,
+                              .colorAttachmentCount = count,
+                              .pColorAttachments = colors.data(),
+                              .pDepthAttachment = has_depth ? &depth : nullptr,
+                              .pStencilAttachment = has_stencil ? &stencil : nullptr},
+            true);
+        s.cmd.Invoke([this, colors, depth = vk::RenderingAttachmentInfo{depth},
+                      stencil = vk::RenderingAttachmentInfo{stencil}, metas, count, area, layers, has_depth,
+                      has_stencil, serial, job, pass_note](vk::CommandBuffer cmd) mutable {
+            for (u32 i = 0; i < count; ++i) {
+                if (metas.color[i] != 0 && SeqClearTake(metas.color[i], serial, job)) {
+                    colors[i].loadOp = vk::AttachmentLoadOp::eClear;
+                }
+            }
+            if (metas.depth != 0 && (has_depth || has_stencil) && SeqClearTake(metas.depth, serial, job)) {
+                if (metas.depth_if & 1) depth.loadOp = vk::AttachmentLoadOp::eClear;
+                if (metas.depth_if & 2) stencil.loadOp = vk::AttachmentLoadOp::eClear;
+            }
+            if (LostBook::on.load(std::memory_order_relaxed)) { // FEAT-SGT-079 (free15)
+                bool cleared = depth.loadOp == vk::AttachmentLoadOp::eClear ||
+                               stencil.loadOp == vk::AttachmentLoadOp::eClear;
+                for (u32 i = 0; i < count; ++i) cleared |= colors[i].loadOp == vk::AttachmentLoadOp::eClear;
+                LostBook::Add(cleared ? LostBook::PassClear : LostBook::PassLoad);
+            }
+            const vk::RenderingInfo info{
+                .renderArea = area,
+                .layerCount = layers,
+                .colorAttachmentCount = count,
+                .pColorAttachments = colors.data(),
+                .pDepthAttachment = has_depth ? &depth : nullptr,
+                .pStencilAttachment = has_stencil ? &stencil : nullptr,
+            };
+            LostBook::NotePassReplay(pass_note, info); // FEAT-SGT-079 (free25d)
+            CmdBuf::CheckAttachments(info, CmdBuf::HandleAtReplay);
+            cmd.beginRendering(info);
+        });
+        CmdBuf::CheckAttachments(vk::RenderingInfo{.colorAttachmentCount = count,
+                                                   .pColorAttachments = colors.data(),
+                                                   .pDepthAttachment = has_depth ? &depth : nullptr,
+                                                   .pStencilAttachment = has_stencil ? &stencil : nullptr},
+                                 0);
+    } else {
     s.cmd.beginRendering(vk::RenderingInfo{
         .renderArea{.offset = {0, 0}, .extent = {state.width, state.height}},
         .layerCount = state.num_layers,
@@ -2436,6 +2901,7 @@ void NativeRenderer::BeginRendering(const RenderState& state) {
         .pDepthAttachment = db.has_depth ? &depth : nullptr,
         .pStencilAttachment = db.has_stencil ? &stencil : nullptr,
     });
+    }
     s.rendering = true;
     s.render = state;
     NATIVE_DIAGNOSTIC(++stats.passes);

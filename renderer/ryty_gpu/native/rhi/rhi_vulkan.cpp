@@ -698,6 +698,41 @@ public:
     }
     /// Queues the first layout change of a new image (UNDEFINED to GENERAL).
     void InitImageLayout(vk::Image image, vk::ImageAspectFlags aspect);
+    /// FEAT-SGT-079 (free25d, HoldInitedImages): the tick each image's first layout change was taken for
+    /// (the next handed out, +2 as Retire), under init_mutex; erased where the image is destroyed.
+    std::atomic<bool> hold_inited{false};
+    std::unordered_map<VkImage, u64> init_taken;
+    std::atomic<u64> init_held{0}; ///< destroys put off for it
+    void HoldInitedImages(bool on) override {
+        hold_inited.store(on, std::memory_order_release);
+    }
+    u64 TakeInitHeld() override {
+        return init_held.exchange(0, std::memory_order_relaxed);
+    }
+    void NoteInitsTakenLocked(const std::vector<std::pair<vk::Image, vk::ImageAspectFlags>>& images) {
+        if (images.empty() || !hold_inited.load(std::memory_order_relaxed)) return;
+        const u64 at = (external_current ? external_current() : submitted.load(std::memory_order_relaxed)) + 2;
+        for (const auto& [image, aspect] : images) init_taken[static_cast<VkImage>(image)] = at;
+    }
+    /// The destroy: the tick to wait for still (0: none, or done).
+    u64 InitTakenAfter(vk::Image image) {
+        if (!hold_inited.load(std::memory_order_acquire)) return 0; // off (and at teardown): no lock taken
+        u64 at = 0;
+        {
+            std::scoped_lock lock{init_mutex};
+            const auto it = init_taken.find(static_cast<VkImage>(image));
+            if (it == init_taken.end()) return 0;
+            at = it->second;
+            init_taken.erase(it);
+        }
+        if (at <= CompletedTick()) return 0;
+        init_held.fetch_add(1, std::memory_order_relaxed);
+        return at;
+    }
+    void RetireAt(u64 tick, std::function<void()>&& destroy) {
+        std::scoped_lock lock{retire_mutex};
+        retired.push_back({tick, std::move(destroy)});
+    }
     std::unique_ptr<Image> CreateImageFrom(const VkImageCreateInfo& image_ci, const ImageDesc& desc);
     void RecordImageInit(Vulkan::CmdBuf cmd, std::vector<std::pair<vk::Image, vk::ImageAspectFlags>>& images);
 
@@ -781,9 +816,11 @@ void VulkanBuffer::ReleaseCompleted() {
         device.Recycle({buffer, allocation, mapped, address, recycle_bytes, recycle_usage,
                         recycle_memory, recycle_reserved}); // PERF-GTS-362
     } else if (allocation) {
+        Native::DeadHandles::Site site{"rhi ReleaseCompleted (its GPU work done)"}; // FEAT-SGT-079 (free14)
         Native::DeadHandles::Note(static_cast<VkBuffer>(buffer)); // PERF-GTS-375
         vmaDestroyBuffer(device.allocator, static_cast<VkBuffer>(buffer), allocation);
     } else {
+        Native::DeadHandles::Site site{"rhi ReleaseCompleted (its GPU work done)"}; // FEAT-SGT-079 (free14)
         Native::DeadHandles::Note(static_cast<VkBuffer>(buffer)); // PERF-GTS-375
         device.device.destroyBuffer(buffer);
         device.device.freeMemory(memory);
@@ -816,6 +853,7 @@ VulkanBuffer::~VulkanBuffer() {
 #ifndef NDEBUG
         VmaAllocationInfo allocation_info{};
 #endif
+        Native::DeadHandles::Site site{"rhi buffer retired (deferred to the GPU tick of its release)"}; // FEAT-SGT-079 (free14)
         if (allocation) {
 #ifndef NDEBUG
             vmaGetAllocationInfo(alloc, allocation, &allocation_info);
@@ -835,9 +873,10 @@ VulkanBuffer::~VulkanBuffer() {
     });
 }
 VulkanImage::~VulkanImage() {
-    device.Retire([dev = &device, alloc = device.allocator, image = image, allocation = allocation] {
+    auto destroy_now = [dev = &device, alloc = device.allocator, image = image, allocation = allocation] {
         // FEAT-SGT-079: an image never inited is not left queued for a dead (or reused) handle.
         dev->ForgetPendingInit(image);
+        Native::DeadHandles::Note(static_cast<VkImage>(image)); // FEAT-SGT-079 (free25d): the handle check's dead set
 #ifndef NDEBUG
         const auto destroy_start = std::chrono::steady_clock::now();
 #endif
@@ -851,6 +890,15 @@ VulkanImage::~VulkanImage() {
         TraceResourceChurn("destroy", "image", reinterpret_cast<u64>(static_cast<VkImage>(image)),
                            allocation_info.size, destroy_start);
 #endif
+    };
+    // FEAT-SGT-079 (free25d): a list replayed after the give-up may have taken its first layout change (S6:
+    // an init point takes every init queued); it goes once that list's submit can be done.
+    device.Retire([dev = &device, image = image, destroy_now]() mutable {
+        if (const u64 at = dev->InitTakenAfter(image); at != 0) {
+            dev->RetireAt(at, std::move(destroy_now));
+            return;
+        }
+        destroy_now();
     });
 }
 VulkanImageView::~VulkanImageView() {
@@ -951,6 +999,7 @@ VulkanDevice::~VulkanDevice() {
     }
 #endif
     std::ignore = device.waitIdle();
+    hold_inited.store(false, std::memory_order_release); // FEAT-SGT-079 (free25d): idle; no destroy is put off now
     Collect();
     completed_resources.DrainAndStop();
     for (auto& retired_object : retired) {
@@ -1237,6 +1286,7 @@ std::unique_ptr<Buffer> VulkanDevice::CreateBuffer(const BufferDesc& desc) {
                   allocation = nullptr;
                   RecycledBuffer idle{};
                   if (evicted == 16 || !TakeReservedRecycled(idle)) break;
+                  Native::DeadHandles::Site site{"rhi reserve trim (an idle kept copy)"}; // FEAT-SGT-079 (free14)
                   Native::DeadHandles::Note(static_cast<VkBuffer>(idle.buffer)); // PERF-GTS-375
                   vmaDestroyBuffer(allocator, static_cast<VkBuffer>(idle.buffer), idle.allocation);
               }
@@ -1270,6 +1320,7 @@ std::unique_ptr<Buffer> VulkanDevice::CreateBuffer(const BufferDesc& desc) {
     TraceResourceChurn("allocate", "buffer", reinterpret_cast<u64>(buffer), info.size,
                        allocation_start, desc.name);
 #endif
+    Native::DeadHandles::Born(buffer); // FEAT-SGT-079 (free13): the handle check's dead set
     u64 address = 0;
     if (desc.usage & BufferUsageDeviceAddress) {
         address = device.getBufferAddress(vk::BufferDeviceAddressInfo{.buffer = buffer});
@@ -1379,6 +1430,7 @@ void VulkanDevice::Recycle(const RecycledBuffer& buffer) {
         }
     }
     if (!keep) {
+        Native::DeadHandles::Site site{"rhi Recycle (upload copy pool full)"}; // FEAT-SGT-079 (free14)
         Native::DeadHandles::Note(static_cast<VkBuffer>(buffer.buffer)); // PERF-GTS-375
         vmaDestroyBuffer(allocator, static_cast<VkBuffer>(buffer.buffer), buffer.allocation);
     }
@@ -1392,6 +1444,7 @@ void VulkanDevice::DropRecycled() {
         recycled_bytes = 0;
     }
     for (const auto& buffer : dropped) {
+        Native::DeadHandles::Site site{"rhi DropRecycled"}; // FEAT-SGT-079 (free14)
         Native::DeadHandles::Note(static_cast<VkBuffer>(buffer.buffer)); // PERF-GTS-375
         vmaDestroyBuffer(allocator, static_cast<VkBuffer>(buffer.buffer), buffer.allocation);
     }
@@ -1456,6 +1509,7 @@ std::unique_ptr<Buffer> VulkanDevice::ImportHostMemory(void* memory, u64 size, u
         d.vkFreeMemory(device, device_memory, nullptr);
         return nullptr;
     }
+    Native::DeadHandles::Born(buffer); // FEAT-SGT-079 (free13)
     const u64 address = device.getBufferAddress(vk::BufferDeviceAddressInfo{.buffer = buffer});
     return std::make_unique<VulkanBuffer>(*this, buffer, VmaAllocation{}, device_memory, size,
                                           address, static_cast<u8*>(memory));
@@ -1534,6 +1588,7 @@ void VulkanDevice::RecordPendingImageInit(CommandList& list, std::vector<u64>* i
         images.swap(pending_init);
         pending_numbers.clear(); // FEAT-SGT-079 (S6)
         init_work.Publish(false);
+        NoteInitsTakenLocked(images); // FEAT-SGT-079 (free25d)
     }
     if (inited) { // FEAT-SGT-079 (S5)
         for (const auto& [image, aspect] : images) inited->push_back(reinterpret_cast<u64>(static_cast<VkImage>(image)));
@@ -1549,6 +1604,7 @@ void VulkanDevice::RecordPendingImageInitNative(u64 native_cmdbuf, std::vector<s
         images.swap(pending_init);
         numbers.swap(pending_numbers);
         init_work.Publish(false);
+        NoteInitsTakenLocked(images); // FEAT-SGT-079 (free25d)
     }
     if (inited) { // FEAT-SGT-079 (S6)
         for (size_t i = 0; i < images.size(); ++i) {
@@ -1665,6 +1721,7 @@ std::unique_ptr<Image> VulkanDevice::CreateImageFrom(const VkImageCreateInfo& im
       LogHeapsOnFailure(allocator, "image", u64(desc.width) * desc.height, "pixels");
       return nullptr;
     }
+    Native::DeadHandles::Born(image); // FEAT-SGT-079 (free25d): an image handle may be one destroyed before
 #ifndef NDEBUG
     VmaAllocationInfo allocation_info{};
     vmaGetAllocationInfo(allocator, allocation, &allocation_info);
@@ -1704,6 +1761,7 @@ std::unique_ptr<ImageView> VulkanDevice::CreateImageView(const Image* image,
     if (result != vk::Result::eSuccess) {
         return nullptr;
     }
+    Native::DeadHandles::Born(static_cast<VkImageView>(view)); // FEAT-SGT-079 (free13)
     return std::make_unique<VulkanImageView>(*this, view);
 }
 
@@ -2292,6 +2350,7 @@ void VulkanQueue::Submit(std::span<CommandList* const> lists, std::span<const Fe
         std::ignore = init_cmd.begin(vk::CommandBufferBeginInfo{
             .flags = vk::CommandBufferUsageFlagBits::eOneTimeSubmit,
         });
+        device.NoteInitsTakenLocked(device.pending_init); // FEAT-SGT-079 (free25d)
         device.RecordImageInit(Vulkan::CmdBuf{init_cmd}, device.pending_init);
         device.pending_numbers.clear(); // FEAT-SGT-079 (S6)
         std::ignore = init_cmd.end();

@@ -310,6 +310,7 @@ u32 ImageRegistry::ChangedBetween(u64 from, u64 to, std::span<const std::pair<VA
     clean_kinds = 0;
     if (from == to) return 0;
     std::scoped_lock lock{changes_mutex};
+    Native::LockTime::LeafHold leaf_hold_312{Native::LockTime::LeafRegistryChanges}; // FEAT-SGT-079 (free26)
     const u64 kept = std::min<u64>(change_count, changes.size());
     bool reached = false;
     u32 kinds = 0;
@@ -347,6 +348,7 @@ ImageEntry* ImageRegistry::Find(const VideoCore::ImageInfo& info, bool render_ta
     Shard& shard = ShardOf(info.guest_address);
     {
         std::shared_lock lock{shard.mutex};
+        Native::LockTime::LeafHold leaf_hold_349{Native::LockTime::LeafRegistryShard}; // FEAT-SGT-079 (free26)
         const auto [first, last] = shard.images.equal_range(info.guest_address);
         ImageEntry* exact = nullptr;
         for (auto it = first; it != last; ++it) {
@@ -416,7 +418,13 @@ ImageEntry* ImageRegistry::Find(const VideoCore::ImageInfo& info, bool render_ta
 #endif
                     // The old smaller target will no longer receive the draws.
                     // Make later texture lookups resolve to the larger picture.
-                    if (exact) MarkReused(*exact);
+                    // FEAT-SGT-079 (free25): with the shard lock let go first: a draw without `mutex`
+                    // takes it at the change MarkReused notes, never under a registry lock.
+                    if (exact) {
+                        lock.unlock();
+                        leaf_hold_349.Leave(); // FEAT-SGT-079 (free26)
+                        MarkReused(*exact);
+                    }
                 }
                 Native::LockTime::NoteOrdered(Native::LockTime::OrdStamp); // FEAT-SGT-079 (ordered1)
                 Native::StampUse(*largest, frame); // FEAT-SGT-079 (stamps1)
@@ -607,6 +615,8 @@ ImageEntry* ImageRegistry::Find(const VideoCore::ImageInfo& info, bool render_ta
     entry->info = info;
     entry->from_cpu = !render_target;
     entry->made_frame = frame; // FIX-157
+    const auto job_now = g_job_now.load(std::memory_order_acquire); // FEAT-SGT-079 (free18)
+    entry->made_job = job_now ? job_now() : 0;
     if (image_factory) {
         MadeImage made = image_factory(info, render_target);
         entry->image = std::move(made.image);
@@ -640,8 +650,10 @@ ImageEntry* ImageRegistry::Find(const VideoCore::ImageInfo& info, bool render_ta
     bool remembered = false;
     // A CPU invalidation must see either the journal entry or the fully indexed target.
     std::unique_lock fill_lock{recent_fills_mutex};
+    ImageEntry* made_by_other = nullptr; // FEAT-SGT-079 (free25e)
     {
         std::unique_lock lock{shard.mutex};
+        Native::LockTime::LeafHold leaf_hold_651{Native::LockTime::LeafRegistryShard}; // FEAT-SGT-079 (free26)
         // Another thread may have made it meanwhile.
         const auto [first, last] = shard.images.equal_range(info.guest_address);
         for (auto it = first; it != last; ++it) {
@@ -652,10 +664,30 @@ ImageEntry* ImageRegistry::Find(const VideoCore::ImageInfo& info, bool render_ta
 #ifndef NDEBUG
                 ++stats.hits;
 #endif
-                return it->second.get();
+                // FEAT-SGT-079 (free25e): the image made above goes unused (with `entry`): back to its maker
+                // (outside these locks), which keeps it or forgets its books before it goes.
+                made_by_other = it->second.get();
+                break;
             }
         }
+        if (made_by_other) {
+            lock.unlock();
+            leaf_hold_651.Leave(); // FEAT-SGT-079 (free26): the shard lock is no longer held
+            fill_lock.unlock();
+            if (image_unused && entry->image) image_unused(entry->image, entry->backend_usage, entry->backend_features);
+            return made_by_other;
+        }
         result = entry.get();
+        // FEAT-SGT-079 (free18): a texture of guest memory made here by a later job than this target's.
+        if (render_target && result->made_job != 0) {
+            if (const auto behind = g_target_behind.load(std::memory_order_acquire)) {
+                for (auto it = first; it != last; ++it) {
+                    if (it->second->from_cpu && it->second->made_job > result->made_job) {
+                        behind(*it->second, info, result->made_job);
+                    }
+                }
+            }
+        }
         static const bool remember_fills = [] {
             const char* env = std::getenv("SHADGT_NATIVE_FILL_NEW_TARGETS");
             return !(env && env[0] == '0');
@@ -699,6 +731,7 @@ ImageEntry* ImageRegistry::Find(const VideoCore::ImageInfo& info, bool render_ta
                     continue;
                 }
                 std::scoped_lock superseded_lock{superseded_mutex};
+                Native::LockTime::LeafHold leaf_hold_718{Native::LockTime::LeafSuperseded}; // FEAT-SGT-079 (free26)
                 superseded.push_back({info.guest_address, &old, frame});
             }
         }
@@ -819,6 +852,7 @@ ImageEntry* ImageRegistry::Find(const VideoCore::ImageInfo& info, bool render_ta
 void ImageRegistry::NoteChanges(std::span<const std::pair<VAddr, VAddr>> ranges, u8 kind) {
     Native::LockTime::NoteOrdered(Native::LockTime::OrdRegistry); // FEAT-SGT-079 (ordered1)
     std::scoped_lock lock{changes_mutex};
+    Native::LockTime::LeafHold leaf_hold_838{Native::LockTime::LeafRegistryChanges}; // FEAT-SGT-079 (free26)
     const u64 next = generation.load(std::memory_order_relaxed) + 1;
     for (const auto& [begin, end] : ranges) {
         changes[change_count++ % changes.size()] = {next, begin, end, kind};
@@ -836,6 +870,7 @@ bool ImageRegistry::Untouched(u64 since, std::span<const std::pair<VAddr, VAddr>
         return true;
     }
     std::scoped_lock lock{changes_mutex};
+    Native::LockTime::LeafHold leaf_hold_855{Native::LockTime::LeafRegistryChanges}; // FEAT-SGT-079 (free26)
     const auto scan = [&](auto overlaps) {
         const u64 kept = std::min<u64>(change_count, changes.size());
         for (u64 i = 0; i < kept; ++i) {
@@ -881,6 +916,7 @@ bool ImageRegistry::UntouchedHolding(u64 since, std::span<const std::pair<VAddr,
         return true;
     }
     std::scoped_lock lock{changes_mutex};
+    Native::LockTime::LeafHold leaf_hold_900{Native::LockTime::LeafRegistryChanges}; // FEAT-SGT-079 (free26)
     const u64 kept = std::min<u64>(change_count, changes.size());
     for (u64 i = 0; i < kept; ++i) {
         const Change& change = changes[(change_count - 1 - i) % changes.size()];
@@ -916,6 +952,7 @@ bool ImageRegistry::UntouchedHolding(u64 since, std::span<const std::pair<VAddr,
 bool ImageRegistry::HasImageAt(VAddr address) {
     Shard& shard = ShardOf(address);
     std::shared_lock lock{shard.mutex};
+    Native::LockTime::LeafHold leaf_hold_935{Native::LockTime::LeafRegistryShard}; // FEAT-SGT-079 (free26)
     return shard.images.contains(address);
 }
 
@@ -925,6 +962,7 @@ ImageEntry* ImageRegistry::FindExisting(VAddr address,
     NoteLookup(address, address + 1); // FEAT-SGT-079
     Shard& shard = ShardOf(address);
     std::shared_lock lock{shard.mutex};
+    Native::LockTime::LeafHold leaf_hold_944{Native::LockTime::LeafRegistryShard}; // FEAT-SGT-079 (free26)
     const auto [first, last] = shard.images.equal_range(address);
     ImageEntry* best = nullptr;
     for (auto it = first; it != last; ++it) {
@@ -1100,8 +1138,8 @@ bool ImageRegistry::RewrittenSmall(ImageEntry& entry) {
     if (rewritten <= entry.rewrite_seen) {
         return false;
     }
+    Native::LockTime::NoteOrdered(Native::LockTime::OrdPicture); // FEAT-SGT-079 (ordered1; free7: before the write below)
     entry.rewrite_seen = rewritten;
-    Native::LockTime::NoteOrdered(Native::LockTime::OrdPicture); // FEAT-SGT-079 (ordered1)
     {
         std::scoped_lock lock{entry.sources_mutex};
         if (!entry.sources.empty()) {
@@ -1379,6 +1417,7 @@ void ImageRegistry::ForEachOverlapping(VAddr begin, VAddr end,
 void ImageRegistry::ForEachImage(const std::function<void(ImageEntry&)>& fn) {
     for (Shard& shard : shards) {
         std::shared_lock lock{shard.mutex};
+        Native::LockTime::LeafHold leaf_hold_1398{Native::LockTime::LeafRegistryShard}; // FEAT-SGT-079 (free26)
         for (const auto& [base, entry] : shard.images) {
             // Match ForEachOverlapping(0, ~VAddr{0}), including overflow edges.
             const u64 span = std::clamp<u64>(entry->info.guest_size, 1, MaxIndexedSize);
@@ -1390,6 +1429,7 @@ void ImageRegistry::ForEachImage(const std::function<void(ImageEntry&)>& fn) {
 void ImageRegistry::ForEachImageInShard(u32 index, const std::function<void(ImageEntry&)>& fn) {
     Shard& shard = shards[index % NumShards];
     std::shared_lock lock{shard.mutex};
+    Native::LockTime::LeafHold leaf_hold_1409{Native::LockTime::LeafRegistryShard}; // FEAT-SGT-079 (free26)
     for (const auto& [base, entry] : shard.images) {
         const u64 span = std::clamp<u64>(entry->info.guest_size, 1, MaxIndexedSize);
         if (base < ~VAddr{0} && base + span > base) fn(*entry);
@@ -1400,6 +1440,7 @@ std::vector<std::pair<VAddr, u32>> ImageRegistry::Crowded(u32 count) {
     std::unordered_map<VAddr, u32> per_address;
     for (Shard& shard : shards) {
         std::shared_lock lock{shard.mutex};
+        Native::LockTime::LeafHold leaf_hold_1419{Native::LockTime::LeafRegistryShard}; // FEAT-SGT-079 (free26)
         for (const auto& [base, entry] : shard.images) {
             ++per_address[base];
         }
@@ -1414,6 +1455,7 @@ u64 ImageRegistry::Count() {
     u64 count = 0;
     for (Shard& shard : shards) {
         std::shared_lock lock{shard.mutex};
+        Native::LockTime::LeafHold leaf_hold_1433{Native::LockTime::LeafRegistryShard}; // FEAT-SGT-079 (free26)
         count += shard.images.size();
     }
     return count;
@@ -1422,6 +1464,7 @@ u64 ImageRegistry::Count() {
 u32 ImageRegistry::Evict(u64 before, const std::function<void(ImageEntry&)>& on_evict,
                          const std::function<bool(ImageEntry&)>& keep, u32 max_retired) {
     if (max_retired == 0) return 0;
+    Native::LockTime::FreeEscalate(1); // FEAT-SGT-079 (free4): a draw without `mutex` takes it before the shards change
     std::unordered_set<const ImageEntry*> gone;
     std::vector<ImageEntry*> candidates;
     const bool bounded = max_retired != ~u32{0};
@@ -1446,6 +1489,7 @@ u32 ImageRegistry::Evict(u64 before, const std::function<void(ImageEntry&)>& on_
     for (u32 i = 0; i < visits; ++i) {
         Shard& shard = shards[(first + i) % NumShards];
         std::shared_lock lock{shard.mutex};
+        Native::LockTime::LeafHold leaf_hold_1466{Native::LockTime::LeafRegistryShard}; // FEAT-SGT-079 (free26)
         for (const auto& [base, entry] : shard.images) {
             if (Native::UseBefore(*entry, before, Native::StampEvict)) { // FEAT-SGT-079 (stamps1)
                 candidates.push_back(entry.get());
@@ -1468,6 +1512,7 @@ u32 ImageRegistry::Evict(u64 before, const std::function<void(ImageEntry&)>& on_
     for (u32 i = 0; i < visits; ++i) {
         Shard& shard = shards[(first + i) % NumShards];
         std::unique_lock lock{shard.mutex};
+        Native::LockTime::LeafHold leaf_hold_1488{Native::LockTime::LeafRegistryShard}; // FEAT-SGT-079 (free26)
         for (auto it = shard.images.begin(); it != shard.images.end();) {
             // OPT-010: one a job thread found since the scan stays.
             if (gone.contains(it->second.get()) &&
@@ -1483,12 +1528,14 @@ u32 ImageRegistry::Evict(u64 before, const std::function<void(ImageEntry&)>& on_
 }
 
 u32 ImageRegistry::EvictSuperseded(u64 frame, const std::function<void(ImageEntry&)>& on_evict) {
+    Native::LockTime::FreeEscalate(1); // FEAT-SGT-079 (free4): a draw without `mutex` takes it before the shards change
     constexpr u64 IdleFrames = 4;    // unused this long: freed
     constexpr u64 WatchFrames = 240; // still in use after this long: left to Evict
     superseded_frame.store(frame, std::memory_order_relaxed);
     std::vector<Superseded> noted;
     {
         std::scoped_lock lock{superseded_mutex};
+        Native::LockTime::LeafHold leaf_hold_1510{Native::LockTime::LeafSuperseded}; // FEAT-SGT-079 (free26)
         noted.swap(superseded);
     }
     if (noted.empty()) {
@@ -1503,6 +1550,7 @@ u32 ImageRegistry::EvictSuperseded(u64 frame, const std::function<void(ImageEntr
         }
         Shard& shard = ShardOf(item.address);
         std::unique_lock lock{shard.mutex};
+        Native::LockTime::LeafHold leaf_hold_1524{Native::LockTime::LeafRegistryShard}; // FEAT-SGT-079 (free26)
         const auto [first, last] = shard.images.equal_range(item.address);
         for (auto it = first; it != last; ++it) {
             if (it->second.get() != item.entry) continue;
@@ -1517,6 +1565,7 @@ u32 ImageRegistry::EvictSuperseded(u64 frame, const std::function<void(ImageEntr
     }
     if (!still.empty()) {
         std::scoped_lock lock{superseded_mutex};
+        Native::LockTime::LeafHold leaf_hold_1538{Native::LockTime::LeafSuperseded}; // FEAT-SGT-079 (free26)
         superseded.insert(superseded.end(), still.begin(), still.end());
     }
     return taken.empty() ? 0 : RetireTaken(taken, on_evict);
@@ -1524,10 +1573,12 @@ u32 ImageRegistry::EvictSuperseded(u64 frame, const std::function<void(ImageEntr
 
 u32 ImageRegistry::EvictListed(std::span<const ImageEntry* const> listed, u64 before,
                                const std::function<void(ImageEntry&)>& on_evict) {
+    Native::LockTime::FreeEscalate(1); // FEAT-SGT-079 (free4): a draw without `mutex` takes it before the shards change
     std::vector<std::unique_ptr<ImageEntry>> taken;
     for (const ImageEntry* wanted : listed) {
         Shard& shard = ShardOf(wanted->info.guest_address);
         std::unique_lock lock{shard.mutex};
+        Native::LockTime::LeafHold leaf_hold_1550{Native::LockTime::LeafRegistryShard}; // FEAT-SGT-079 (free26)
         const auto [first, last] = shard.images.equal_range(wanted->info.guest_address);
         for (auto it = first; it != last; ++it) {
             if (it->second.get() != wanted) continue;
@@ -1763,6 +1814,7 @@ void ImageRegistry::MarkReused(ImageEntry& entry) {
     // kept two seconds.
     if (FreeSupersededOn() && entry.image) {
         std::scoped_lock superseded_lock{superseded_mutex};
+        Native::LockTime::LeafHold leaf_hold_1785{Native::LockTime::LeafSuperseded}; // FEAT-SGT-079 (free26)
         superseded.push_back({entry.info.guest_address, &entry,
                               superseded_frame.load(std::memory_order_relaxed)});
     }
@@ -1962,6 +2014,21 @@ void ImageRegistry::GpuWrote(VAddr address, u64 size, const std::array<u32, 2>* 
     }
 #endif
     ForEachOverlapping(address, address + std::max<u64>(size, 1), [&](ImageEntry& entry) {
+        // FEAT-SGT-079 (free8): a memory write older than the picture's last write (its clock is
+        // below the picture's write version) changes nothing in it: with versions keyed by job
+        // (SHADGT_RECORDER_B_VERSIONS=2) an earlier job's fill can arrive after a later job's draw,
+        // and its rewrite would wipe that draw. Only with job versions: in arrival order (the
+        // default) a write is never older. Likewise a rewrite set by a newer memory write stays
+        // (keep the maximum, below).
+        static const bool job_versions = [] {
+            const char* env = std::getenv("SHADGT_RECORDER_B_VERSIONS");
+            return env && env[0] == '2';
+        }();
+        if (job_versions && clock != 0 && clock < entry.write_version.load(std::memory_order_relaxed)) {
+            older_writes_skipped.fetch_add(1, std::memory_order_relaxed);
+            return;
+        }
+        const bool older_than_rewrite = job_versions && clock < entry.rewrite_clock; // free8
         if (entry.from_cpu) {
             // NAT-129: a storage buffer as big as GT Sport's scratch pool would upload every
             // texture in it again at each dispatch (10-30 GB in 10 s): only buffers about the
@@ -2022,6 +2089,10 @@ void ImageRegistry::GpuWrote(VAddr address, u64 size, const std::array<u32, 2>* 
             // over that memory were uploaded again 60 times a second).
             if (pattern && address <= entry.info.guest_address &&
                 address + size >= entry.info.guest_address + entry.info.guest_size) {
+                if (older_than_rewrite) { // FEAT-SGT-079 (free8): a newer write's rewrite stays
+                    older_writes_skipped.fetch_add(1, std::memory_order_relaxed);
+                    return;
+                }
                 entry.rewrite = ImageEntry::Rewrite::Clear;
                 Native::NoteState(entry, Native::StateRewrite); // FEAT-SGT-079 (views2)
                 Native::LockTime::NoteOrdered(Native::LockTime::OrdPicture); // FEAT-SGT-079 (ordered1)
@@ -2141,6 +2212,10 @@ void ImageRegistry::GpuWrote(VAddr address, u64 size, const std::array<u32, 2>* 
                             : "ignored");
         }
 #endif
+        if (older_than_rewrite) { // FEAT-SGT-079 (free8): a newer write's rewrite stays
+            older_writes_skipped.fetch_add(1, std::memory_order_relaxed);
+            return;
+        }
         if (pattern) {
 #ifndef NDEBUG
             ++stats.targets_rewritten;
@@ -2556,11 +2631,12 @@ bool ImageRegistry::TakeTicket(ImageEntry& entry, std::vector<std::unique_ptr<Rh
                 .usage = Rhi::BufferUsageStorage | Rhi::BufferUsageTransferSrc,
                 .memory = Rhi::MemoryKind::DeviceLocal});
             out = temporary.get();
-            if (temporary) staging.push_back(std::move(temporary)); // freed with this list
+            ticket->owned_scratch = std::move(temporary); // free25c: freed by the sequencer at the settle
         }
         if (!untile || !entry.download_params || !out) {
             s7_left[6].fetch_add(1, std::memory_order_relaxed);
             staging.push_back(std::move(snapshot));
+            if (ticket->owned_scratch) staging.push_back(std::move(ticket->owned_scratch));
             return false;
         }
         ticket->untile = untile;
@@ -2572,6 +2648,29 @@ bool ImageRegistry::TakeTicket(ImageEntry& entry, std::vector<std::unique_ptr<Rh
     ticket->size = size;
     ticket->image = entry.image->NativeHandle();
     ticket->copies = MipCopies(info);
+    { // FEAT-SGT-079 (free25c): for the copy's checkpoint record
+        const auto& desc = entry.image->Desc();
+        ticket->width = desc.width, ticket->height = desc.height, ticket->depth = desc.depth;
+        ticket->mips = desc.mips, ticket->layers = desc.layers, ticket->format = u32(desc.format);
+        ticket->made_job = entry.made_job;
+        ticket->staging_size = snapshot->Size();
+    }
+    // FEAT-SGT-079 (free28): published first, before the picture reads as not stale and before its upload count
+    // moves: a user on the other recorder that sees either (it reads the count, then looks for the open ticket:
+    // S5Uses) finds the ticket and leaves its own point, so its draws never replay ahead of the copy. The ticket's
+    // other fields are written below, under `mutex` (held here), which a user's list end takes before the
+    // sequencer can replay its point.
+    ticket->gen = entry.s7_gen.fetch_add(1, std::memory_order_relaxed) + 1;
+    if (s7_hooks.decide) [[unlikely]] { // FEAT-SGT-079 (S8): the sequencer decides from these
+        ticket->epoch = entry.s8_epoch.load(std::memory_order_relaxed);
+        ticket->back = entry.layer_hash;
+        if (size >= HashedSize) s8_large.fetch_add(1, std::memory_order_relaxed);
+    }
+    {
+        std::scoped_lock lock{entry.sources_mutex};
+        entry.s7_ticket = ticket;
+    }
+    entry.s7_open.store(true, std::memory_order_release);
     // Today's books of an upload taken.
     entry.content_hash = ticket->hash;
     if (entry.total_uploads.load(std::memory_order_relaxed) == 0) entry.guest_writes_tracked = false;
@@ -2585,19 +2684,10 @@ bool ImageRegistry::TakeTicket(ImageEntry& entry, std::vector<std::unique_ptr<Rh
     }
     ++entry.total_uploads;
     entry.last_stale = 255;
-    if (uploaded_hook) ticket->s5_serial = entry.s5_uploads.fetch_add(1, std::memory_order_relaxed) + 1;
-    ticket->gen = entry.s7_gen.fetch_add(1, std::memory_order_relaxed) + 1;
-    if (s7_hooks.decide) [[unlikely]] { // FEAT-SGT-079 (S8): the sequencer decides from these
-        ticket->epoch = entry.s8_epoch.load(std::memory_order_relaxed);
-        ticket->back = entry.layer_hash;
-        if (size >= HashedSize) s8_large.fetch_add(1, std::memory_order_relaxed);
-    }
-    {
-        std::scoped_lock lock{entry.sources_mutex};
-        entry.s7_ticket = ticket;
-    }
-    entry.s7_open.store(true, std::memory_order_release);
-    staging.push_back(std::move(snapshot)); // freed once the GPU ran this list (every point is before)
+    if (uploaded_hook) ticket->s5_serial = entry.s5_uploads.fetch_add(1, std::memory_order_release) + 1; // free28: after
+    // FEAT-SGT-079 (free25c): the ticket's own, freed by the sequencer at the settle: that a point of
+    // another recorder's list is replayed before this list's end is no longer relied on.
+    ticket->owned_staging = std::move(snapshot);
     s7_tickets.fetch_add(1, std::memory_order_relaxed);
     s7_tickets_all.fetch_add(1, std::memory_order_relaxed);
     s7_ticket_bytes.fetch_add(size, std::memory_order_relaxed);
@@ -2608,10 +2698,70 @@ bool ImageRegistry::TakeTicket(ImageEntry& entry, std::vector<std::unique_ptr<Rh
     return true;
 }
 
+bool HoldImageForTicket(ImageEntry& entry) {
+    if (!entry.image || !entry.s7_open.load(std::memory_order_acquire)) return false;
+    std::scoped_lock lock{entry.sources_mutex};
+    const std::shared_ptr<UploadTicket> ticket = std::move(entry.s7_ticket);
+    entry.s7_open.store(false, std::memory_order_release);
+    if (!ticket || ticket->met.load(std::memory_order_acquire) || ticket->held_image) return false;
+    // Not cancelled: draws recorded after the ticket's points sample these bytes, so the copy still goes
+    // in, into the held image. Its untile parameters (`params` wraps them) go with it.
+    ticket->held_image = std::move(entry.image);
+    ticket->held_params = std::move(entry.download_params);
+    ticket->given_up.store(true, std::memory_order_release);
+    g_s7_held.fetch_add(1, std::memory_order_relaxed);
+    return true;
+}
+
+ImageEntry::~ImageEntry() {
+    HoldImageForTicket(*this); // FEAT-SGT-079 (free25c): an atomic test unless a ticket is open
+}
+
 // FEAT-SGT-079 (S7, command thread): a ticket's upload, at the point it is replaying (outside
 // rendering: every point follows an EndRendering). The barriers are those today's path records
 // around an upload (PrepareImages' full barrier before, the untile scratch's, the end one).
-void ImageRegistry::RecordTicket(u64 native_cmdbuf, const UploadTicket& t) {
+// FEAT-SGT-079 (free25e): whether each region lies inside an image of this description (a block-compressed
+// format's copy may reach the block-aligned edge of a mip); else the first region outside, for the log.
+static bool RegionsInside(const UploadTicket& t, const Rhi::BufferImageCopy*& outside) {
+    const u32 f = t.format; // a VkFormat
+    const u32 align = f >= 131 && f <= 156 ? 4 : f >= 157 && f <= 184 ? 12 : 1;
+    const std::array<u32, 3> dims{t.width, t.height, std::max(t.depth, 1u)};
+    for (const auto& c : t.copies) {
+        bool inside = c.mip < t.mips && c.layers != 0 && u64(c.base_layer) + c.layers <= t.layers;
+        for (u32 a = 0; inside && a < 3; ++a) {
+            const u32 mip_dim = std::max(dims[a] >> std::min(c.mip, 31u), 1u);
+            const u64 edge = (u64(mip_dim) + align - 1) / align * align;
+            inside = c.offset[a] >= 0 && u64(c.offset[a]) + c.extent[a] <= edge;
+        }
+        if (!inside) {
+            outside = &c;
+            return false;
+        }
+    }
+    return true;
+}
+
+bool ImageRegistry::RecordTicket(u64 native_cmdbuf, const UploadTicket& t) {
+    if (const Rhi::BufferImageCopy* outside = nullptr; !RegionsInside(t, outside)) {
+        // FEAT-SGT-079 (free25e): never sent to the GPU (the copy would write past the image's end).
+        s7_refused.fetch_add(1, std::memory_order_relaxed);
+        static std::atomic<u32> logged{};
+        if (logged.fetch_add(1, std::memory_order_relaxed) < 8) {
+            const auto& first = t.copies.front();
+            const auto& last = t.copies.back();
+            LOG_ERROR(Render_Vulkan, "FEAT-SGT-079 free25e: S7 copy refused, regions outside the image: image {:#x} "
+                      "{}x{}x{} mips {} layers {} format {} made by job {} | regions {}: first mip {} layers {}+{} "
+                      "extent {}x{}x{}, last mip {} layers {}+{} extent {}x{}x{}; outside: mip {} layers {}+{} offset "
+                      "{},{},{} extent {}x{}x{} | ticket job {} upload {} source {} bytes",
+                      t.image, t.width, t.height, t.depth, t.mips, t.layers, t.format, t.made_job, t.copies.size(),
+                      first.mip, first.base_layer, first.layers, first.extent[0], first.extent[1], first.extent[2],
+                      last.mip, last.base_layer, last.layers, last.extent[0], last.extent[1], last.extent[2],
+                      outside->mip, outside->base_layer, outside->layers, outside->offset[0], outside->offset[1],
+                      outside->offset[2], outside->extent[0], outside->extent[1], outside->extent[2], t.key, t.gen,
+                      t.size);
+        }
+        return false;
+    }
     auto list = device.WrapCommandBuffer(native_cmdbuf);
     list->Barrier(Rhi::ScopeAll, Rhi::ScopeTransfer | Rhi::ScopeCompute);
     const Rhi::Buffer* linear = t.staging.get();
@@ -2630,6 +2780,7 @@ void ImageRegistry::RecordTicket(u64 native_cmdbuf, const UploadTicket& t) {
     }
     list->CopyBufferToNativeImage(linear, t.image, t.copies);
     list->Barrier(Rhi::ScopeTransfer, Rhi::ScopeDraw | Rhi::ScopeCompute);
+    return true;
 }
 
 // FEAT-SGT-079 (S8, recorder): the sequencer found a hash-only candidate due (its book holds other

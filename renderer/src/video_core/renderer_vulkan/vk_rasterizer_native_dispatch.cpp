@@ -1,5 +1,6 @@
 // REFACTOR-SGT-308: NativeRenderer's GPU fills, rewrites and dispatches, moved from vk_rasterizer_native.cpp.
 #include "video_core/renderer_vulkan/vk_rasterizer_native_internal.h"
+#include "video_core/renderer_vulkan/vk_lost_book.h" // FEAT-SGT-079 (free15)
 
 namespace Vulkan {
 
@@ -119,6 +120,7 @@ void NativeRenderer::GpuWrote(VAddr address, u64 size, const std::array<u32, 2>*
     }
     // A fill of a stencil plane: depth images whose stencil is there clear it at next use.
     std::scoped_lock stencil_lock{stencil_owners_mutex}; // FEAT-SGT-079
+    Native::LockTime::LeafHold leaf_hold_122{Native::LockTime::LeafStencilOwners}; // FEAT-SGT-079 (free26)
     const auto it = stencil_owners.find(address);
     if (it == stencil_owners.end() || !pattern) {
         return;
@@ -130,6 +132,7 @@ void NativeRenderer::GpuWrote(VAddr address, u64 size, const std::array<u32, 2>*
     }
     for (auto* entry : it->second) {
         entry->stencil_clear_pending = true;
+        NoteOrder(OrderClearPending, entry->info.guest_address); // FEAT-SGT-079 (free13)
         Native::NoteState(entry, Native::StateStencil); // FEAT-SGT-079 (views2)
         Native::LockTime::NoteOrdered(Native::LockTime::OrdPicture); // FEAT-SGT-079 (ordered1)
         entry->stencil_clear_value = static_cast<u8>(lo);
@@ -352,6 +355,7 @@ void NativeRenderer::ApplyRewrite(Native::ImageEntry& entry) {
         return;
     }
     Native::LockTime::NoteFreeRead(Native::LockTime::FreeRewriteWork); // FEAT-SGT-079 (free1)
+    NoteOrder(OrderRewrite, entry.info.guest_address); // FEAT-SGT-079 (free13)
     // FIX-SGT-072 (review): after an attempt that failed for lack of memory in this frame, a
     // partial 3D fill waits for a later one (a failed allocation can take milliseconds).
     if (entry.volume_fill_failed_frame == frame && entry.rewrite == Rewrite::Clear &&
@@ -405,6 +409,7 @@ void NativeRenderer::ApplyRewrite(Native::ImageEntry& entry) {
     const Rewrite rewrite = std::exchange(entry.rewrite, Rewrite::None);
     const bool stencil = std::exchange(entry.stencil_clear_pending, false) &&
                          info.props.has_stencil && entry.image;
+    LostBook::ClearPendingTaken(info.guest_address, ClearedMetaJob(), stencil); // FEAT-SGT-079 (free15)
     if (rewrite != Rewrite::None) Native::NoteState(entry, Native::StateRewrite); // FEAT-SGT-079 (views2)
     if (stencil) Native::NoteState(entry, Native::StateStencil); // FEAT-SGT-079 (views2)
     const u32 lo = entry.rewrite_pattern[0];
@@ -604,7 +609,7 @@ bool NativeRenderer::MetaClearDispatch(const Shader::Info& cs) {
     // such memory for pictures).
     for (const auto& desc : cs.buffers) {
         if (!desc.IsSpecial() && !desc.is_written &&
-            known_meta.contains(desc.GetSharp(cs).base_address)) {
+            KnownMeta(desc.GetSharp(cs).base_address)) {
             return false;
         }
     }
@@ -614,8 +619,8 @@ bool NativeRenderer::MetaClearDispatch(const Shader::Info& cs) {
     bool cleared = false;
     for (const auto& desc : cs.buffers) {
         const VAddr address = desc.GetSharp(cs).base_address;
-        if (!desc.IsSpecial() && desc.is_written && known_meta.contains(address)) {
-            cleared_meta.insert(address);
+        if (!desc.IsSpecial() && desc.is_written && KnownMeta(address)) {
+            NoteClearedMeta(address); // FEAT-SGT-079 (free6): under its own lock
             cleared = true;
             if (r.FrameDumpActive()) {
                 r.FrameDumpEvent(fmt::format("dispatch: metadata clear {:#x}", address));
@@ -1069,6 +1074,7 @@ void NativeRenderer::DispatchDirect() {
             });
         }
         ProbeDispatch(pipeline->GetStage(Shader::SwStage::Compute), b, false); // DIAG-175
+        LostBook::NotePipe(pipeline->KeyHash(), cs.pgm_hash, 0); // FEAT-SGT-079 (free25)
         cmdbuf.dispatch(cs_program.dim_x, cs_program.dim_y, cs_program.dim_z);
         if (pipeline->GetStage(Shader::SwStage::Compute).pgm_hash == GridLastProgram) {
             GridScratch(nullptr, 0, 0); // PERF-SGT-284: the pass is done
@@ -1235,6 +1241,7 @@ void NativeRenderer::DispatchIndirect(VAddr address, u32 offset, u32 size) {
         } else r.FrameDumpEvent(fmt::format("scene-indirect-snapshot id={} skipped=allocation",SceneTrace::Id()));
     }else if(SceneTrace::Id())r.FrameDumpEvent(fmt::format("scene-indirect-snapshot id={} skipped=capacity",SceneTrace::Id()));
     SceneTrace::GpuBegin(s.cmd);
+    LostBook::NotePipe(pipeline->KeyHash(), pipeline->GetStage(Shader::SwStage::Compute).pgm_hash, 0); // free25
     cmdbuf.dispatchIndirect(args->first, args->second);
     if (GpuSegment* seg = GpuSeg()) { // DIAG-GT7-001 (groups unknown here)
         ++seg->dispatches;
@@ -1269,6 +1276,8 @@ void NativeRenderer::ResolveDraw(const AmdGpu::Regs& regs) {
     // GT7-UW: a resolve of a picture drawn with depth this frame (a race's minimaps are drawn
     // with MSAA and resolved before the HUD shows them) passes that on to its result.
     if (HudSplitOn()) {
+        std::scoped_lock hud_depth_lock{hud_depth_mutex}; // FEAT-SGT-079 (free23)
+        Native::LockTime::LeafHold leaf_hold_1278{Native::LockTime::LeafHudDepth}; // FEAT-SGT-079 (free26)
         const auto it = hud_depth_drawn.find(src->info.guest_address);
         if (it != hud_depth_drawn.end() && it->second == frame) {
             hud_depth_drawn[dst->info.guest_address] = frame;

@@ -371,11 +371,17 @@ void NativeRenderer::WrittenSubresources(const Native::ImageEntry* entry, u64 at
 #endif
     const u64 previous = written->write_version.load(std::memory_order_relaxed);
     const u64 version = at != 0 ? at : NextWriteVersion(0); // FEAT-SGT-079
+    // FEAT-SGT-079 (free21): with FREE_DEPTH=2 a draw comes here without `mutex`. Its versions only go up (the
+    // highest kept, below), so two recorders' writes of one picture end as they would under `mutex`; what
+    // the rewrite below changes is `mutex`'s, so a draw takes it first (FreeTakeAt).
+    const bool unlocked_writes = Native::LockTime::FreeDepth() >= 2 && at == 0;
     // FIX-SGT-072: if a volume fill ran out of memory and a draw has since written the
     // image, retrying the older prefix would overwrite the new draw.
-    if (written->rewrite == Native::ImageEntry::Rewrite::Clear &&
-        written->info.props.is_volume && written->rewrite_bytes < written->info.guest_size &&
-        written->rewrite_clock < version) {
+    const auto prefix_left = [&] {
+        return written->rewrite == Native::ImageEntry::Rewrite::Clear && written->info.props.is_volume &&
+               written->rewrite_bytes < written->info.guest_size && written->rewrite_clock < version;
+    };
+    if (prefix_left() && (Native::LockTime::FreeTakeAt(Native::LockTime::PointRewrite), prefix_left())) {
         written->rewrite = Native::ImageEntry::Rewrite::None;
         Native::NoteState(written, Native::StateRewrite); // FEAT-SGT-079 (views2)
         Native::LockTime::NoteOrdered(Native::LockTime::OrdPicture); // FEAT-SGT-079 (ordered1)
@@ -385,7 +391,18 @@ void NativeRenderer::WrittenSubresources(const Native::ImageEntry* entry, u64 at
             claim.receipt->Complete();
         }
     }
-    written->write_version.store(version, std::memory_order_relaxed);
+    if ((versions_mode == 2 || unlocked_writes) && at == 0) {
+        // FEAT-SGT-079 (free7): versions from job numbers arrive out of job order once draws run
+        // without `mutex` (a recorder ahead stamps a later job first): the picture keeps the
+        // highest, the write latest in job order, never an earlier job's that arrived after it.
+        // A version handed in (at, e.g. a depth twin's copied over) is stored as before.
+        u64 seen = written->write_version.load(std::memory_order_relaxed);
+        while (seen < version &&
+               !written->write_version.compare_exchange_weak(seen, version, std::memory_order_relaxed)) {
+        }
+    } else {
+        written->write_version.store(version, std::memory_order_relaxed);
+    }
     // FIX-198: the frames it was drawn in.
     if (const u64 last = written->written_frame.load(std::memory_order_relaxed); last != frame) {
         written->written_frame_before.store(last, std::memory_order_relaxed);
@@ -442,12 +459,20 @@ void NativeRenderer::WrittenSubresources(const Native::ImageEntry* entry, u64 at
                 const u32 last = std::min<u32>(u32(range->layer) + std::max<u32>(range->layers, 1),
                                                layers);
                 for (u32 l = range->layer; l < last; ++l) {
-                    subs[size_t(m) * layers + l] = version;
+                    auto& sub = subs[size_t(m) * layers + l];
+                    sub = unlocked_writes ? std::max(sub, version) : version; // free21: the highest kept
                 }
             }
         } else if (!subs.empty()) {
-            std::fill(subs.begin(), subs.end(), version);
+            if (unlocked_writes) {
+                for (auto& sub : subs) sub = std::max(sub, version); // free21
+            } else {
+                std::fill(subs.begin(), subs.end(), version);
+            }
         }
+        // FEAT-SGT-079 (free30): kept by version before the dependents are flagged below (a reader takes the flag,
+        // then reads the points under this lock).
+        if (Native::LockTime::Free30On() && versions_mode == 2) NoteWriteByJob(*written, version, range, eligible && partial);
         if (WholeSourcesOn()) { // PERF-SGT-212: `dependents` is read only then
             for (auto* texture : written->dependents) {
                 texture->sources_dirty.store(true, std::memory_order_relaxed);
@@ -505,17 +530,153 @@ void NativeRenderer::RefreshSources(Native::ImageEntry& texture) {
     // anything is queued ahead of it: a rewrite or a depth-twin copy of one of its sources may
     // set the flag. The commit tests and clears it in order. With nothing queued ahead the flag
     // is as current as it is without the switch, and the tests below stand.
+    // FEAT-SGT-079 (free30): in a job, the flag clear for a later job's copy is not clear for this one.
+    const u64 asof = SourcesAsOfJob();
+    const auto later_clear = [&] {
+        return asof != 0 && texture.sources_clear_job.load(std::memory_order_acquire) > asof;
+    };
     if (auto& c = Ctx().commit;
-        c.queueing && (!c.ops.empty() || texture.sources_dirty.load(std::memory_order_relaxed))) {
+        c.queueing && (!c.ops.empty() || texture.sources_dirty.load(std::memory_order_acquire) || later_clear())) {
         QueueCommit(CommitKind::RefreshSources, &texture);
         return;
     }
-    if (read_clean_sources && !texture.sources_dirty.load(std::memory_order_relaxed) &&
-        !Native::OrderedTiming::Enabled() &&
+    const bool dirty = texture.sources_dirty.load(std::memory_order_acquire);
+    const bool refused_quiet = !dirty && later_clear();
+    if (read_clean_sources && !dirty && !refused_quiet && !Native::OrderedTiming::Enabled() &&
         !(Common::DiagnosticsBuilt && Rasterizer::Traced(texture.info.guest_address, texture.info.guest_size))) {
         return;
     }
+    if (asof != 0) {
+        RefreshSourcesAsOf(texture, asof, refused_quiet); // FEAT-SGT-079 (free30)
+        return;
+    }
     CheckAndRefreshSources(texture);
+}
+
+u64 NativeRenderer::SourcesAsOfJob() const {
+    // FEAT-SGT-079 (free30): versions are job numbers (job << 16 | n) only in mode 2; FIX-207's wholes (off by
+    // default) read versions through nested refreshes, which stay as they were.
+    if (!Native::LockTime::Free30On() || versions_mode != 2 || !SubVersionsOn() || WholeSourcesOn()) return 0;
+    using Pipe = AmdGpu::DrawPipe;
+    if (Pipe::JobItem()) return 0;
+    const u64 job = Pipe::JobNumber();
+    return job < (~u64{0} >> (VersionSubBits + 1)) ? job : 0;
+}
+
+namespace {
+using WritesByJob = Native::ImageEntry::WritesByJob;
+using HeldByJob = Native::ImageEntry::HeldByJob;
+constexpr size_t kWritePoints = 64; // FEAT-SGT-079 (free30)
+constexpr size_t kHeldPoints = 128;
+u32 MipsOf(const Native::ImageEntry& e) {
+    return std::max<u32>(e.info.resources.levels, 1);
+}
+u32 LayersOf(const Native::ImageEntry& e) {
+    return std::max<u32>(e.info.resources.layers, 1);
+}
+/// The newest write of (mip, layer) before `bound` (sources_mutex held); `late`: the reader is below the dropped.
+u64 AsOfSub(const Native::ImageEntry& e, u64 bound, u32 mip, u32 layer, bool& late) {
+    const WritesByJob* const w = e.writes_by_job.get();
+    if (!w) return 0;
+    if (bound <= w->base_top) late = true;
+    const u32 mips = MipsOf(e), layers = LayersOf(e);
+    const bool inside = mip < mips && layer < layers;
+    u64 v = !inside ? w->base_top : w->base_subs.empty() ? w->base_all : w->base_subs[size_t(mip) * layers + layer];
+    for (const auto& p : w->points) {
+        if (p.version >= bound) break; // sorted by version
+        if (!inside || p.mips == 0 ||
+            (mip >= p.mip && mip < u32(p.mip) + p.mips && layer >= p.layer && layer < u32(p.layer) + p.layers)) {
+            v = std::max(v, p.version);
+        }
+    }
+    return v;
+}
+/// The newest write of any part before `bound` (as write_version is the newest of all).
+u64 AsOfWhole(const Native::ImageEntry& e, u64 bound, bool& late) {
+    const WritesByJob* const w = e.writes_by_job.get();
+    if (!w) return 0;
+    if (bound <= w->base_top) late = true;
+    u64 v = w->base_top;
+    for (const auto& p : w->points) {
+        if (p.version >= bound) break;
+        v = std::max(v, p.version);
+    }
+    return v;
+}
+/// Whether a write at or after `bound` is kept (a later job's: the flag stays set for it).
+bool LaterWrite(const Native::ImageEntry& e, u64 bound) {
+    const WritesByJob* const w = e.writes_by_job.get();
+    return w && !w->points.empty() && w->points.back().version >= bound;
+}
+/// What the texture's copies hold at `key` as of `job` (its own copies included).
+u64 HeldAsOf(const Native::ImageEntry& t, u64 job, u32 key, bool& late) {
+    const HeldByJob* const h = t.held_by_job.get();
+    if (!h) return 0;
+    if (job < h->base_job) late = true;
+    u64 v = 0;
+    for (const auto& [k, b] : h->base) {
+        if (k == key) v = std::max(v, b);
+    }
+    for (const auto& p : h->points) {
+        if (p.key == key && p.job <= job) v = std::max(v, p.version);
+    }
+    return v;
+}
+void NoteHeld(Native::ImageEntry& t, u64 job, u32 key, u64 version) {
+    auto& h = t.held_by_job;
+    if (!h) h = std::make_unique<HeldByJob>();
+    h->points.push_back({job, key, version});
+    if (h->points.size() <= kHeldPoints) return;
+    const HeldByJob::Point old = h->points.front();
+    h->points.erase(h->points.begin());
+    h->base_job = std::max(h->base_job, old.job);
+    const auto it = std::ranges::find_if(h->base, [&](const auto& b) { return b.first == old.key; });
+    if (it == h->base.end()) {
+        h->base.emplace_back(old.key, old.version);
+    } else {
+        it->second = std::max(it->second, old.version);
+    }
+}
+} // namespace
+
+void NativeRenderer::NoteWriteByJob(Native::ImageEntry& written, u64 version, const DrawnRange* range, bool partial) {
+    auto& w = written.writes_by_job;
+    if (!w) w = std::make_unique<WritesByJob>();
+    WritesByJob::Point p{version, 0, 0, 0, 0};
+    if (partial && range) {
+        p = {version, range->mip, range->mips, range->layer, std::max<u16>(range->layers, 1)};
+    }
+    // A reader cuts only between jobs: a job's earlier write of the same part is raised, not kept beside it (a
+    // target drawn hundreds of times a frame keeps one point a job, not 64 of one job).
+    const u64 job = version >> VersionSubBits;
+    for (auto it = w->points.begin(); it != w->points.end(); ++it) {
+        if ((it->version >> VersionSubBits) == job && it->mip == p.mip && it->mips == p.mips && it->layer == p.layer &&
+            it->layers == p.layers) {
+            p.version = std::max(p.version, it->version);
+            w->points.erase(it);
+            break;
+        }
+    }
+    const auto at = std::upper_bound(w->points.begin(), w->points.end(), p.version,
+                                     [](u64 v, const WritesByJob::Point& q) { return v < q.version; });
+    w->points.insert(at, p);
+    if (w->points.size() <= kWritePoints) return;
+    const WritesByJob::Point old = w->points.front(); // the lowest version goes into the base
+    w->points.erase(w->points.begin());
+    w->base_top = std::max(w->base_top, old.version);
+    if (old.mips == 0) {
+        w->base_all = std::max(w->base_all, old.version);
+        for (auto& sub : w->base_subs) sub = std::max(sub, old.version);
+        return;
+    }
+    const u32 mips = MipsOf(written), layers = LayersOf(written);
+    if (w->base_subs.empty()) w->base_subs.assign(size_t(mips) * layers, w->base_all);
+    for (u32 m = old.mip; m < std::min<u32>(u32(old.mip) + old.mips, mips); ++m) {
+        for (u32 l = old.layer; l < std::min<u32>(u32(old.layer) + old.layers, layers); ++l) {
+            auto& sub = w->base_subs[size_t(m) * layers + l];
+            sub = std::max(sub, old.version);
+        }
+    }
 }
 
 void NativeRenderer::CheckAndRefreshSources(Native::ImageEntry& texture) {
@@ -576,13 +737,7 @@ void NativeRenderer::CheckAndRefreshSources(Native::ImageEntry& texture) {
     }
     // Per subresource of the texture, the newest picture drawn for it (several layouts take
     // turns in the same memory), when newer than what the texture holds.
-    struct Pick {
-        Native::ImageEntry* source;
-        Native::SourcePlace place;
-        u64 version;
-        u32 run_layers = 0; ///< FIX-208: layers of a per-layer run (0: as many as fit)
-    };
-    boost::container::small_vector<Pick, 16> picks;
+    SourcePicks picks; // FEAT-SGT-079 (free30): the struct is the renderer's (RecordSourceCopies)
     auto& held = held_versions[&texture];
     // FIX-200: a texture's memory rewritten by a GPU buffer write counts as its own picture then.
     const u64 foreign =
@@ -594,7 +749,7 @@ void NativeRenderer::CheckAndRefreshSources(Native::ImageEntry& texture) {
         if (version <= std::max(held[key], own)) {
             return;
         }
-        const auto same = std::ranges::find_if(picks, [&](const Pick& pick) {
+        const auto same = std::ranges::find_if(picks, [&](const SourcePick& pick) {
             return pick.run_layers == 0 && pick.place.mip == place.mip &&
                    pick.place.layer == place.layer;
         });
@@ -709,6 +864,12 @@ void NativeRenderer::CheckAndRefreshSources(Native::ImageEntry& texture) {
     if (picks.empty()) {
         return;
     }
+    RecordSourceCopies(texture, picks, own, traced, [&](u32 key, u64 version) { held[key] = version; });
+}
+
+void NativeRenderer::RecordSourceCopies(Native::ImageEntry& texture, const SourcePicks& picks, u64 own, bool traced,
+                                        const std::function<void(u32, u64)>& hold) {
+    // FEAT-SGT-079 (free30): CheckAndRefreshSources' copies as they were, apart (RefreshSourcesAsOf records them too).
     Stream& s = Begin();
     for (const auto& pick : picks) {
         ApplyRewrite(*pick.source); // NAT-122
@@ -802,10 +963,10 @@ void NativeRenderer::CheckAndRefreshSources(Native::ImageEntry& texture) {
         }
         if (pick.run_layers != 0) {
             for (u32 i = 0; i < pick.run_layers; ++i) {
-                held[(u32(place.mip) << 16) | (u32(place.layer) + i)] = pick.version; // FIX-208
+                hold((u32(place.mip) << 16) | (u32(place.layer) + i), pick.version); // FIX-208
             }
         } else {
-            held[(u32(place.mip) << 16) | u32(place.layer)] = pick.version;
+            hold((u32(place.mip) << 16) | u32(place.layer), pick.version);
         }
         // DIAG-181 (diagnosis): copies into tiny textures.
         static const bool small_links = Common::DiagEnv("SHADGT_DIAG_SMALL_LINKS") != nullptr;
@@ -838,6 +999,171 @@ void NativeRenderer::CheckAndRefreshSources(Native::ImageEntry& texture) {
 }
 
 
+void NativeRenderer::RefreshSourcesAsOf(Native::ImageEntry& texture, u64 job, bool refused_quiet) {
+    // FEAT-SGT-079 (free30): CheckAndRefreshSources as of the reading job, for either recorder, with or without
+    // `mutex`. The copies are recorded at this job's place in the GPU stream, where a source holds what the jobs
+    // before it drew: the versions read here are those (each write kept by its version, job << 16 | n), and what
+    // the texture holds is what copies of jobs up to this one put in. A later job's draw or copy, recorded first
+    // by the other recorder, no longer counts (the events-menu course map tiles and the race's mirrors: no map, or
+    // another tile's). Only the copies take `mutex` (the site, as before); finding none does not.
+    namespace LT = Native::LockTime;
+    Native::LockTime::Count(LT::g_free_phase.src_asof);
+    MapScope map_pic{map_count, MapSetPic, MapPicSources}; // FEAT-SGT-079 (SHADGT_RECORDER_B_MAP=1): as the old path
+    MapScope map_route{map_count, MapSetRoute, MapDirect};
+    const u64 bound = (job + 1) << VersionSubBits; // this job's own writes so far are below it
+    // The flag: the job first (a reader of an earlier job then finds it clear for a later one), then taken. A
+    // write after the points are read below sets it again (its point is kept before its flag, under its lock).
+    u64 seen = texture.sources_clear_job.load(std::memory_order_acquire);
+    while (seen < job &&
+           !texture.sources_clear_job.compare_exchange_weak(seen, job, std::memory_order_acq_rel)) {
+    }
+    if (texture.sources_dirty.exchange(false, std::memory_order_acq_rel)) {
+        Native::NoteState(&texture, Native::StateSources); // FEAT-SGT-079 (views2): the flag taken
+    }
+    static thread_local std::vector<Native::SourceLink> links;
+    {
+        std::scoped_lock lock{texture.sources_mutex};
+        if (texture.sources.empty()) {
+            return;
+        }
+        links.assign(texture.sources.begin(), texture.sources.end());
+    }
+    bool late = false, later = false;
+    // FIX-200's foreign clock is live: a later job's is left out (its own as-of book is not kept).
+    const u64 foreign_live = texture.from_cpu ? texture.foreign_clock.load(std::memory_order_relaxed) : u64{0};
+    const u64 foreign = foreign_live < bound ? foreign_live : 0;
+    const auto own_whole = [&] {
+        std::scoped_lock lock{texture.sources_mutex};
+        return std::max(AsOfWhole(texture, bound, late), foreign);
+    };
+    const auto holds_at = [&](u32 mip, u32 layer) { // what the texture holds there: copies and its own picture
+        std::scoped_lock lock{texture.sources_mutex};
+        return std::max({HeldAsOf(texture, job, (mip << 16) | layer, late), AsOfSub(texture, bound, mip, layer, late),
+                         foreign});
+    };
+    SourcePicks picks;
+    const auto pick_whole = [&](Native::ImageEntry* source, const Native::SourcePlace& place, u64 version) {
+        u64 holds;
+        {
+            std::scoped_lock lock{texture.sources_mutex};
+            holds = HeldAsOf(texture, job, (u32(place.mip) << 16) | u32(place.layer), late);
+        }
+        if (version <= std::max(holds, own_whole())) {
+            return;
+        }
+        const auto same = std::ranges::find_if(picks, [&](const SourcePick& pick) {
+            return pick.run_layers == 0 && pick.place.mip == place.mip && pick.place.layer == place.layer;
+        });
+        if (same == picks.end()) {
+            picks.push_back({source, place, version});
+        } else if (version > same->version) {
+            *same = {source, place, version};
+        }
+    };
+    // FIX-208 per layer, as CheckAndRefreshSources: the newest picture any source drew there before this job.
+    struct LayerPick {
+        u32 key;
+        Native::ImageEntry* source;
+        Native::SourcePlace place;
+        u32 offset;
+        u64 version;
+    };
+    boost::container::small_vector<LayerPick, 64> best;
+    std::array<u64, 64> versions{};
+    // Without `mutex` here: no picture's image is read (another recorder may release one under `mutex`; KEEPS keeps
+    // the shells), only its books and its info. The picks are checked again under `mutex` below.
+    for (const auto& [source, place] : links) {
+        if (source->keep_state.load(std::memory_order_acquire) != 0 || source->reused.load(std::memory_order_relaxed)) {
+            continue; // FIX-157: a reused one is stale (a kept one is out of the registry)
+        }
+        const u32 src_layers = LayersOf(*source);
+        const u32 dst_layers = LayersOf(texture);
+        const u32 count = std::max<u32>(
+            1u, std::min<u32>(src_layers - std::min<u32>(u32(place.src_layer), src_layers),
+                              dst_layers - std::min<u32>(u32(place.layer), dst_layers)));
+        const bool whole_only = count > 64 || src_layers > 64 || dst_layers > 64;
+        u64 whole;
+        {
+            std::scoped_lock lock{source->sources_mutex}; // the source's versions, read apart from the texture's
+            whole = AsOfWhole(*source, bound, late);
+            later = later || LaterWrite(*source, bound);
+            for (u32 offset = 0; !whole_only && whole != 0 && offset < count; ++offset) {
+                versions[offset] = AsOfSub(*source, bound, u32(place.src_mip), u32(place.src_layer) + offset, late);
+            }
+        }
+        if (whole == 0) {
+            continue; // never drawn before this job
+        }
+        if (whole_only) {
+            pick_whole(source, place, whole); // big arrays: one version for all, as before
+            continue;
+        }
+        for (u32 offset = 0; offset < count; ++offset) {
+            const u64 version = versions[offset];
+            if (version == 0) {
+                continue; // never drawn there
+            }
+            const u32 layer = u32(place.layer) + offset;
+            const u32 key = (u32(place.mip) << 16) | layer;
+            if (version <= holds_at(u32(place.mip), layer)) {
+                continue;
+            }
+            const auto same = std::ranges::find_if(best, [&](const LayerPick& pick) { return pick.key == key; });
+            if (same == best.end()) {
+                best.push_back({key, source, place, offset, version});
+            } else if (version > same->version) {
+                *same = {key, source, place, offset, version};
+            }
+        }
+    }
+    std::ranges::sort(best, [](const LayerPick& a, const LayerPick& b) {
+        return std::tie(a.source, a.place.mip, a.place.src_mip, a.place.layer, a.offset) <
+               std::tie(b.source, b.place.mip, b.place.src_mip, b.place.layer, b.offset);
+    });
+    for (size_t i = 0; i < best.size();) {
+        size_t j = i + 1;
+        while (j < best.size() && best[j].source == best[i].source && best[j].place.mip == best[i].place.mip &&
+               best[j].place.src_mip == best[i].place.src_mip && best[j].place.layer == best[i].place.layer &&
+               best[j].place.src_layer == best[i].place.src_layer && best[j].offset == best[j - 1].offset + 1 &&
+               best[j].version == best[i].version) {
+            ++j;
+        }
+        Native::SourcePlace place = best[i].place;
+        place.layer += s32(best[i].offset);
+        place.src_layer += s32(best[i].offset);
+        picks.push_back({best[i].source, place, best[i].version, u32(j - i)});
+        i = j;
+    }
+    if (later) { // a later job drew a source: its own reader copies it, so the flag stays set for it
+        texture.sources_dirty.store(true, std::memory_order_release);
+        Native::LockTime::Count(LT::g_free_phase.src_later);
+    }
+    if (late) Native::LockTime::Count(LT::g_free_phase.src_late);
+    if (picks.empty()) {
+        Native::LockTime::Count(LT::g_free_phase.src_asof_none);
+        return;
+    }
+    Native::LockTime::Count(LT::g_free_phase.src_asof_copies);
+    if (refused_quiet) Native::LockTime::Count(LT::g_free_phase.src_differs); // skipped before free30
+    Native::OrderedTiming::Scope ordered_timing{Native::OrderedTiming::RefreshSources}; // DIAG-SGT-023; `mutex` here
+    LT::FreeTake(LT::FreeRareWork); // should the site not take it (it does today): the copies are `mutex`'s
+    // Under `mutex` now: a picture released meanwhile is left out (the copies read the images).
+    if (!texture.image) return;
+    picks.erase(std::remove_if(picks.begin(), picks.end(),
+                               [](const SourcePick& pick) {
+                                   return !pick.source->image || pick.source->reused.load(std::memory_order_relaxed);
+                               }),
+                picks.end());
+    if (picks.empty()) return;
+    GateNote(GateSite::Sources); // FEAT-SGT-079
+    const u64 own = own_whole();
+    boost::container::small_vector<std::pair<u32, u64>, 16> held;
+    RecordSourceCopies(texture, picks, own, Rasterizer::Traced(texture.info.guest_address, texture.info.guest_size),
+                       [&](u32 key, u64 version) { held.emplace_back(key, version); });
+    std::scoped_lock lock{texture.sources_mutex};
+    for (const auto& [key, version] : held) NoteHeld(texture, job, key, version);
+}
+
 void NativeRenderer::SyncDepthTwin(Native::ImageEntry& entry) {
     // FIX-212: on the PS4 a depth buffer and a colour picture of its layout at its address are
     // the same memory. GT7 double-buffers its 5120x5120 static shadow map (D16 at 0x2900000000
@@ -858,6 +1184,7 @@ void NativeRenderer::SyncDepthTwin(Native::ImageEntry& entry) {
         !entry.possible_depth_twin.load(std::memory_order_acquire)) {
         return;
     }
+    Native::LockTime::FreeTake(Native::LockTime::FreeRareWork); // FEAT-SGT-079 (free7): a twin's sync is not audited free
     // PERF-SGT-062: queued before the version check: a rewrite queued before it may change
     // either picture's version. The commit runs the whole check in order.
     if (QueueCommit(CommitKind::SyncDepthTwin, &entry)) {
@@ -999,6 +1326,8 @@ void NativeRenderer::SyncPartFromWholes(Native::ImageEntry& part, const DrawnRan
                                        std::max<u32>(whole->image->Desc().mips, 1u))) {
             continue;
         }
+        // FEAT-SGT-079 (free21): held_versions and the copies below are `mutex`'s: a draw without it takes it.
+        Native::LockTime::FreeTakeAt(Native::LockTime::PointPartSync);
         RefreshSources(*whole); // its other parts' newer pictures first
         auto& held = held_versions[whole];
         const u32 part_layers = std::min<u32>(std::max<u32>(part.info.resources.layers, 1),

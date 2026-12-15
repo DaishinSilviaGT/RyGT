@@ -41,6 +41,7 @@
 #include "ryty_gpu/native/kept_set_users.h"
 #include "ryty_gpu/native/recorder_binder.h"
 #include "ryty_gpu/native/ordered_timing.h"
+#include "ryty_gpu/native/descriptor_dead_handles.h" // FEAT-SGT-079 (free14)
 #include <vector>
 
 #include <boost/container/static_vector.hpp>
@@ -82,6 +83,9 @@ struct fmt::formatter<Native::RelaxedField<T>> : fmt::formatter<T> {
 
 namespace AmdGpu {
 union Regs;
+/// FEAT-SGT-079 (free17): DrawPipe::BookOwners, for the mark book's per-owner arrays here (checked
+/// against it where draw_pipe.h is included).
+inline constexpr unsigned MarkBookOwners = 2;
 }
 
 namespace Shader {
@@ -241,6 +245,9 @@ public:
     static bool RingOn();
     /// PERF-GT7-008 (B): on the recorder when it runs out of work, the next list is begun.
     void BeginAhead();
+    /// FEAT-SGT-079 (free4): on the first owner's thread when asked (DrawPipe::AskFirstOwner): opens
+    /// the run a second owner's list waits for.
+    void FreeFirstCall();
     void NoteFenceNumber(bool submits); ///< FEAT-SGT-079 (count only)
     /// OPT-012: on the command thread, whether a job thread prepared the draw at the packet
     /// (with its stages): then the command thread doesn't select its pipeline.
@@ -383,6 +390,12 @@ private:
         /// FEAT-SGT-079 (SHADGT_RECORDER_B_NUMBERS): the numbers of the first and the last job
         /// that recorded into this list (0: begun outside a job).
         u64 job_first = 0, job_last = 0;
+        /// FEAT-SGT-079 (free17): the list's key in the mark book (0: none), the lowest job of each owner
+        /// it holds, and a job stamped before the list was begun (entered once it is).
+        u64 book_key = 0;
+        std::array<u64, AmdGpu::MarkBookOwners> book_low{};
+        u64 book_pending_job = 0;
+        u32 book_pending_owner = 0;
         u64 chunk_first = 0, chunk_last = 0; ///< those jobs' chunk numbers
         /// FEAT-SGT-079 (SHADGT_RECORDER_B_MAP=1): what this list was already counted for (bits
         /// of MapListCheck).
@@ -526,10 +539,41 @@ private:
         bool clear_pending = false;    ///< the next HUD draw clears both pictures first
         u64 race_frame = ~u64{0};      ///< the frame its HUD showed a race's maps
         u32 scale = 1;                 ///< DLSS-GT7-001: the pictures' size over the display's
+        u32 id = 0;        ///< FEAT-SGT-079 (free15): the layer's number in its sequencer clear keys
+        u32 scene_gen = 0; ///< free15: scenes drawn again over it (each starts a new clear)
+        u64 scene_frame = ~u64{0}; ///< FEAT-SGT-079 (free18): the frame (by job) its scene role was taken in
+        u64 scene_job = 0;         ///< free18: by that job
+        u64 hud_role_frame = ~u64{0}; ///< free18: the last frame (by job) a HUD-role draw came in
     };
+    /// FEAT-SGT-079 (free18, SHADGT_RECORDER_B_COMPOSE_HERE=1 off): the scene/HUD role of a draw into a
+    /// display decided by its job (the frame and the first draw into its target in that frame, noted
+    /// by the game-command thread as it queued the job), not by which recorder came first. On at a
+    /// configured FREE of 2 or 3.
+    static bool ComposeByJob();
+    /// free18: [0] roles decided by job, [1] of them the arrival order would have given otherwise, [2]
+    /// frames whose HUD-role draws saw no scene draw reach the layer (the scene draw skipped, or the
+    /// first draw by job not a display draw here), [3] scene draws that arrived after HUD draws of
+    /// their frame (the layer's frame setup late).
+    std::array<std::atomic<u64>, 4> compose_counts{};
+    u32 hud_layer_ids = 0; ///< free15 (under `mutex`, as hud_layers)
+    /// FEAT-SGT-079 (free15): a HUD picture's clear key for the sequencer (bit 63: not a guest
+    /// address): picture (layer * 2 + white), frame and scene-again generation.
+    static u64 HudClearKey(u64 picture, u64 frame, u32 gen) {
+        return u64{1} << 63 | (picture & 0x7fffff) << 40 | u64(gen & 0xff) << 32 | (frame & 0xffffffff);
+    }
     /// GT7-UW: small pictures drawn with a depth buffer, and the frame (a race HUD's track
     /// and course maps are drawn so every frame; menus' HUDs take none).
     std::unordered_map<VAddr, u64> hud_depth_drawn; ///< by address
+    /// FEAT-SGT-079 (free23): hud_depth_drawn's own lock (a leaf: nothing is taken under it), at
+    /// its three users (the HUD-map draw, the race-HUD note, the resolve). Groundwork: all of them
+    /// still hold `mutex` too (the display family's take), so a later slice can drop that take.
+    std::mutex hud_depth_mutex;
+    /// FEAT-SGT-079 (free26): ImageEntry::written_by_job's lock (by the entry's address), and its two users: a
+    /// multi-sample depth's write noted with its job, and the positions read as of a job (the latest write by an
+    /// earlier job; none kept: written_locations).
+    std::array<std::mutex, 8> locations_mutex;
+    void NoteWrittenLocations(const Native::ImageEntry& entry, const SampleLocations::Pattern& pattern, u64 job);
+    SampleLocations::Pattern WrittenLocationsAsOf(const Native::ImageEntry& entry, u64 job);
     std::unordered_map<VAddr, HudLayer> hud_layers;
     static bool HudSplitOn();
 
@@ -634,6 +678,8 @@ private:
     std::shared_ptr<TemporalScratchImage> MakeHudPicture(const Native::ImageEntry& like, vk::Extent2D size);
     vk::ImageView View(const Native::ImageEntry& entry, const VideoCore::ImageViewInfo& info,
                        ViewUse use);
+    /// FEAT-SGT-079 (free25): whether View would find the view made already (no view made).
+    bool HasView(const Native::ImageEntry& entry, const VideoCore::ImageViewInfo& info, ViewUse use);
     /// explicit_lod (FIX-GT7-182): the shader reads this S# at a level it chose, which must not
     /// get the DLSS texture bias (DLSS-GT7-002).
     vk::Sampler SamplerFor(const AmdGpu::Sampler& sharp, AmdGpu::BorderColorBuffer border,
@@ -643,7 +689,13 @@ private:
     vk::Sampler MakeSampler(const AmdGpu::Sampler& sharp, AmdGpu::BorderColorBuffer border,
                             bool is_depth, float resolution_bias);
 
-    void AcquireList(Stream& s);
+    /// free_begin (FEAT-SGT-079, free27): a draw without `mutex` begins it; it takes `mutex` (counted) before
+    /// anything but its own context's own ring's list. Returns whether it is still without it.
+    bool AcquireList(Stream& s, bool free_begin = false);
+    /// FEAT-SGT-079 (free27): a list begun without `mutex`: takes it for `reason` (counted).
+    static void FreeBeginTake(u32 reason);
+    /// FEAT-SGT-079 (free27): the opening full barrier of a list begun without `mutex`.
+    void OpeningBarrierFree(Stream& s);
     bool RingEnabled();
     void ApplyRingPriority(bool enabled);
     CmdBuf CmdOf(Native::Rhi::CommandList& list) const;
@@ -789,6 +841,7 @@ private:
         VAddr begin = 0;
         VAddr end = 0;
         std::unique_ptr<Native::Rhi::Buffer> buffer;
+        u64 made_job = 0; ///< FEAT-SGT-079 (free20): the job that made it (0: none known), for the vertex check
         std::vector<VAddr> dirty_pages; ///< written by the CPU since the last use
         DirtyFlag dirty_any; ///< FEAT-SGT-079: !dirty_pages.empty(), read with no lock
         /// FIX-194: pages the CPU wrote, with the frame of the last write, whose bytes in
@@ -834,7 +887,9 @@ private:
     std::vector<VAddr> region_ends;
     std::vector<Region*> region_ptrs;
     void RebuildRegionIndex();
-    u64 regions_taken_in{}; ///< recorder: incremented whenever region storage is replaced
+    /// recorder: incremented whenever region storage is replaced. FEAT-SGT-079 (free8): atomic (a
+    /// draw without `mutex` reads it in BindStagesStable; written under `mutex` and the map lock).
+    std::atomic<u64> regions_taken_in{};
     /// FEAT-SGT-079 (S14): regions_taken_in as this recorder's view counts it (in a job at
     /// SHADGT_RECORDER_B_DOWNSTREAM=14); regions_taken_in elsewhere. Equal in turn.
     u64 TakenInNow() const {
@@ -1153,6 +1208,7 @@ private:
         /// FEAT-SGT-079 (KEEPS): as ImageEntry::keep_state (0 in the map, 1 kept, 2 released);
         /// read and written through std::atomic_ref.
         u8 keep_state = 0;
+        u64 dropped_job = 0; ///< FEAT-SGT-079 (free19): the job that took it out (MirrorErase; 0 none)
     };
     static constexpr u64 MirrorGranule = u64{64} * 1024; ///< FIX-176
     VAddr mirror_verify_cursor = 0;            ///< FIX-176
@@ -1173,6 +1229,46 @@ private:
     std::vector<MirrorCheck> mirror_checks;
     u64 mirror_check_counter = 0;
     void CheckMirrorBind(Mirror& mirror, VAddr base, u64 size);
+    /// FEAT-SGT-079 (free19, SHADGT_RECORDER_B_VERTEX_CHECK=<n>, 1 in n draws, default 512 at a configured
+    /// FREE of 2 or 3, 0 off): a draw's first vertex stream as the GPU reads it at the draw's place in its
+    /// list (copied out there, after a full barrier) against guest memory as the recorder saw it when it
+    /// recorded the draw. A difference: the bound buffer did not hold the job's bytes.
+    struct VertexCheckEntry {
+        std::unique_ptr<Native::Rhi::Buffer> buffer; ///< the bytes, then a done word
+        std::vector<u8> snapshot;                    ///< guest memory at record time
+        u64 bytes = 0;
+        VAddr base = 0;
+        u64 job = 0, frame = 0, program = 0;
+        const char* path = nullptr;
+        u32 bound = 0, stride = 0, stream = 0;
+        int owner = -1;
+        bool free_draw = false;
+        std::chrono::steady_clock::time_point at{};
+        /// FEAT-SGT-079 (free20): a region-bound read: the region (as the draw found it), whether the buffer
+        /// and offset bound are that region's, and per page of the read whether guest memory is its reference
+        /// (1: a page the CPU wrote since the region was made and no GPU work wrote since its copy; 2: of
+        /// those, one GPU work wrote since its copy; 0: unknown, no CPU write recorded: GPU-written bytes or
+        /// bytes a make or fill should have put there, which this check cannot tell apart).
+        VAddr region_begin = 0, region_end = 0;
+        u64 region_made_job = 0;
+        bool region_found = false, region_bound_same = false;
+        u32 region_dirty_now = 0; ///< pages of the read still dirty (not copied) at record time
+        std::array<u8, 2> page_ref{};
+    };
+    std::mutex vertex_check_mutex;
+    std::vector<VertexCheckEntry> vertex_checks;
+    /// [0] checked, [1] differed, [2] of them guest memory changed since record, [3] never replayed
+    /// (dropped after 30 s), [4] taken (copies recorded), [5] differed in a draw recorded without mutex.
+    /// free20: [6] differed on bytes whose reference is guest memory (must be 0), [7] differed only on
+    /// region pages that may hold GPU-written bytes (not a fault: guest memory is not their reference),
+    /// [8] index reads checked, [9] index reads that differed on reference bytes (must be 0),
+    /// [10] region reads whose bound buffer or offset is not the region's found again (must be 0).
+    /// [7] is only the pages GPU work wrote after a CPU copy; [11] differed on pages of unknown reference.
+    static inline std::array<std::atomic<u64>, 14> vertex_check_counts{}; // free22: [12] whole, [13] pattern
+    static u32 VertexCheckEvery();
+    struct VertexIndexState; // defined below
+    void CheckVertexBytes(const GraphicsPipeline& pipeline, const VertexIndexState& v);
+    void PollVertexChecks();
     /// FIX-181 (diagnosis): how far a draw reads past its vertex V#s and their mirrors.
     void CheckVertexReach(const GraphicsPipeline& pipeline, const AmdGpu::Regs& regs,
                           bool is_indexed, u32 index_offset);
@@ -1191,11 +1287,24 @@ private:
     void RebuildMirrorIndex();
     u64 mirror_bytes = 0;
     /// FEAT-SGT-079: a leaf lock (nothing else is locked while it is held) that counts how
-    /// often it was taken and how often it was found held.
+    /// often it was taken and how often it was found held. FEAT-SGT-079 (free30): counted only for the
+    /// line that reads the counts (SHADGT_RECORDER_B_LOCKS=1) or LOCKTIME=1: otherwise two shared atomics a take.
+    static bool LeafCounts() {
+        static const bool on = [] {
+            const char* locks = std::getenv("SHADGT_RECORDER_B_LOCKS");
+            const char* timed = std::getenv("SHADGT_RECORDER_B_LOCKTIME");
+            return (locks && locks[0] == '1') || (timed && timed[0] == '1');
+        }();
+        return on;
+    }
     struct CountedMutex {
         std::mutex m;
         std::atomic<u64> taken{0}, contended{0};
         void lock() {
+            if (!LeafCounts()) {
+                m.lock();
+                return;
+            }
             if (!m.try_lock()) {
                 contended.fetch_add(1, std::memory_order_relaxed);
                 m.lock();
@@ -1212,13 +1321,30 @@ private:
     /// other recorder is not in a work, and that one parks at its next work's start until the
     /// change is done. So no memo's generation compare and the read after it can straddle a free.
     /// While the two record in turn the other is never in a work: nothing waits.
-    std::array<std::atomic<u32>, 2> turn_in_work{};
-    std::array<std::atomic<u32>, 2> turn_stop_from{};
-    /// FEAT-SGT-079: who holds the stop (0 none, 1 recorder 0, 2 recorder 1); one compare-and-
+    /// FEAT-SGT-079 (free9): N-shaped: every flag is kept per recorder (StopIndex), and the asker
+    /// waits until every other recorder is at rest; a work parks while any other recorder asks.
+    static constexpr u32 kStopRecorders = 8;
+    static u32 StopIndex();
+    std::array<std::atomic<u32>, kStopRecorders> turn_in_work{};
+    std::array<std::atomic<u32>, kStopRecorders> turn_stop_from{};
+    /// FEAT-SGT-079: who holds the stop (0 none, else its recorder index + 1); one compare-and-
     /// swap from 0 decides. One that finds the other holding it gives "go" (turn_yielded), waits
     /// for the clear and asks again; the holder takes a recorder that gave "go" as at rest.
     std::atomic<u32> stop_holder{0};
-    std::array<std::atomic<u32>, 2> turn_yielded{};
+    std::array<std::atomic<u32>, kStopRecorders> turn_yielded{};
+    /// FEAT-SGT-079 (free8): a draw of this recorder without `mutex` waits for it (FreeEscalate);
+    /// the holder (an asker holds `mutex`) takes it as at rest: it touches nothing until the asker
+    /// lets `mutex` go. free7 waited the full 2 s for it there (the level-3 lock-up).
+    std::array<std::atomic<u32>, kStopRecorders> turn_free_waiting{};
+    std::atomic<u64> stop_free_waits{0}; ///< free8: stops that found the other waiting for `mutex`
+    std::atomic<u64> phase_stop_gave_up{0}; ///< free8: stop_gave_up for the FREE_ALT phase line
+    std::atomic<u64> free_rebinds{0}; ///< free8: draws bound again under `mutex` (a map change meanwhile)
+    std::atomic<u64> free_rebind_targets{0}; ///< free11: of them, those whose targets changed
+    std::atomic<u64> free_rebind_late{0};    ///< free12: targets changed after the draw's decisions
+    std::atomic<u64> free_rebind_special{0}; ///< free12: of them, a display or HUD-map draw's
+    /// free8: by recorder, stops granted while its draw waited for `mutex` (the map may have changed
+    /// under that draw: it binds again once it holds `mutex`). free9: per recorder (StopIndex).
+    std::array<std::atomic<u64>, kStopRecorders> turn_passed_over{};
     std::atomic<u64> stop_requests{0}, stop_waits{0}, stop_collisions{0}, stop_gave_up{0},
         stop_parks{0}, stop_yields{0};
     std::atomic<u64> stop_sort_skipped{0}; ///< write sorts past the early return that did not ask
@@ -1433,6 +1559,7 @@ private:
     static inline std::atomic<bool> g_v1_generations{false};
     static u64 V1GenRead(const std::atomic<u64>& value, u8 which);
     static void V1GenBump(std::atomic<u64>& value, u8 which, u64 n = 1);
+    static void V1GenBumpNoJob(std::atomic<u64>& value, u8 which); ///< FEAT-SGT-079 (free14)
     void V1GenStart();
     /// FEAT-SGT-079 (S16, views2): a texture memo hit on a recorder in a job, classified by what
     /// would make the job hard in the free-jobs build (counted only; nothing changes).
@@ -1530,6 +1657,12 @@ private:
         if (Native::g_stamp_record.load(std::memory_order_relaxed)) [[unlikely]] {
             if (StampRecordMirror(mirror, frame)) return;
         }
+        // FEAT-SGT-079 (free7): a relaxed atomic store of the frame (both recorders store the same
+        // frame; its readers take the larger stamp): no `mutex` needed for it in a free draw.
+        if (Native::LockTime::FreeLock::Unlocked()) [[unlikely]] {
+            std::atomic_ref<u64>{mirror.used_frame}.store(frame, std::memory_order_relaxed);
+            return;
+        }
         Native::LockTime::NoteFreeRead(Native::LockTime::FreeMirrorStamp); // FEAT-SGT-079 (free2): stored in place
         mirror.used_frame = frame;
     }
@@ -1564,6 +1697,7 @@ private:
     /// Erases a mirror (under buffer_map_mutex, as before), or with KEEPS takes its node out and
     /// keeps it. Returns the next mirror.
     std::map<VAddr, Mirror>::iterator MirrorErase(std::map<VAddr, Mirror>::iterator it);
+    static bool KeepMirrorShells(); ///< FEAT-SGT-079 (free19): mirror shells kept for the run
     /// EvictImages: the pictures its Evict calls took out and the views on_evict took from them;
     /// `pooled` of them gave their image to the recycle pool (not kept), `bypassed` went as
     /// before (memory pressure).
@@ -1582,6 +1716,7 @@ private:
     /// A hit reading a picture or mirror: counted when it was kept (1) or released (2).
     static void KeepTouch(const Native::ImageEntry& entry);
     static void KeepTouchMirror(const Mirror& mirror);
+    static void KeepReleasedBind(); ///< FEAT-SGT-079 (free9): a bind met a released mirror
     struct KeepFlush {
         NativeRenderer& n;
         ~KeepFlush() {
@@ -1634,10 +1769,9 @@ private:
     bool fsr_wide_drawn = false;
     vk::Extent2D fsr_game_extent{};
     /// WIDE-005: this draw is race HUD drawn in pieces; the 16:9 HUD rectangle in the proxy.
-    bool hud_spread = false;
-    bool menu_ui = false; // WIDE-019 (diagnosis): a menu UI draw, outside races
-    vk::Rect2D hud_rect{};
-    vk::Image hud_image{};      // WIDE-022: the proxy a menu draw goes into (null: the UI layer)
+    /// WIDE-019 (diagnosis): a menu UI draw, outside races. WIDE-022: the proxy a menu draw goes
+    /// into (null: the UI layer). FEAT-SGT-079 (free13): kept per context (Ctx().hud_spread,
+    /// menu_ui, hud_rect, hud_image).
     vk::Extent2D hud_size{};
     void SeedWideUi(const Native::ImageEntry& target, bool full);
 
@@ -1744,6 +1878,18 @@ private:
         u64 index_offset = 0;
         vk::IndexType index_type = vk::IndexType::eUint32;
         u32 index_count = 0;
+        /// FEAT-SGT-079 (free14): how the vertex streams and the index buffer were found (static
+        /// labels, for the handle check's DEAD line; null: not noted).
+        const char* vertex_path = nullptr;
+        const char* index_path = nullptr;
+        /// FEAT-SGT-079 (free19): the stream the vertex check reads (its guest base, how it was bound:
+        /// Bound, or 3 the near mirror; 0xff: none).
+        VAddr check_base = 0;
+        u32 check_bound = 0;
+        u32 check_index = 0xff;
+        VAddr check_index_base = 0; ///< FEAT-SGT-079 (free20): the index read (GuestBuffer's), for the check
+        u64 check_index_bytes = 0;
+        u32 check_index_bound = 0;
     };
     /// PERF-GT7-060: a FIX-227 draw's reader pass, recorded after its run's barrier: what it
     /// binds and draws.
@@ -1871,7 +2017,8 @@ private:
     };
     std::string probe_bound;
     std::vector<DrawProbe> draw_probes;
-    const Native::ImageEntry* probe_sampled = nullptr; ///< DIAG-169's match for this draw
+    /// DIAG-169's match for this draw. FEAT-SGT-079 (free21): per recorder thread (set and taken by its draw).
+    static inline thread_local const Native::ImageEntry* probe_sampled = nullptr;
     u32 probe_draw = 0;
     u64 probe_frame = 0;
     void ProbeDraw(const Targets& targets, const AmdGpu::Regs& regs);
@@ -2025,7 +2172,9 @@ private:
     /// PERF-GT7-044: pictures waiting for the frame's end go back before work over their memory.
     void WritebacksBefore(VAddr address, u64 size);
     void WritebacksBefore(DrawBindings& b);
-    bool writebacks_due = false; ///< some of them wait for the next global barrier
+    /// some of them wait for the next global barrier. FEAT-SGT-079 (free19): a relaxed atomic (every draw's
+    /// NeedsBarrierFor reads it, also in a draw recording without `mutex`; its writers hold `mutex`).
+    Native::RelaxedField<bool> writebacks_due{false};
     std::vector<const Native::ImageEntry*> dump_entries; // NAT-116
     /// NAT-123: GPU-written images the dumped frame sampled, by texture key.
     std::vector<std::pair<std::string, const Native::ImageEntry*>> dump_textures;
@@ -2066,6 +2215,24 @@ private:
     /// NAT-104: copies the newer pictures of the render targets a texture is made of into it.
     void RefreshSources(Native::ImageEntry& texture);
     void CheckAndRefreshSources(Native::ImageEntry& texture);
+    /// FEAT-SGT-079 (free30): a source copy picked (the newest picture drawn for a subresource of the texture).
+    struct SourcePick {
+        Native::ImageEntry* source;
+        Native::SourcePlace place;
+        u64 version;
+        u32 run_layers = 0; ///< FIX-208: layers of a per-layer run (0: as many as fit)
+    };
+    using SourcePicks = boost::container::small_vector<SourcePick, 16>;
+    /// The picks' copies recorded (`hold`: the version each subresource holds now, by mip << 16 | layer).
+    void RecordSourceCopies(Native::ImageEntry& texture, const SourcePicks& picks, u64 own, bool traced,
+                            const std::function<void(u32, u64)>& hold);
+    /// FEAT-SGT-079 (free30): the job a texture's sources are looked at as of (0: as before: free30 off, versions
+    /// not from job numbers, FIX-208 off or FIX-207 on, or no job here).
+    u64 SourcesAsOfJob() const;
+    /// FEAT-SGT-079 (free30): RefreshSources as of `job` (`refused_quiet`: the flag was clear for a later job).
+    void RefreshSourcesAsOf(Native::ImageEntry& texture, u64 job, bool refused_quiet);
+    /// FEAT-SGT-079 (free30): a write's point kept for readers by job (sources_mutex held).
+    static void NoteWriteByJob(Native::ImageEntry& written, u64 version, const DrawnRange* range, bool partial);
     /// FIX-212: a depth target and a colour target of its layout at its address (D16/R16,
     /// D32/R32) are one picture: the other's newer one is copied in before either is used
     /// (SHADGT_NATIVE_DEPTH_TWINS=0 off).
@@ -2261,8 +2428,9 @@ private:
     /// `since` (SHADGT_PREPARED_MIRROR_EXACT=1: a mirror only when the draw holds it).
     bool PreparedBuffersUntouched(const PreparedDraw& p, u64 since) const;
     /// OPT-010: regions and mirrors are added and removed under it (exclusive); job threads
-    /// look regions up under it (shared).
-    std::shared_mutex buffer_map_mutex;
+    /// look regions up under it (shared). FEAT-SGT-079 (free7): a leaf that counts its holds and
+    /// takes `mutex` first when taken exclusively by a draw without it (LockTime::LeafSharedMutex).
+    Native::LockTime::LeafSharedMutex buffer_map_mutex;
     struct PreparedShard {
         std::mutex mutex;
         /// PERF-SGT-034: a flat map (the node map's find and erase were about 2.5% of the GT7
@@ -2456,6 +2624,13 @@ private:
         bool widen_flat = false;
         bool widen_3d = false;
         bool display_draw_now = false;
+        /// FEAT-SGT-079 (free13): WIDE-005/019/022's per-draw results, set by the draw's target
+        /// resolve and read later in the same draw: one recorder's resolve no longer overwrites
+        /// the other's between its resolve and its use (they were renderer members).
+        bool hud_spread = false;
+        bool menu_ui = false;
+        vk::Rect2D hud_rect{};
+        vk::Image hud_image{};
         u64 history_program = 0;
         std::vector<std::pair<VAddr, u64>> probe_buffers;
         std::string probe_bound_hashes;
@@ -2470,6 +2645,9 @@ private:
         /// FEAT-SGT-079 (SHADGT_RECORDER_B_GATE2=2): the pictures this context's own jobs queued
         /// to go back to guest memory, flushed into its own lists only.
         std::vector<Native::ImageEntry*> writebacks;
+        /// FEAT-SGT-079 (free27): `writebacks` may hold some (set at every push, cleared where a flush
+        /// leaves it empty; its writers hold `mutex`), read by a list begun without `mutex`.
+        Native::RelaxedField<bool> wb_own_hint{false};
         /// FEAT-SGT-079 (SHADGT_RECORDER_B_DOWNSTREAM=1): this context's CPU write-backs, taken
         /// at its own lists' ends (under cpu_writeback_mutex).
         std::vector<CpuWritebackBatch> cpu_writebacks;
@@ -2660,15 +2838,69 @@ private:
         u64 start = 0, end = 0;
         const vk::CommandBuffer* list = nullptr;
         u64 first = 0, last = 0, guess = 0;
+        u64 book_key = 0; ///< FEAT-SGT-079 (free17): the held list's mark-book entry
+        std::array<u64, AmdGpu::MarkBookOwners> book_low{};
         u64 seen = 0;                ///< hand-over lists that could have been held
         u64 published = 0, early = 0; ///< held lists published late, and by a closing path
     } late_list;
     static u32 LatePublishEvery();
     /// Under order_mutex: pushes a list onto its context's queue for the command thread.
     void PushMerged(u32 context, CommandRing* own, u64 start, u64 end, const vk::CommandBuffer* list,
-                    u64 first, u64 last, u64 guess);
+                    u64 first, u64 last, u64 guess, bool hud = false);
     /// Under order_mutex: publishes the held list, if any (closing: counted as early).
     void PublishLateLocked(bool closing);
+    /// FEAT-SGT-079 (free13): whether an owner has a list open besides `except` (its main list or
+    /// a HUD list): its mark must not move past jobs whose commands wait in one.
+    /// SHADGT_RECORDER_B_MARK_HUD=0: the main list only, and only where `main_counts` (as free12).
+    bool OwnerHasOtherListOpen(u32 context, const Stream* except, bool main_counts = true);
+    /// FEAT-SGT-079 (free15, SHADGT_RECORDER_B_MARK_FLOOR; on at a configured FREE of 2 or 3, =0
+    /// off: free14's rule). The owner's mark from the lists it really has open: none, its jobs done;
+    /// some, its jobs before the lowest job any of them holds (never lower than the mark already
+    /// published). Called where a list of the owner is published and again where one is let go, so
+    /// a mark is never left standing for a list that is closed.
+    void RefreshOwnerMark(u32 context, const Stream* except, bool main_counts = true);
+    static bool MarkFloorOn();
+    /// FEAT-SGT-079 (free17): the mark book's entries for stream s (BookHold), the list begun, and
+    /// its release at publish with the check of the mark it held (a mark past a job the list still
+    /// held lied: counted, must be 0).
+    void BookStamp(Stream& s, u32 owner, u64 job);
+    void BookListBegun(Stream& s);
+    static bool BookKept();
+    /// FEAT-SGT-079 (free18): a storage buffer or image bound null (bindings): [0] buffers a stage writes,
+    /// [1] buffers it only reads, [2] storage images (written), [3] written buffers and [4] images of
+    /// them bound in a draw's stretch without `mutex`; null storage images by why (bind_null's reason).
+    /// The first 8 written ones of each kind logged (a write to nothing).
+    void NoteNullStorage(bool image, u32 why, u64 program, u32 stage, u32 binding, u64 address, u64 size);
+    std::array<std::atomic<u64>, 5> null_storage_split{};
+    std::array<std::atomic<u64>, 9> null_image_why{}; ///< [8]: a picture found with no storage view
+    static inline std::atomic<u64> target_behind{0}; ///< free18: ImageRegistry::g_target_behind (must be 0)
+    /// free18 (SHADGT_RECORDER_B_QUIET_CHECK): quiet texture memo hits checked against a fresh lookup
+    /// under `mutex` (1 in 64 at FREE 2/3): [0] checked, [1] the lookup found another picture, [2] of
+    /// them a drawn target where the memo held a texture of memory, [3] an upload due the hit left out.
+    std::array<std::atomic<u64>, 4> quiet_checks{};
+    static bool QuietCheckOn();
+    void QuietCheck(Native::ImageEntry& entry, const VideoCore::ImageInfo& info, u64 program);
+    static inline thread_local u64 t_book_held_key = 0; ///< the list this thread's publish held back
+    void BookPublish(u64 key, const std::array<u64, AmdGpu::MarkBookOwners>& low);
+    static inline std::atomic<u64> book_keys{0};
+    std::array<std::atomic<u64>, AmdGpu::MarkBookOwners> book_lies{};
+    std::atomic<u64> book_lists{0}, book_late{0};
+    std::atomic<u64> mark_floor_raised{0}, mark_unfrozen{0}; ///< free15: counted on the phase line
+    /// FEAT-SGT-079 (free16, SHADGT_RECORDER_B_PUBLISH_ASK; on at a configured FREE of 2 or 3, =0
+    /// off): DrawPipe::publish_hook. On the owner's thread between jobs, asked by the sequencer: its
+    /// open list published (main and HUD lists, or an open HUD batch closed).
+    static void PublishAskedHook(u32 owner);
+    void PublishAskedList(u32 owner);
+    static inline std::atomic<NativeRenderer*> publish_renderer{nullptr};
+    /// Answers: published, HUD batch closed, nothing open, not on the owner's context; and open flags
+    /// cleared with no list left open.
+    std::array<std::atomic<u64>, 5> publish_answers{};
+    /// FEAT-SGT-079 (free16, SHADGT_RECORDER_B_HUD_CLEAR_HERE=1): the HUD layer's clear decided on the
+    /// recorder, as free14; default: by the sequencer (free15).
+    static bool HudClearHere();
+    static bool HudClearsBySequencer() {
+        return ClearsDownstream() && !HudClearHere();
+    }
     /// The second thread: publishes the list it holds back (when due, or at its next work).
     void PublishLateList();
     void StampJob(Stream& s);
@@ -2934,7 +3166,23 @@ private:
     /// The regions this thread took out (whole), tied to its last intent that took regions out;
     /// freed now (as before) when there is none.
     void S12Retire(std::vector<RegionNode>&& nodes, u32 site);
+    /// FEAT-SGT-079 (free22): the regions kept (S12) under an intent of `job` that overlap [begin, end): what that
+    /// job's make took in, still whole with their buffers.
+    void S12KeptOf(u64 job, VAddr begin, VAddr end, std::vector<const Region*>& out);
+    /// free22: makes that took in a region a higher job made (its fill is in that job's list, which replays
+    /// later): filled as of the make's job instead; [0] such regions, [1] their kept sources copied, [2] kept
+    /// sources a higher job made too (left to guest memory).
+    static inline std::array<std::atomic<u64>, 3> late_takeins{};
+    void S12Hold(const void* ptr); ///< FEAT-SGT-079 (free12): kept from the moment it is taken out
+    void S12Unhold(const std::vector<RegionNode>& nodes); ///< free12: marked, never retired
     void ReportS12();
+    void S12SequencerSweep(); ///< FEAT-SGT-079 (free7): the sequencer, at each submit
+    /// FEAT-SGT-079 (free7): a free draw may run past its pipeline to its bindings' end
+    /// (SHADGT_RECORDER_B_FREE_DEPTH, default 1) only with S12 (regions kept until the jobs taken
+    /// at their unlink are recorded); otherwise it takes `mutex` there, as free6.
+    bool FreeDeep() const {
+        return Native::LockTime::FreeDepth() >= 1 && S12();
+    }
     /// FEAT-SGT-079 (SHADGT_RECORDER_B_DOWNSTREAM=13, S13): as S12, and the other region readers
     /// on a recorder in a job (walks over a range, finds by start) read
     /// the same view RegionOver does, so one job sees one map (vk_rasterizer_native_map.cpp).
@@ -2990,7 +3238,7 @@ private:
     };
     /// Counts a writer's call by thread; for a make on a recorder in a job, the view's extents
     /// with their Regions (true), else false (counted why).
-    bool S15Start(u8 kind, S14Extents* out);
+    bool S15Start(u8 kind, S14Extents* out, bool write = false); ///< free12: write splits the filtered makes
     void S15Note(u8 kind, u8 count, u64 n = 1);
     void S15Ns(u64 ns);
     /// Whether this make's plan is also compared with the live one (one in 4, or every one with
@@ -3154,6 +3402,27 @@ private:
         return on;
     }
     static constexpr u64 ListMarkBit = u64{1} << 63;
+    /// FEAT-SGT-079 (free25d, SHADGT_RECORDER_B_LIFE; on with free25 at FREE=3, =0 restores free25c): what is
+    /// given up while lists are recorded (views, kept sets, pooled images: every ListMark) waits for an S3
+    /// retire mark (TakeRetireMark: every owner's published lists not run yet and its open ones, each stream)
+    /// to be resolved by the sequencer, and for that submit (and the tick it was given at) to be done.
+    static bool LifeOn();
+    static constexpr u64 LifeMarkBit = u64{1} << 62;
+    struct LifeMarks {
+        static constexpr u64 Size = u64{1} << 16;
+        struct Entry {
+            u64 id = 0, floor = 0, tick = 0;
+            bool resolved = false;
+        };
+        std::unique_ptr<Entry[]> table;
+        std::mutex mutex; ///< a leaf
+        std::atomic<bool> on{false};
+        std::atomic<u64> made{0}, resolved{0}, waits_mark{0}, waits_tick{0}, wraps{0}, freed{0};
+    };
+    LifeMarks life_marks;
+    void LifeResolve(u64 id, u64 tick);
+    /// free25d: each frame, the pooled images whose flight cleared take their mark (one S3 batch).
+    void CoolRecyclePool(u64 tick);
     struct ListMarks {
         static constexpr u64 Size = u64{1} << 16;
         struct Entry {
@@ -3362,7 +3631,28 @@ private:
         std::vector<ViewRecord> records;
         u32 usage = 0;
         u64 features = 0;
+        /// FEAT-SGT-079 (free9, KEEPS): DrawPipe::FlightMark() when its texture went (0: not
+        /// marked); reused only once no job begun before that still runs.
+        u64 flight = 0;
+        /// FEAT-SGT-079 (free25d, LifeOn): its ListMark, taken once the flight above cleared (0: not yet);
+        /// reused only once every list that may still use it has run and its submit is done.
+        u64 life = 0;
     };
+    u64 recycle_held = 0; ///< free9: pool takes refused for a job in flight (recycle_mutex)
+    std::atomic<u64> recycle_cooling{0}; ///< free25d: pool takes refused for a list not yet run or its submit not done
+    /// FEAT-SGT-079 (free25e): pooled images whose own description was not the shape asked for (dropped; must be
+    /// 0), and the books of images made for a texture another thread had made meanwhile (forgotten before the
+    /// image went: a later image given its handle would otherwise be pooled under this one's shape).
+    std::atomic<u64> recycle_wrong_shape{0}, recycle_forgotten{0}, recycle_returned{0}, recycle_stale_keys{0};
+    /// free25e: the wrong-shaped ones, and views left without their image (recycle_mutex; kept for the run, must stay
+    /// empty: both are counted as must-be-0 or by size).
+    std::vector<RecycledImage> recycle_quarantine;
+    void UnusedMadeImage(std::unique_ptr<Native::Rhi::Image>& image, u32 usage, u64 features);
+    std::size_t RecycleQuarantined() {
+        std::scoped_lock lock{recycle_mutex};
+        Native::LockTime::LeafHold leaf_hold_q{Native::LockTime::LeafRecycle}; // FEAT-SGT-079 (free26)
+        return recycle_quarantine.size();
+    }
     std::mutex recycle_mutex; ///< taken after views_mutex when both are held
     std::unordered_map<u64, u64> recycle_keys; ///< image handle -> shape key
     /// shape key -> its free images, oldest first: taken in the order they came back, so the
@@ -3423,8 +3713,10 @@ private:
     u64 NextWriteVersion(u32 site) {
         // FEAT-SGT-079 (free2, SHADGT_RECORDER_B_CONVERT=1): one atomic add, so two recorders with no
         // lock never get the same version; otherwise a relaxed load and store, today's increment.
+        // FEAT-SGT-079 (free21): so with FREE_DEPTH=2, where NoteWrites runs without `mutex`: the clock was the
+        // one thing there `mutex` kept from being lost; who gets it first was arrival order under `mutex` too.
         u64 clock;
-        if (Native::LockTime::FreeConvert()) [[unlikely]] {
+        if (Native::LockTime::FreeConvert() || Native::LockTime::FreeDepth() >= 2) [[unlikely]] {
             clock = write_clock.fetch_add(1, std::memory_order_relaxed) + 1;
         } else {
             clock = write_clock.load(std::memory_order_relaxed) + 1;
@@ -3528,6 +3820,20 @@ private:
     void ValNote(u8 kind, VAddr address, u64 size, const void* answer);
     /// The thread's answer records into its ring, at a job's end and before its own map events.
     static void ValFlush();
+    /// FEAT-SGT-079 (free4, SHADGT_RECORDER_B_FREE=2 or 3): the prerequisites, checked once at the first
+    /// frame with lock time on (logged); the second owner asks the first to open a run instead of
+    /// writing the main ring itself; the ring-space and main-ring hooks; the frame's work (FREE_ALT).
+    void FreeCheckAllowed();
+    bool FreeRoutesRuns() const;
+    void FreeAskRun();
+    static void FreeSpaceWait();
+    /// FEAT-SGT-079 (free5): this thread's std::terminate handler for the last-gasp line (once).
+    static void FreeThreadGasp();
+    static void FreeMainEmit();
+    void FreeFrame();
+    static inline NativeRenderer* free_renderer = nullptr;
+    std::atomic<bool> free_run_wanted{false};
+    std::atomic<u64> free_run_asks{0}, free_run_opened{0}, free_run_last_resort{0};
     void ReportValidate();
     /// FEAT-SGT-079 (S11): RegionOver may answer from a recorder's view (checked first there).
     const bool region_view = DownstreamLevel() >= 11;
@@ -3738,6 +4044,16 @@ private:
         RecordContext* mine = t_ctx;
         return mine && gate_mode.load(std::memory_order_relaxed) == 2 ? mine->writebacks : writebacks;
     }
+    /// FEAT-SGT-079 (free27): the shared queue may hold some (as wb_own_hint, for `writebacks`).
+    Native::RelaxedField<bool> wb_shared_hint{false};
+    /// free27: after a push into `queue` (WbQueue's or the shared one).
+    void WbHint(const std::vector<Native::ImageEntry*>& queue) {
+        if (&queue == &writebacks) {
+            wb_shared_hint = true;
+        } else if (t_ctx && &queue == &t_ctx->writebacks) {
+            t_ctx->wb_own_hint = true;
+        }
+    }
     bool WbPending() const {
         return !writebacks.empty() || !Ctx().writebacks.empty();
     }
@@ -3751,10 +4067,179 @@ private:
     /// A picture going away leaves every queue (eviction and cancelled downloads).
     void EraseQueuedWriteback(const Native::ImageEntry* entry);
     bool TakeClearedMeta(VAddr address) {
-        const bool cleared = cleared_meta.erase(address) != 0;
+        bool cleared;
+        {
+            std::scoped_lock lk{cleared_meta_mutex}; // FEAT-SGT-079 (free6): a draw without `mutex` takes one
+            const auto it = cleared_meta.find(address);
+            cleared = it != cleared_meta.end();
+            // FEAT-SGT-079 (free11): by job while draws may run out of turn. A clear a higher job
+            // set is not this lower job's (in job order it comes after it): it stays for the
+            // higher one. A lower job arriving after a higher one took the clear it should have
+            // had is counted (the pass is recorded: must be 0; the decision belongs downstream).
+            const u64 job = ClearedMetaJob();
+            if (cleared && job != 0 && it->second > job) {
+                cleared = false;
+                cleared_meta_counts[0].fetch_add(1, std::memory_order_relaxed);
+            } else if (cleared) {
+                if (job != 0) cleared_meta_taken[address] = {it->second, job};
+                cleared_meta.erase(it);
+            } else if (job != 0) {
+                const auto taken = cleared_meta_taken.find(address);
+                if (taken != cleared_meta_taken.end() && taken->second.first < job &&
+                    taken->second.second > job) {
+                    cleared_meta_counts[1].fetch_add(1, std::memory_order_relaxed);
+                }
+            }
+        }
         if (cleared) GateNote(GateSite::ClearedMeta); // FEAT-SGT-079
         return cleared;
     }
+    void NoteClearedMeta(VAddr address) {
+        if (ClearsDownstream()) { // FEAT-SGT-079 (free13): a record for the sequencer's book
+            NoteClearedMetaDownstream(address);
+            return;
+        }
+        std::scoped_lock lk{cleared_meta_mutex}; // FEAT-SGT-079 (free6)
+        cleared_meta[address] = ClearedMetaJob(); // free11: the job that set it (0: none)
+        cleared_meta_taken.erase(address);
+    }
+    /// FEAT-SGT-079 (free13): fast clears decided by the sequencer, in job order (FREE=2 or 3;
+    /// SHADGT_RECORDER_B_FREE_CLEARS_HERE=1, a test: on the recorder, as free12). A clear of a
+    /// CMASK/HTILE goes to the owner's ring as a marker; a pass begin into a target with such
+    /// metadata names its address (RenderAttachment::clear_meta) and takes the pending clear when
+    /// it is replayed, choosing clear or load there; nothing is taken on the recorder. In job
+    /// order no clear can be taken by the wrong job: the free11 counts stay 0 by construction.
+    static bool ClearsDownstream();
+    void NoteClearedMetaDownstream(VAddr address);
+    /// The sequencer: a clear set (its marker met) / a pass begin's take. A pass begun again in
+    /// the same draw (the same serial) gets the same answer, as a recorder-side take did.
+    void SeqClearSet(VAddr address, u64 job);
+    bool SeqClearTake(VAddr address, u64 serial, u64 job);
+    /// The book's check of its own order: a set or take replayed for a lower job than one
+    /// replayed before it (must be 0 at FREE=2/3; 0-job work is not judged).
+    void SeqClearJob(u64 job);
+    /// A pass begin or fast clear recorded with no ring (its take ran on the recorder, in
+    /// arrival order: must be 0).
+    void SeqClearNoRing() { seq_clears.counts[8].fetch_add(1, std::memory_order_relaxed); }
+    /// A new decision serial (one a target resolve; the pass begins of that draw carry it).
+    static u64 NextClearSerial();
+    struct SeqClears {
+        std::mutex mutex; ///< a leaf
+        std::unordered_set<VAddr> pending;
+        std::unordered_map<VAddr, u64> taken_by; ///< address -> the serial that took it
+        /// sets by marker, sets with no ring (applied at once, arrival order: must be 0),
+        /// takes asked, taken, answered again for the same draw, depth draws given a writable
+        /// layout for a clear the sequencer may choose, draws kept off the parallel path for one,
+        /// replayed below the last job (must be 0), recorded with no ring (must be 0)
+        std::array<std::atomic<u64>, 9> counts{};
+        u64 last_job = 0; ///< under mutex
+        /// FEAT-SGT-079 (free15): HUD pictures (HudClearKey): picture -> the frame and generation
+        /// last cleared and the serial of the draw that cleared it; and the takes that cleared, loaded,
+        /// and met an older frame than the one cleared (loaded).
+        std::unordered_map<u64, std::pair<u64, u64>> hud_taken;
+        std::array<std::atomic<u64>, 3> hud_counts{};
+    };
+    SeqClears seq_clears;
+    static inline thread_local u64 t_clear_serial = 0;
+
+    /// FEAT-SGT-079 (free13): state a draw decides or writes on the recorder, judged for order:
+    /// a write by a lower job after a higher job wrote the same state is counted ("decided by a
+    /// higher job before a lower job that should have decided it"). With the turn kept (or one
+    /// recorder) each reads 0; FREE=0/1 jobs are 0 and nothing is noted. Counters, no waits.
+    enum OrderSite : u32 {
+        OrderRewrite,      ///< a picture's rewrite (ApplyRewrite / set to Clear), by picture
+        OrderClearPending, ///< a stencil or HUD layer's clear-pending, by picture or layer
+        OrderHudBatch,     ///< the HUD batch opened, extended or closed
+        OrderTargets,      ///< targets resolved off the memo, by picture
+        OrderWriteback,    ///< a region write-back queued
+        OrderComposition,  ///< a composition decision (the HUD layer's frame / scene again)
+        OrderSiteCount,
+    };
+    void NoteOrder(OrderSite site, u64 key);
+
+    /// FEAT-SGT-079 (free13, SHADGT_RECORDER_B_FREE_HANDLES; on by default at FREE=2 or 3, =0
+    /// off, =1 on at any level): every handle put into a descriptor write, an attachment, a
+    /// copy/fill/clear/resolve destination or a vertex/index bind must be non-null, and a buffer
+    /// or image view must not be one destroyed and not made again (DeadHandles' set). Checked
+    /// where it is recorded and again where a write or pass begin is replayed; the first 8 of
+    /// each kind are logged with the job, owner, level, lock-free stretch and bind path.
+    static void HandlesCheckStart(NativeRenderer* renderer);
+    /// FEAT-SGT-079 (free14): the hooks taken away (the renderer is going).
+    static void HandlesCheckStop(NativeRenderer* renderer);
+    static void HandleCheck(u32 site, u64 handle, u32 index);
+    /// The bind path the recorder is in, for the handle check's log (a label; null: none).
+    static inline thread_local const char* t_handle_path = nullptr;
+    /// FEAT-SGT-079 (free14): how the handles bound under the path were found (vertex/index: the
+    /// labels VertexIndexState carries; null: none).
+    static inline thread_local const char* t_handle_detail = nullptr;
+    /// FEAT-SGT-079 (free14): how this thread's last GuestBuffer answered (a static label).
+    static inline thread_local const char* t_guest_path = nullptr;
+    struct HandlePath {
+        const char* saved;
+        const char* saved_detail;
+        explicit HandlePath(const char* path, const char* detail = nullptr)
+            : saved{t_handle_path}, saved_detail{t_handle_detail} {
+            t_handle_path = path;
+            t_handle_detail = detail;
+        }
+        ~HandlePath() {
+            t_handle_path = saved;
+            t_handle_detail = saved_detail;
+        }
+    };
+    /// null where Vulkan allows it, null elsewhere, dead at record, dead at replay
+    static inline std::array<std::atomic<u64>, 4> handle_fail_counts{};
+    static inline std::array<std::atomic<u32>, 4> handle_logged{}; ///< the same books' log budgets
+    /// FEAT-SGT-079 (free15): book 0 (null where allowed) by kind: uniform buffer, storage buffer,
+    /// sampled image (and combined, input attachment), storage image, uniform texel, storage texel,
+    /// attachment, vertex buffer; and how many of book 0 were checked at replay (each recorded
+    /// write is checked at record and again at replay when it is replayed from a ring).
+    static inline std::array<std::atomic<u64>, 8> null_by_kind{};
+    static inline std::atomic<u64> null_at_replay{0};
+    static inline std::atomic<u32> null_storage_logged{0}; ///< the first 8 storage ones at record
+    /// FEAT-SGT-079 (free14): the safety net: answers refused because the handle is in the dead
+    /// set, the full path taken instead (each must be 0): a GuestBuffer memo (order or hashed), a
+    /// prepared draw's vertices (OPT-011), the bind memo (PERF-SGT-457), a draw still dead after
+    /// its vertices were resolved again (skipped); and the generation reads that met a hidden
+    /// later bump outside the job's own view (made distinct, counted only), and the buffer
+    /// releases bumped as a change with no job.
+    enum DeadRefuse : u32 { RefuseMemo, RefusePrepared, RefuseBindMemo, RefuseSkipped, RefuseKinds };
+    static inline std::array<std::atomic<u64>, RefuseKinds> dead_refused{};
+    static inline std::atomic<u64> release_bumped{0};
+    static inline std::atomic<u64> v1_shown_apart{0}; ///< free14: rebuilds that left a later job's bumps out
+    /// free14: whether a vertex stream or the index buffer is in the dead set (false untracked).
+    static bool VerticesDead(const VertexIndexState& v) {
+        if (!Native::DeadHandles::track.load(std::memory_order_relaxed)) return false;
+        for (const vk::Buffer buffer : v.buffers) {
+            if (buffer && Native::DeadHandles::IsDead(u64(VkBuffer(buffer)), Native::DeadHandles::DeadBuffer)) return true;
+        }
+        return v.index_buffer &&
+               Native::DeadHandles::IsDead(u64(VkBuffer(v.index_buffer)), Native::DeadHandles::DeadBuffer);
+    }
+    /// free14: a set found by its key and bound with no write recorded: the handles it is keyed on
+    /// (its writes now) go through the handle check under `path` (bindings.cpp).
+    template <class Writes>
+    static void CheckKeptSet(const Writes& writes, const char* path);
+    /// free14: VerticesDead for a prepared draw's vertices (counted: the prepared draw is dropped).
+    static bool PreparedVerticesDead(const VertexIndexState& v) {
+        if (!VerticesDead(v)) return false;
+        dead_refused[RefusePrepared].fetch_add(1, std::memory_order_relaxed);
+        return true;
+    }
+    struct OrderBook {
+        std::array<std::mutex, 16> mutex; ///< leaves
+        std::array<std::unordered_map<u64, u64>, 16> last; ///< (site, key) -> the highest job
+        std::array<std::atomic<u64>, OrderSiteCount> late{};
+    };
+    OrderBook order_book;
+    /// FEAT-SGT-079 (free11): this thread's job for the cleared-meta book while draws may run out
+    /// of turn (FREE=2 or 3), else 0 (arrival order, as before).
+    static u64 ClearedMetaJob();
+    /// free11: [0] clears left for the higher job that set them, [1] clears a higher job took
+    /// before the lower job that should have had them (must be 0); the free4 phase line takes them.
+    std::array<std::atomic<u64>, 2> cleared_meta_counts{};
+    /// free11: who took each clear: (the setting job, the taking job), until it is set again.
+    std::unordered_map<VAddr, std::pair<u64, u64>> cleared_meta_taken;
 
     /// NAT-105: the pages native textures watch (each watched once in the page manager, which
     /// counts at most 255 watchers a page; many textures share pages).
@@ -3764,7 +4249,9 @@ private:
     std::vector<std::pair<VAddr, VAddr>> fill_watched_ranges;
 
     /// CMASK / HTILE addresses the game cleared: the next pass into their target clears it.
-    std::unordered_set<VAddr> cleared_meta;
+    std::unordered_map<VAddr, u64> cleared_meta; ///< FEAT-SGT-079 (free11): -> the job that set it
+    /// FEAT-SGT-079 (free6): cleared_meta's own lock (a leaf: nothing is taken under it).
+    std::mutex cleared_meta_mutex;
     /// FIX-GT7-133: a 1x1 depth image at 1.0 that stands in for an empty T# sampled with a
     /// depth comparison (2D and 2D-array views), so that the sampler's border still applies.
     std::unique_ptr<Native::Rhi::Image> depth_stand_in;
@@ -3779,6 +4266,19 @@ private:
     /// Color targets by their CMASK address, depth targets by their HTILE address (so a clear
     /// of the metadata can be told from a clear of a picture).
     std::unordered_set<VAddr> known_meta;
+    /// FEAT-SGT-079 (free13): known_meta's own lock (a leaf): target resolves run on both
+    /// recorders, outside `mutex` at FREE=2 or 3.
+    std::mutex known_meta_mutex;
+    bool KnownMeta(VAddr address) {
+        std::scoped_lock lock{known_meta_mutex};
+        Native::LockTime::LeafHold leaf_hold_4185{Native::LockTime::LeafKnownMeta}; // FEAT-SGT-079 (free26)
+        return known_meta.contains(address);
+    }
+    void AddKnownMeta(VAddr address) {
+        std::scoped_lock lock{known_meta_mutex};
+        Native::LockTime::LeafHold leaf_hold_4189{Native::LockTime::LeafKnownMeta}; // FEAT-SGT-079 (free26)
+        known_meta.insert(address);
+    }
 
 #ifndef NDEBUG
     u64 stats_reset_generation{};

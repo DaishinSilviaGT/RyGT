@@ -30,6 +30,7 @@
 #include "ryty_gpu/ryty_dlss_layout.h"
 #include "ryty_gpu/ryty_pro_mode.h"
 #include "ryty_gpu/ryty_hdr_ui.h"
+#include "ryty_gpu/native/descriptor_dead_handles.h" // FEAT-SGT-079 (free13)
 #include "video_core/renderer_vulkan/hud_tall_layout.h"
 #include "video_core/renderer_vulkan/ui_fit_policy.h"
 #include "video_core/renderer_vulkan/vk_instance.h"
@@ -313,6 +314,7 @@ inline vk::ImageView View(const Instance& instance, Proxy& proxy, vk::Format for
         return {};
     }
     const vk::ImageView handle = *view.value;
+    Native::DeadHandles::Born(static_cast<VkImageView>(handle)); // FEAT-SGT-079 (free13)
     proxy.views.emplace_back(key, std::move(view.value));
     return handle;
 }
@@ -361,6 +363,7 @@ inline bool CreateImages(const Instance& instance, Proxy& proxy, vk::Format form
     if (view.result != vk::Result::eSuccess) {
         return false;
     }
+    Native::DeadHandles::Born(static_cast<VkImageView>(*view.value)); // FEAT-SGT-079 (free13)
     proxy.scaled_view = std::move(view.value);
     proxy.layout = vk::ImageLayout::eUndefined;
     proxy.ui = VideoCore::UniqueImage(instance.GetDevice(), instance.GetAllocator());
@@ -388,6 +391,7 @@ inline bool CreateImages(const Instance& instance, Proxy& proxy, vk::Format form
     if (ui_view.result != vk::Result::eSuccess) {
         return false;
     }
+    Native::DeadHandles::Born(static_cast<VkImageView>(*ui_view.value)); // FEAT-SGT-079 (free13)
     proxy.ui_view = std::move(ui_view.value);
     proxy.ui_layout = vk::ImageLayout::eUndefined;
     LOG_INFO(Render_Vulkan, "UI-HIRES: proxy {}x{} for a {}x{} display buffer, {}",

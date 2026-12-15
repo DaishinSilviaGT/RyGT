@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 #include "ryty_gpu/native/ordered_timing.h"
+#include "video_core/renderer_vulkan/vk_lost_book.h" // FEAT-SGT-079 (free15)
 #include "video_core/amdgpu/lock_time.h" // FEAT-SGT-079 (free2)
 #include <stop_token>
 #include "ryty_gpu/native/buffer_sizes.h"
@@ -273,6 +274,7 @@ std::optional<DmabufImport> ImportDmabuf(const Vulkan::Instance& instance, VAddr
         r != VK_SUCCESS) {
         return warn("sparse buffer failed", static_cast<int>(r));
     }
+    Native::DeadHandles::Born(buffer); // FEAT-SGT-079 (free13)
     VkMemoryRequirements req{};
     d.vkGetBufferMemoryRequirements(device, buffer, &req);
     std::vector<VkSparseMemoryBind> binds;
@@ -509,6 +511,7 @@ void DirectMemory::UnmapPages(VAddr begin, VAddr end) {
       [&](u64 address, u64 first, u64 count) {
         if (u64* l2 = L2For(address, false)) {
             std::fill_n(l2 + first, count, u64{0});
+            Vulkan::LostBook::Add(Vulkan::LostBook::Unmaps, count); // FEAT-SGT-079 (free15)
         }
       });
 }
@@ -686,6 +689,10 @@ std::optional<std::pair<const Buffer*, u64>> DirectMemory::FindOrImportSpan(VAdd
     // a failed one left the reads it held to import it again (14-24 ms each, every frame).
     const auto retire_at = [&](VAddr at) {
         if (const auto old = span_views.find(at); old != span_views.end()) {
+            Native::DeadHandles::Retiring(u64(old->second.buffer), Native::DeadHandles::DeadBuffer,
+                                          "direct memory: a span view replaced by a larger one (FIX-SGT-191)",
+                                          old->second.begin, old->second.end); // FEAT-SGT-079 (free14)
+            imported_view_epoch.fetch_add(1, std::memory_order_acq_rel); // free14: the bind memo's epoch moves
             held_native_releases.push_back(std::move(old->second.lease));
             span_views.erase(old);
             if (!hold_native_releases) {
@@ -838,6 +845,7 @@ std::optional<std::pair<const Buffer*, u64>> DirectMemory::FindOrImportSpan(VAdd
         unmap_alias(alias);
         return refuse("buffer over the import failed");
     }
+    Native::DeadHandles::Born(buffer); // FEAT-SGT-079 (free13)
     VkBufferDeviceAddressInfo address_info{VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO, nullptr,
                                            buffer};
     const vk::DeviceAddress device_address = d.vkGetBufferDeviceAddress(device, &address_info);
@@ -1153,6 +1161,7 @@ bool DirectMemory::ImportView(VAddr address, VAddr want_end) {
         UnmapAlias()(alias);
         return fail("buffer over the import failed");
     }
+    Native::DeadHandles::Born(buffer); // FEAT-SGT-079 (free13)
     VkBufferDeviceAddressInfo address_info{VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO, nullptr,
                                            buffer};
     trace.Next(5);
@@ -1252,8 +1261,16 @@ bool DirectMemory::RetireLeasesAfterSplice(std::vector<std::shared_ptr<void>>& l
     return RetireImportedLeases(leases,
         [&](auto callback) { scheduler.DeferPriorityOperationAt(tick, std::move(callback)); },
         [cleanup](auto held) {
-            try { cleanup->Enqueue([held] { held->clear(); }); }
-            catch (...) { held->clear(); } // GPU is already complete here.
+            try {
+                cleanup->Enqueue([held] {
+                    // FEAT-SGT-079 (free14): the handle check's destroy site
+                    Native::DeadHandles::Site site{"direct memory: imported view leases freed (their tick done)"};
+                    held->clear();
+                });
+            } catch (...) {
+                Native::DeadHandles::Site site{"direct memory: imported view leases freed (their tick done)"};
+                held->clear(); // GPU is already complete here.
+            }
         });
 }
 
@@ -1500,6 +1517,9 @@ void DirectMemory::OnUnmap(VAddr address, u64 size) {
 #endif
     OnUnmapImportedViews(views, address, end, held_native_releases, hold_native_releases,
         [&](View& view) {
+        Native::DeadHandles::Retiring(u64(view.buffer), Native::DeadHandles::DeadBuffer,
+                                      "direct memory: an imported view unmapped (OnUnmap)", view.begin,
+                                      view.end); // FEAT-SGT-079 (free14)
         imported_coverage.Clear(view.begin, view.end);
         UnmapPages(view.begin, view.end);
         imported_bytes -= view.end - view.begin;
@@ -1520,6 +1540,9 @@ void DirectMemory::OnUnmap(VAddr address, u64 size) {
     bool spans_dropped = false;
     for (auto it = span_views.begin(); it != span_views.end();) {
         if (it->second.begin < end && it->second.end > address) {
+            Native::DeadHandles::Retiring(u64(it->second.buffer), Native::DeadHandles::DeadBuffer,
+                                          "direct memory: a span view unmapped (OnUnmap)", it->second.begin,
+                                          it->second.end); // FEAT-SGT-079 (free14)
             held_native_releases.push_back(std::move(it->second.lease));
             it = span_views.erase(it);
             spans_dropped = true;

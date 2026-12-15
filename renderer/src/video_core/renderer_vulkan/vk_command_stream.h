@@ -22,6 +22,7 @@
 #include "common/types.h"
 #include "video_core/amdgpu/lock_time.h" // FEAT-SGT-079 (ordered1)
 #include "video_core/renderer_vulkan/vk_common.h"
+#include "video_core/renderer_vulkan/vk_lost_book.h" // FEAT-SGT-079 (free25): command checkpoints
 
 namespace Vulkan {
 
@@ -323,6 +324,13 @@ private:
 
     void WaitForSpace(size_t needed);
 
+public:
+    /// FEAT-SGT-079 (free4): run once by a ring's producer that has waited 100 ms for space (set by
+    /// the renderer with SHADGT_RECORDER_B_FREE=2 or 3; null otherwise).
+    static inline std::atomic<void (*)()> space_wait_hook{nullptr};
+
+private:
+
     void Publish(u32 bytes) noexcept {
         head_local += bytes;
         if (PublishesAtJobEnd() || hold_depth != 0) {
@@ -373,6 +381,85 @@ public:
     CommandRing* Ring() const noexcept {
         return ring;
     }
+
+    /// FEAT-SGT-079 (free13, SHADGT_RECORDER_B_FREE_HANDLES): the renderer's check of each
+    /// handle a command names (null: off). `site` is a HandleSite, plus HandleAtReplay when the
+    /// check runs where the command is replayed; `index` is the write or attachment index.
+    enum HandleSite : u32 {
+        HandleDescBuffer, HandleDescView, HandleDescTexel, HandleAttachment, HandleCopyDst,
+        HandleFillDst, HandleClearDst, HandleResolveDst, HandleVertex, HandleIndex,
+        HandleImageDst, ///< a copy's image destination
+        HandleSiteCount, HandleAtReplay = 0x100,
+        /// FEAT-SGT-079 (free15): a descriptor's type + 1 from this bit (0: not a descriptor; the
+        /// core types only, 15 for any other).
+        HandleTypeShift = 16,
+    };
+    static constexpr u32 HandleType(vk::DescriptorType type) noexcept {
+        const u32 t = static_cast<u32>(type);
+        return (t <= 10 ? t + 1 : 15u) << HandleTypeShift;
+    }
+    static inline std::atomic<void (*)(u32 site, u64 handle, u32 index)> handle_check{nullptr};
+    static void CheckHandle(u32 site, u64 handle, u32 index = 0) {
+        if (auto* check = handle_check.load(std::memory_order_relaxed)) check(site, handle, index);
+    }
+    static void CheckWrites(const vk::WriteDescriptorSet* writes, u32 count, u32 replay) {
+        auto* check = handle_check.load(std::memory_order_relaxed);
+        if (!check) return;
+        for (u32 i = 0; i < count; ++i) {
+            const auto& w = writes[i];
+            switch (w.descriptorType) {
+            case vk::DescriptorType::eUniformBuffer:
+            case vk::DescriptorType::eStorageBuffer:
+            case vk::DescriptorType::eUniformBufferDynamic:
+            case vk::DescriptorType::eStorageBufferDynamic:
+                if (w.pBufferInfo) {
+                    for (u32 j = 0; j < w.descriptorCount; ++j) {
+                        check(HandleDescBuffer | replay | HandleType(w.descriptorType),
+                              reinterpret_cast<u64>(static_cast<VkBuffer>(w.pBufferInfo[j].buffer)), i);
+                    }
+                }
+                break;
+            case vk::DescriptorType::eSampledImage:
+            case vk::DescriptorType::eStorageImage:
+            case vk::DescriptorType::eCombinedImageSampler:
+            case vk::DescriptorType::eInputAttachment:
+                if (w.pImageInfo) {
+                    for (u32 j = 0; j < w.descriptorCount; ++j) {
+                        check(HandleDescView | replay | HandleType(w.descriptorType),
+                              reinterpret_cast<u64>(static_cast<VkImageView>(w.pImageInfo[j].imageView)), i);
+                    }
+                }
+                break;
+            case vk::DescriptorType::eUniformTexelBuffer:
+            case vk::DescriptorType::eStorageTexelBuffer:
+                if (w.pTexelBufferView) {
+                    for (u32 j = 0; j < w.descriptorCount; ++j) {
+                        check(HandleDescTexel | replay | HandleType(w.descriptorType),
+                              reinterpret_cast<u64>(static_cast<VkBufferView>(w.pTexelBufferView[j])), i);
+                    }
+                }
+                break;
+            default:
+                break;
+            }
+        }
+    }
+    static void CheckAttachments(const vk::RenderingInfo& info, u32 replay) {
+        auto* check = handle_check.load(std::memory_order_relaxed);
+        if (!check) return;
+        for (u32 i = 0; i < info.colorAttachmentCount; ++i) {
+            check(HandleAttachment | replay,
+                  reinterpret_cast<u64>(static_cast<VkImageView>(info.pColorAttachments[i].imageView)), i);
+        }
+        if (info.pDepthAttachment) {
+            check(HandleAttachment | replay,
+                  reinterpret_cast<u64>(static_cast<VkImageView>(info.pDepthAttachment->imageView)), 8);
+        }
+        if (info.pStencilAttachment) {
+            check(HandleAttachment | replay,
+                  reinterpret_cast<u64>(static_cast<VkImageView>(info.pStencilAttachment->imageView)), 9);
+        }
+    }
     /// FEAT-SGT-079: where a ring-recorded list's command buffer is found when replayed.
     const vk::CommandBuffer* Slot() const noexcept {
         return slot;
@@ -404,6 +491,7 @@ public:
     }
 
     void draw(u32 vertex_count, u32 instance_count, u32 first_vertex, u32 first_instance) const {
+        Checkpoint(LostBook::CkDraw, {vertex_count, instance_count, first_vertex, first_instance}); // free25
         Call([=](vk::CommandBuffer cmd) {
             cmd.draw(vertex_count, instance_count, first_vertex, first_instance);
         });
@@ -411,6 +499,8 @@ public:
 
     void drawIndexed(u32 index_count, u32 instance_count, u32 first_index, s32 vertex_offset,
                      u32 first_instance) const {
+        Checkpoint(LostBook::CkDrawIndexed, {index_count, instance_count, first_index, u64(s64(vertex_offset)),
+                                             first_instance}); // free25
         Call([=](vk::CommandBuffer cmd) {
             cmd.drawIndexed(index_count, instance_count, first_index, vertex_offset,
                             first_instance);
@@ -419,11 +509,13 @@ public:
 
     void drawIndirect(vk::Buffer buffer, vk::DeviceSize offset, u32 draw_count,
                       u32 stride) const {
+        Checkpoint(LostBook::CkDrawIndirect, {H64(buffer), offset, draw_count, stride}); // free25
         Call([=](vk::CommandBuffer cmd) { cmd.drawIndirect(buffer, offset, draw_count, stride); });
     }
 
     void drawIndexedIndirect(vk::Buffer buffer, vk::DeviceSize offset, u32 draw_count,
                              u32 stride) const {
+        Checkpoint(LostBook::CkDrawIndexedIndirect, {H64(buffer), offset, draw_count, stride}); // free25
         Call([=](vk::CommandBuffer cmd) {
             cmd.drawIndexedIndirect(buffer, offset, draw_count, stride);
         });
@@ -431,6 +523,8 @@ public:
 
     void drawIndirectCount(vk::Buffer buffer, vk::DeviceSize offset, vk::Buffer count_buffer,
                            vk::DeviceSize count_offset, u32 max_draw_count, u32 stride) const {
+        Checkpoint(LostBook::CkDrawIndirectCount,
+                   {H64(buffer), offset, H64(count_buffer), count_offset, max_draw_count, stride}); // free25
         Call([=](vk::CommandBuffer cmd) {
             cmd.drawIndirectCount(buffer, offset, count_buffer, count_offset, max_draw_count,
                                   stride);
@@ -440,6 +534,8 @@ public:
     void drawIndexedIndirectCount(vk::Buffer buffer, vk::DeviceSize offset,
                                   vk::Buffer count_buffer, vk::DeviceSize count_offset,
                                   u32 max_draw_count, u32 stride) const {
+        Checkpoint(LostBook::CkDrawIndexedIndirectCount,
+                   {H64(buffer), offset, H64(count_buffer), count_offset, max_draw_count, stride}); // free25
         Call([=](vk::CommandBuffer cmd) {
             cmd.drawIndexedIndirectCount(buffer, offset, count_buffer, count_offset,
                                          max_draw_count, stride);
@@ -450,6 +546,7 @@ public:
 #if !defined(NDEBUG)
         DiagNoteDispatch();
 #endif
+        Checkpoint(LostBook::CkDispatch, {x, y, z}); // free25
         Call([=](vk::CommandBuffer cmd) { cmd.dispatch(x, y, z); });
     }
 
@@ -502,6 +599,7 @@ public:
                               vk::DeviceSize offset, vk::DeviceSize stride,
                               vk::QueryResultFlags flags) const {
         Native::LockTime::NoteOrdered(Native::LockTime::OrdCopy); // FEAT-SGT-079 (ordered1)
+        Checkpoint(LostBook::CkQueryCopy, {H64(pool), first, count, H64(dst), offset}); // free25
         Call([=](vk::CommandBuffer cmd) {
             cmd.copyQueryPoolResults(pool, first, count, dst, offset, stride, flags);
         });
@@ -530,6 +628,7 @@ public:
     void blitImage(vk::Image src, vk::ImageLayout src_layout, vk::Image dst,
                    vk::ImageLayout dst_layout, vk::ImageBlit region, vk::Filter filter) const {
         Native::LockTime::NoteOrdered(Native::LockTime::OrdCopy); // FEAT-SGT-079 (ordered1)
+        Checkpoint(LostBook::CkBlit, {H64(src), H64(dst)}); // free25
         Call([=](vk::CommandBuffer cmd) { cmd.blitImage(src, src_layout, dst, dst_layout, region, filter); });
     }
 
@@ -540,15 +639,22 @@ public:
 #if !defined(NDEBUG)
         DiagNoteDispatch();
 #endif
+        Checkpoint(LostBook::CkDispatchIndirect, {H64(buffer), offset}); // free25
         Call([=](vk::CommandBuffer cmd) { cmd.dispatchIndirect(buffer, offset); });
     }
 
     void bindIndexBuffer(vk::Buffer buffer, vk::DeviceSize offset, vk::IndexType type) const {
+        CheckHandle(HandleIndex, reinterpret_cast<u64>(static_cast<VkBuffer>(buffer))); // free13
+        LostBook::NoteIndexBind(H64(buffer), offset, u32(type)); // FEAT-SGT-079 (free25)
         Call([=](vk::CommandBuffer cmd) { cmd.bindIndexBuffer(buffer, offset, type); });
     }
 
     void bindVertexBuffers(u32 first_binding, u32 binding_count, const vk::Buffer* buffers,
                            const vk::DeviceSize* offsets) const {
+        for (u32 i = 0; i < binding_count; ++i) { // FEAT-SGT-079 (free13)
+            CheckHandle(HandleVertex, reinterpret_cast<u64>(static_cast<VkBuffer>(buffers[i])), first_binding + i);
+        }
+        NoteVertexBinds(first_binding, binding_count, buffers, offsets); // FEAT-SGT-079 (free25)
         if (!ring) {
             direct.bindVertexBuffers(first_binding, binding_count, buffers, offsets);
             return;
@@ -567,6 +673,10 @@ public:
     void bindVertexBuffers2(u32 first_binding, u32 binding_count, const vk::Buffer* buffers,
                             const vk::DeviceSize* offsets, const vk::DeviceSize* sizes,
                             const vk::DeviceSize* strides) const {
+        for (u32 i = 0; i < binding_count; ++i) { // FEAT-SGT-079 (free13)
+            CheckHandle(HandleVertex, reinterpret_cast<u64>(static_cast<VkBuffer>(buffers[i])), first_binding + i);
+        }
+        NoteVertexBinds(first_binding, binding_count, buffers, offsets); // FEAT-SGT-079 (free25)
         if (!ring) {
             direct.bindVertexBuffers2(first_binding, binding_count, buffers, offsets, sizes,
                                       strides);
@@ -621,6 +731,7 @@ public:
 
     void pushDescriptorSetKHR(vk::PipelineBindPoint bind_point, vk::PipelineLayout layout, u32 set,
                               vk::ArrayProxy<const vk::WriteDescriptorSet> const& writes) const {
+        CheckWrites(writes.data(), writes.size(), 0); // FEAT-SGT-079 (free13)
         if (!ring) {
             direct.pushDescriptorSetKHR(bind_point, layout, set, writes);
             return;
@@ -629,6 +740,7 @@ public:
             const auto* copied = CopyDescriptorWrites(extra, writes);
             const u32 count = writes.size();
             return [=](vk::CommandBuffer cmd) {
+                CheckWrites(copied, count, HandleAtReplay); // free13: died since it was recorded
                 cmd.pushDescriptorSetKHR(bind_point, layout, set, count, copied);
             };
         });
@@ -647,10 +759,12 @@ public:
                 return false;
             }
         }
+        CheckWrites(writes.data(), writes.size(), 0); // FEAT-SGT-079 (free13)
         Record(DescriptorWriteBytes(writes), [&](CommandRing::Extra& extra) {
             const auto* copied = CopyDescriptorWrites(extra, writes);
             const u32 count = writes.size();
             return [=](vk::CommandBuffer) {
+                CheckWrites(copied, count, HandleAtReplay); // free13
                 device.updateDescriptorSets(count, copied, 0, nullptr);
             };
         });
@@ -685,6 +799,11 @@ public:
         DiagNoteCmdBarrier(where);
 #endif
         Native::LockTime::NoteOrdered(Native::LockTime::OrdBarrier); // FEAT-SGT-079 (ordered1)
+        Checkpoint(LostBook::CkBarrier, {info.memoryBarrierCount, info.bufferMemoryBarrierCount,
+                                         info.imageMemoryBarrierCount,
+                                         info.imageMemoryBarrierCount > 0 ? H64(info.pImageMemoryBarriers[0].image) : 0,
+                                         info.imageMemoryBarrierCount > 1 ? H64(info.pImageMemoryBarriers[1].image)
+                                                                          : 0}); // free25, free25d: the first two images
         if (!ring) {
             direct.pipelineBarrier2(info);
             return;
@@ -705,7 +824,21 @@ public:
                });
     }
 
+    /// FEAT-SGT-079 (free25d): a pass begin's checkpoint and its attachments' record, for a begin recorded
+    /// outside beginRendering (the sequencer-decided clears): its number, for NotePassReplay (0: off).
+    u64 PassBeginCheckpoint(const vk::RenderingInfo& info, bool decided_later) const {
+        if (!LostBook::CommandsOn()) [[likely]] return 0;
+        const u64 serial = Checkpoint(LostBook::CkPassBegin,
+                                      {info.colorAttachmentCount,
+                                       info.colorAttachmentCount ? H64(info.pColorAttachments[0].imageView) : 0,
+                                       info.pDepthAttachment ? H64(info.pDepthAttachment->imageView) : 0,
+                                       info.renderArea.extent.width, info.renderArea.extent.height});
+        LostBook::NotePass(serial, info, decided_later);
+        return serial;
+    }
     void beginRendering(const vk::RenderingInfo& info) const {
+        CheckAttachments(info, 0); // FEAT-SGT-079 (free13)
+        PassBeginCheckpoint(info, false); // free25, free25d: with its attachments' record
         if (!ring) {
             direct.beginRendering(info);
             return;
@@ -718,17 +851,26 @@ public:
                        extra.Copy(info.pColorAttachments, info.colorAttachmentCount);
                    copy.pDepthAttachment = extra.Copy(info.pDepthAttachment, 1);
                    copy.pStencilAttachment = extra.Copy(info.pStencilAttachment, 1);
-                   return [copy](vk::CommandBuffer cmd) { cmd.beginRendering(copy); };
+                   return [copy](vk::CommandBuffer cmd) {
+                       CheckAttachments(copy, HandleAtReplay); // free13
+                       cmd.beginRendering(copy);
+                   };
                });
     }
 
     void endRendering() const {
+        Checkpoint(LostBook::CkPassEnd); // free25
         Call([](vk::CommandBuffer cmd) { cmd.endRendering(); });
     }
 
     void copyBuffer(vk::Buffer src, vk::Buffer dst,
                     vk::ArrayProxy<const vk::BufferCopy> const& regions) const {
         Native::LockTime::NoteOrdered(Native::LockTime::OrdCopy); // FEAT-SGT-079 (ordered1)
+        CheckHandle(HandleCopyDst, reinterpret_cast<u64>(static_cast<VkBuffer>(dst))); // free13
+        Checkpoint(LostBook::CkCopyBuffer, {H64(src), H64(dst), regions.size(),
+                                            regions.size() ? regions.data()[0].srcOffset : 0,
+                                            regions.size() ? regions.data()[0].dstOffset : 0,
+                                            regions.size() ? regions.data()[0].size : 0}); // free25
         if (!ring) {
             direct.copyBuffer(src, dst, regions);
             return;
@@ -741,12 +883,26 @@ public:
     void copyBufferToImage(vk::Buffer src, vk::Image dst, vk::ImageLayout layout,
                            vk::ArrayProxy<const vk::BufferImageCopy> const& regions) const {
         Native::LockTime::NoteOrdered(Native::LockTime::OrdCopy); // FEAT-SGT-079 (ordered1)
+        CheckHandle(HandleImageDst, reinterpret_cast<u64>(static_cast<VkImage>(dst))); // free13
+        if (LostBook::CommandsOn() && regions.size() != 0) { // FEAT-SGT-079 (free25c): the regions, in the record
+            const vk::BufferImageCopy& f = regions.data()[0];
+            const vk::BufferImageCopy& l = regions.data()[regions.size() - 1];
+            LostBook::t_regions = {u32(regions.size()), f.imageSubresource.mipLevel, f.imageSubresource.baseArrayLayer,
+                                   f.imageSubresource.layerCount, l.imageSubresource.mipLevel,
+                                   l.imageSubresource.layerCount, f.imageExtent.width, f.imageExtent.height,
+                                   f.imageExtent.depth, l.imageExtent.width, l.imageExtent.height,
+                                   l.imageExtent.depth, l.bufferOffset};
+        }
+        Checkpoint(LostBook::CkCopyBufferToImage, {H64(src), H64(dst), regions.size(),
+                                                   regions.size() ? regions.data()[0].bufferOffset : 0}); // free25
         if (!ring) {
             direct.copyBufferToImage(src, dst, layout, regions);
             return;
         }
         RecordRegions(regions,
                       [=](vk::CommandBuffer cmd, u32 count, const vk::BufferImageCopy* r) {
+                          // FEAT-SGT-079 (free25d): images are checked where replayed too
+                          CheckHandle(HandleImageDst | HandleAtReplay, reinterpret_cast<u64>(static_cast<VkImage>(dst)));
                           cmd.copyBufferToImage(src, dst, layout, count, r);
                       });
     }
@@ -754,6 +910,9 @@ public:
     void copyImageToBuffer(vk::Image src, vk::ImageLayout layout, vk::Buffer dst,
                            vk::ArrayProxy<const vk::BufferImageCopy> const& regions) const {
         Native::LockTime::NoteOrdered(Native::LockTime::OrdCopy); // FEAT-SGT-079 (ordered1)
+        CheckHandle(HandleCopyDst, reinterpret_cast<u64>(static_cast<VkBuffer>(dst))); // free13
+        Checkpoint(LostBook::CkCopyImageToBuffer, {H64(src), H64(dst), regions.size(),
+                                                   regions.size() ? regions.data()[0].bufferOffset : 0}); // free25
         if (!ring) {
             direct.copyImageToBuffer(src, layout, dst, regions);
             return;
@@ -768,11 +927,14 @@ public:
                    vk::ImageLayout dst_layout,
                    vk::ArrayProxy<const vk::ImageCopy> const& regions) const {
         Native::LockTime::NoteOrdered(Native::LockTime::OrdCopy); // FEAT-SGT-079 (ordered1)
+        CheckHandle(HandleImageDst, reinterpret_cast<u64>(static_cast<VkImage>(dst))); // free13
+        Checkpoint(LostBook::CkCopyImage, {H64(src), H64(dst), regions.size()}); // free25
         if (!ring) {
             direct.copyImage(src, src_layout, dst, dst_layout, regions);
             return;
         }
         RecordRegions(regions, [=](vk::CommandBuffer cmd, u32 count, const vk::ImageCopy* r) {
+            CheckHandle(HandleImageDst | HandleAtReplay, reinterpret_cast<u64>(static_cast<VkImage>(dst))); // free25d
             cmd.copyImage(src, src_layout, dst, dst_layout, count, r);
         });
     }
@@ -781,11 +943,14 @@ public:
                       vk::ImageLayout dst_layout,
                       vk::ArrayProxy<const vk::ImageResolve> const& regions) const {
         Native::LockTime::NoteOrdered(Native::LockTime::OrdCopy); // FEAT-SGT-079 (ordered1)
+        CheckHandle(HandleResolveDst, reinterpret_cast<u64>(static_cast<VkImage>(dst))); // free13
+        Checkpoint(LostBook::CkResolve, {H64(src), H64(dst), regions.size()}); // free25
         if (!ring) {
             direct.resolveImage(src, src_layout, dst, dst_layout, regions);
             return;
         }
         RecordRegions(regions, [=](vk::CommandBuffer cmd, u32 count, const vk::ImageResolve* r) {
+            CheckHandle(HandleResolveDst | HandleAtReplay, reinterpret_cast<u64>(static_cast<VkImage>(dst))); // free25d
             cmd.resolveImage(src, src_layout, dst, dst_layout, count, r);
         });
     }
@@ -794,12 +959,16 @@ public:
                          const vk::ClearColorValue& color,
                          vk::ArrayProxy<const vk::ImageSubresourceRange> const& ranges) const {
         Native::LockTime::NoteOrdered(Native::LockTime::OrdCopy); // FEAT-SGT-079 (ordered1)
+        CheckHandle(HandleClearDst, reinterpret_cast<u64>(static_cast<VkImage>(image))); // free13
+        Checkpoint(LostBook::CkClearColor, {H64(image), ranges.size()}); // free25
         if (!ring) {
             direct.clearColorImage(image, layout, color, ranges);
             return;
         }
         RecordRegions(ranges,
                       [=](vk::CommandBuffer cmd, u32 count, const vk::ImageSubresourceRange* r) {
+                          CheckHandle(HandleClearDst | HandleAtReplay,
+                                      reinterpret_cast<u64>(static_cast<VkImage>(image))); // free25d
                           cmd.clearColorImage(image, layout, &color, count, r);
                       });
     }
@@ -808,24 +977,32 @@ public:
                                 const vk::ClearDepthStencilValue& value,
                                 vk::ArrayProxy<const vk::ImageSubresourceRange> const& ranges) const {
         Native::LockTime::NoteOrdered(Native::LockTime::OrdCopy); // FEAT-SGT-079 (ordered1)
+        CheckHandle(HandleClearDst, reinterpret_cast<u64>(static_cast<VkImage>(image))); // free13
+        Checkpoint(LostBook::CkClearDepth, {H64(image), ranges.size()}); // free25
         if (!ring) {
             direct.clearDepthStencilImage(image, layout, value, ranges);
             return;
         }
         RecordRegions(ranges,
                       [=](vk::CommandBuffer cmd, u32 count, const vk::ImageSubresourceRange* r) {
+                          CheckHandle(HandleClearDst | HandleAtReplay,
+                                      reinterpret_cast<u64>(static_cast<VkImage>(image))); // free25d
                           cmd.clearDepthStencilImage(image, layout, &value, count, r);
                       });
     }
 
     void fillBuffer(vk::Buffer dst, vk::DeviceSize offset, vk::DeviceSize size, u32 data) const {
         Native::LockTime::NoteOrdered(Native::LockTime::OrdCopy); // FEAT-SGT-079 (ordered1)
+        CheckHandle(HandleFillDst, reinterpret_cast<u64>(static_cast<VkBuffer>(dst))); // free13
+        Checkpoint(LostBook::CkFill, {H64(dst), offset, size, data}); // free25
         Call([=](vk::CommandBuffer cmd) { cmd.fillBuffer(dst, offset, size, data); });
     }
 
     void updateBuffer(vk::Buffer dst, vk::DeviceSize offset, vk::DeviceSize size,
                       const void* data) const {
         Native::LockTime::NoteOrdered(Native::LockTime::OrdCopy); // FEAT-SGT-079 (ordered1)
+        CheckHandle(HandleFillDst, reinterpret_cast<u64>(static_cast<VkBuffer>(dst))); // free13
+        Checkpoint(LostBook::CkUpdate, {H64(dst), offset, size}); // free25
         if (!ring) {
             direct.updateBuffer(dst, offset, size, data);
             return;
@@ -984,6 +1161,28 @@ public:
     }
 
 private:
+    /// FEAT-SGT-079 (free25, SHADGT_LOST_CHECKPOINTS=1): a checkpoint before the command, with its record
+    /// (vk_lost_book.h). One relaxed load when off.
+    u64 Checkpoint(u32 kind, const std::array<u64, 6>& a = {}) const {
+        if (!LostBook::CommandsOn()) [[likely]] return 0;
+        const u32 where = !ring ? 3u : slot ? 2u : target == CmdTarget::Upload ? 1u : 0u;
+        // free25b: the record waits outside the ring; the ring carries its number only.
+        const u64 serial = LostBook::StoreNote(LostBook::NoteNow(kind, where, a));
+        Call([serial](vk::CommandBuffer cmd) { LostBook::SetCommandCheckpoint(cmd, serial); });
+        return serial; // FEAT-SGT-079 (free25d): its attachments' record (NotePass) is found by it
+    }
+    static void NoteVertexBinds(u32 first, u32 count, const vk::Buffer* buffers, const vk::DeviceSize* offsets) {
+        if (!LostBook::CommandsOn()) [[likely]] return;
+        std::array<u64, 2> b{}, o{};
+        for (u32 i = 0; i < count && first + i < 2; ++i) b[i] = H64(buffers[i]), o[i] = offsets[i];
+        LostBook::NoteVertexBind(first, std::min<u32>(count, 2 - std::min<u32>(first, 2)), b.data(), o.data());
+        if (first == 0) LostBook::t_cmd.vertex_count = count;
+    }
+    template <typename H>
+    static u64 H64(H handle) noexcept {
+        return reinterpret_cast<u64>(static_cast<typename H::CType>(handle));
+    }
+
     /// A command without data to copy.
     template <typename F>
     void Call(F&& fn) const {

@@ -12,6 +12,19 @@ void LogWide(const char* what) {
         std::fprintf(stderr, "[wide] %s\n", what);
     }
 }
+
+// FEAT-SGT-079 (free13): what a depth/stencil pass clears if its replayed begin takes the HTILE's
+// pending clear (the flags already set are what holds if it does not), with the clear values.
+void DepthClearIf(RenderAttachment& db, const AmdGpu::Regs& regs, VAddr htile) {
+    const auto aspects = DepthStencilClearAspects(regs.depth_buffer, regs.depth_control,
+                                                  regs.depth_render_control, true);
+    const bool depth = db.has_depth && bool(aspects & vk::ImageAspectFlagBits::eDepth);
+    const bool stencil = db.has_stencil && bool(aspects & vk::ImageAspectFlagBits::eStencil);
+    db.clear_meta = htile;
+    db.clear_if = (depth ? 1u : 0u) | (stencil ? 2u : 0u);
+    if (depth) db.clear_value[0] = std::bit_cast<u32>(regs.depth_clear);
+    if (stencil) db.clear_value[1] = regs.stencil_clear;
+}
 } // namespace
 
 
@@ -114,6 +127,7 @@ void NativeRenderer::SyncUiReads(std::span<const Shader::Info* const> stages) {
             }
             const auto sharp = image.GetSharp(*stage);
             if (UiHires::KnownAddress(sharp.Address())) {
+                Native::LockTime::FreeTake(Native::LockTime::FreeRareWork); // FEAT-SGT-079 (free7): not audited free
                 ResolveUiDisplay(sharp.Address(), !image.is_written);
             }
         }
@@ -151,8 +165,8 @@ void NativeRenderer::SyncUiRange(VAddr address, u64 size, bool keep) {
 bool NativeRenderer::PrepareUiTarget(Targets& targets, const GraphicsPipeline& pipeline) {
     auto& state = UiHires::Get();
     UiHires::DrawMapping().scale = 0.f; // FEAT-SGT-079: per recorder thread
-    hud_spread = false;
-    menu_ui = false;
+    Ctx().hud_spread = false;
+    Ctx().menu_ui = false;
     const bool ui_layer = pipeline.GetGraphicsKey().color_buffers[0].hdr_ui_layer;
     if (!UiHires::Enabled()) {
         return !ui_layer;
@@ -274,16 +288,16 @@ bool NativeRenderer::PrepareUiTarget(Targets& targets, const GraphicsPipeline& p
         // RACE-002: once the race has ended the results keep their 16:9 layout.
         if (!full && UiHires::Wide() && RytyHudSpread() &&
             (race_view_settled || replay_any_camera) && !Ryty::Camera::RaceFinished()) {
-            hud_spread = true; // WIDE-005
+            Ctx().hud_spread = true; // WIDE-005
             WideHud::passes = state.frames;
-            hud_rect = UiHires::UiRect(proxy);
+            Ctx().hud_rect = UiHires::UiRect(proxy);
             proxy.spread = true;
         } else if (!full && UiHires::Wide() && proxy.phase == UiHires::Phase::Ui &&
                    !RytyGtsRaceSession()) {
-            menu_ui = true; // WIDE-019
+            Ctx().menu_ui = true; // WIDE-019
             WideHud::menu_frame = state.frames; // WIDE-025
-            hud_rect = UiHires::UiRect(proxy);
-            hud_image = ui_layer ? vk::Image{} : vk::Image{proxy.image};
+            Ctx().hud_rect = UiHires::UiRect(proxy);
+            Ctx().hud_image = ui_layer ? vk::Image{} : vk::Image{proxy.image};
             hud_size = proxy.size;
         }
         if (++ui_draws == 1) {
@@ -299,6 +313,7 @@ bool NativeRenderer::PrepareUiTarget(Targets& targets, const GraphicsPipeline& p
 
 bool NativeRenderer::TargetsFromMemo(const AmdGpu::Regs& regs, const GraphicsPipeline& pipeline,
                                      Targets& out) {
+    const bool downstream = ClearsDownstream(); // FEAT-SGT-079 (free13)
     TargetsMemo& m = Ctx().targets_memo;
     const auto& key = pipeline.GetGraphicsKey();
     if (!m.valid ||
@@ -342,10 +357,14 @@ bool NativeRenderer::TargetsFromMemo(const AmdGpu::Regs& regs, const GraphicsPip
         Native::StampUse(*entry, frame); // FEAT-SGT-079 (stamps1)
         ApplyRewrite(*entry); // NAT-120
         auto& attachment = out.state.color_attachments[cb];
-        const bool is_clear = m.cmasks[cb] != 0 && TakeClearedMeta(m.cmasks[cb]);
+        // FEAT-SGT-079 (free13): downstream, the pass begin takes it when replayed.
+        const bool pending = downstream && m.cmasks[cb] != 0;
+        const bool is_clear = !downstream && m.cmasks[cb] != 0 && TakeClearedMeta(m.cmasks[cb]);
+        attachment.clear_meta = pending ? m.cmasks[cb] : 0;
+        attachment.clear_if = pending ? 1u : 0u;
         attachment.clear_value =
-            is_clear ? LiverpoolToVK::ColorBufferClearValue(regs.color_buffers[cb]).color.uint32
-                     : std::array<u32, 4>{};
+            is_clear || pending ? LiverpoolToVK::ColorBufferClearValue(regs.color_buffers[cb]).color.uint32
+                                : std::array<u32, 4>{};
         attachment.is_clear = is_clear;
     }
     if (auto* entry = const_cast<Native::ImageEntry*>(out.depth)) {
@@ -355,7 +374,7 @@ bool NativeRenderer::TargetsFromMemo(const AmdGpu::Regs& regs, const GraphicsPip
         SyncDepthTwin(*entry); // FIX-212
         bool meta_clear = false;
         if (m.htile != 0) {
-            meta_clear = TakeClearedMeta(m.htile);
+            meta_clear = !downstream && TakeClearedMeta(m.htile); // free13: or the pass begin's
             if (!meta_clear && m.htile_meta && !entry->from_cpu &&
                 entry->write_version.load(std::memory_order_relaxed) == 0) {
                 meta_clear = true; // FIX-156
@@ -375,6 +394,9 @@ bool NativeRenderer::TargetsFromMemo(const AmdGpu::Regs& regs, const GraphicsPip
             db.clear_value[1] = stencil_clear ? regs.stencil_clear : 0u;
             db.stencil_clear = stencil_clear;
         }
+        db.clear_meta = 0;
+        db.clear_if = 0;
+        if (downstream && m.htile != 0) DepthClearIf(db, regs, m.htile); // FEAT-SGT-079 (free13)
     }
     NATIVE_DIAGNOSTIC(++stats.targets_reused);
     return true;
@@ -388,8 +410,36 @@ bool NativeRenderer::ResolveTargets(const AmdGpu::Regs& regs, const GraphicsPipe
         return !(env && env[0] == '0');
     }();
     const bool memo = reuse && Native::WatchedTextures().empty() && !r.FrameDumpActive();
+    // FEAT-SGT-079 (free13): this draw's decision serial, carried by its pass begins.
+    const bool downstream = ClearsDownstream();
+    if (downstream) t_clear_serial = NextClearSerial();
     if (memo && TargetsFromMemo(regs, pipeline, out)) return true;
-    Native::LockTime::NoteFreeRead(Native::LockTime::FreeTargetsOffMemo); // FEAT-SGT-079 (free1)
+    // FEAT-SGT-079 (free25): a free draw finds its targets as the memo's hit does (its pictures stamped, their
+    // rewrites applied, clears by the pass begin downstream); it takes `mutex` only where it makes a picture
+    // or a view (FreeTake, no lock held), or a larger picture supersedes the one found (MarkReused's change,
+    // taken outside the registry's lock). SHADGT_RECORDER_B_FREE25=0: the take here, as free24.
+    namespace L = Native::LockTime;
+    const bool free_found = L::Free25On() && L::FreeLock::Unlocked() && downstream;
+    if (free_found) {
+        Native::LockTime::Count(L::g_free_phase.targets_found);
+    } else {
+        L::NoteFreeRead(L::FreeTargetsOffMemo); // FEAT-SGT-079 (free1)
+    }
+    // Found, or made after `mutex` is taken; a view as View gives it, made after `mutex` is taken.
+    const auto find_target = [&](const VideoCore::ImageInfo& info) {
+        if (!free_found || !L::FreeLock::Unlocked()) return registry->Find(info, true, frame);
+        if (Native::ImageEntry* found = registry->Find(info, true, frame, false)) return found;
+        Native::LockTime::Count(L::g_free_phase.targets_make);
+        L::FreeTake(L::FreeTargetsOffMemo);
+        return registry->Find(info, true, frame);
+    };
+    const auto view_of = [&](const Native::ImageEntry& entry, const VideoCore::ImageViewInfo& info) {
+        if (free_found && L::FreeLock::Unlocked() && !HasView(entry, info, ViewUse::Attachment)) {
+            Native::LockTime::Count(L::g_free_phase.targets_view);
+            L::FreeTake(L::FreeTargetsOffMemo);
+        }
+        return View(entry, info, ViewUse::Attachment);
+    };
     const u64 generation = registry->Generation() + unmap_generation.load(std::memory_order_relaxed);
     bool htile_meta = false;
     const auto& key = pipeline.GetGraphicsKey();
@@ -412,17 +462,18 @@ bool NativeRenderer::ResolveTargets(const AmdGpu::Regs& regs, const GraphicsPipe
             continue;
         }
         const VideoCore::TextureCache::ImageDesc desc{col_buf, r.liverpool->DrawCbExtent(cb)};
-        Native::ImageEntry* entry = registry->Find(desc.info, true, frame);
+        Native::ImageEntry* entry = find_target(desc.info); // FEAT-SGT-079 (free25)
         if (!entry) {
             NATIVE_DIAGNOSTIC(++stats.null_images);
             continue;
         }
         if (ahead_books && entry->made_frame == frame) AheadNote(AheadTargetMade); // FEAT-SGT-079
-        const vk::ImageView view = View(*entry, desc.view_info, ViewUse::Attachment);
+        const vk::ImageView view = view_of(*entry, desc.view_info); // FEAT-SGT-079 (free25)
         if (!view) {
             continue;
         }
         ApplyRewrite(*entry); // NAT-120
+        NoteOrder(OrderTargets, entry->info.guest_address); // FEAT-SGT-079 (free13)
 #if !defined(NDEBUG)
         if (Native::WatchedTexture(entry->info.guest_address, entry->info.guest_address + 1) &&
             Native::WatchSample()) {
@@ -451,13 +502,18 @@ bool NativeRenderer::ResolveTargets(const AmdGpu::Regs& regs, const GraphicsPipe
         const VAddr cmask = col_buf.CmaskAddress();
         bool is_clear = false;
         if (cmask != 0) {
-            known_meta.insert(cmask);
-            is_clear = TakeClearedMeta(cmask);
+            AddKnownMeta(cmask);
+            if (downstream) { // FEAT-SGT-079 (free13): the sequencer decides at the pass begin
+                attachment.clear_meta = cmask;
+                attachment.clear_if = 1;
+            } else {
+                is_clear = TakeClearedMeta(cmask);
+            }
         }
         attachment.image_view = view;
         attachment.clear_value =
-            is_clear ? LiverpoolToVK::ColorBufferClearValue(col_buf).color.uint32
-                     : std::array<u32, 4>{};
+            is_clear || attachment.clear_meta ? LiverpoolToVK::ColorBufferClearValue(col_buf).color.uint32
+                                              : std::array<u32, 4>{};
         attachment.is_clear = is_clear;
     }
     auto& db = state.depth_stencil_attachment;
@@ -470,15 +526,15 @@ bool NativeRenderer::ResolveTargets(const AmdGpu::Regs& regs, const GraphicsPipe
                                                       regs.depth_control, htile,
                                                       r.liverpool->DrawDbExtent()};
         htile_meta = desc.info.meta_info.htile_addr != 0;
-        Native::ImageEntry* entry = registry->Find(desc.info, true, frame);
+        Native::ImageEntry* entry = find_target(desc.info); // FEAT-SGT-079 (free25)
         if (ahead_books && entry && entry->made_frame == frame) AheadNote(AheadTargetMade); // FEAT-SGT-079
-        const vk::ImageView view =
-            entry ? View(*entry, desc.view_info, ViewUse::Attachment) : vk::ImageView{};
+        const vk::ImageView view = entry ? view_of(*entry, desc.view_info) : vk::ImageView{}; // free25
         if (view) {
             ApplyRewrite(*entry); // NAT-120
             SyncDepthTwin(*entry); // FIX-212
             if (regs.depth_buffer.StencilValid() && entry->info.props.has_stencil) {
                 std::scoped_lock stencil_lock{stencil_owners_mutex}; // FEAT-SGT-079
+                Native::LockTime::LeafHold leaf_hold_536{Native::LockTime::LeafStencilOwners}; // FEAT-SGT-079 (free26)
                 auto& owners = stencil_owners[regs.depth_buffer.StencilAddress()];
                 if (std::ranges::find(owners, entry) == owners.end()) {
                     owners.push_back(entry);
@@ -488,8 +544,9 @@ bool NativeRenderer::ResolveTargets(const AmdGpu::Regs& regs, const GraphicsPipe
             bool fresh = false;
             htile_meta = desc.info.meta_info.htile_addr != 0; // OPT-013
             if (htile != 0) {
-                known_meta.insert(htile);
-                meta_clear = TakeClearedMeta(htile);
+                AddKnownMeta(htile);
+                // FEAT-SGT-079 (free13): downstream, the take is the pass begin's (replayed).
+                meta_clear = !downstream && TakeClearedMeta(htile);
                 // FIX-156: a depth buffer with HTILE the GPU never drew into starts out cleared,
                 // as in the old renderer (a new depth image's HTILE counts as cleared). The game
                 // fast-clears the HTILE before the first pass that uses the buffer, while that
@@ -546,6 +603,7 @@ bool NativeRenderer::ResolveTargets(const AmdGpu::Regs& regs, const GraphicsPipe
                 db.has_stencil = true;
                 db.stencil_clear = stencil_clear;
             }
+            if (downstream && htile != 0) DepthClearIf(db, regs, htile); // FEAT-SGT-079 (free13)
             width = std::min<u32>(width, std::min(entry->info.size.width, desc.info.size.width));
             height =
                 std::min<u32>(height, std::min(entry->info.size.height, desc.info.size.height));

@@ -27,6 +27,7 @@
 #include "video_core/renderdoc.h"
 #include "video_core/renderer_vulkan/vk_platform.h"
 #include "video_core/renderer_vulkan/readback_pixels.h"
+#include "video_core/amdgpu/lock_time.h" // FEAT-SGT-079 (free20): the hang report
 #include "video_core/renderer_vulkan/vk_presenter.h"
 #include "video_core/renderer_vulkan/vk_ui_hires.h"
 #include "video_core/renderer_vulkan/vk_rasterizer.h"
@@ -66,6 +67,7 @@
 #include "ryty_gpu/ryty_diag.h"
 #include "ryty_gpu/ryty_fsr3.h"
 #include "ryty_gpu/ryty_upscaler_status.h"
+#include "ryty_gpu/native/descriptor_dead_handles.h"
 
 namespace Vulkan {
 
@@ -940,6 +942,7 @@ void Presenter::RecreateFrame(Frame* frame, u32 width, u32 height) {
         UNREACHABLE();
     }
     frame->image = vk::Image{unsafe_image};
+    Native::DeadHandles::Born(unsafe_image); // FEAT-SGT-079 (free25d): as texture_cache/image.cpp
     SetObjectName(device, frame->image, "Frame image #{}", frame->id);
 
     const vk::ImageViewCreateInfo view_info = {
@@ -997,6 +1000,7 @@ Frame* Presenter::PrepareLastFrame() {
         vk::Result result;
         {
             const DeviceWaitWatch watched{"wait for the last frame", true}; // FIX-SGT-292
+            const Native::LockTime::WhereScope where{Native::LockTime::AtPresentWait, 1}; // FEAT-SGT-079 (free20)
             result = instance.GetDevice().waitForFences(frame->present_done, false,
                                                         std::numeric_limits<u64>::max());
         }
@@ -2470,6 +2474,7 @@ Frame* Presenter::GetRenderFrame() {
 
     const auto wait = [&]() {
         const DeviceWaitWatch watched{"wait for a free frame", true}; // FIX-SGT-292
+        const Native::LockTime::WhereScope where{Native::LockTime::AtPresentWait, 2}; // FEAT-SGT-079 (free20)
         result = device.waitForFences(frame->present_done, false, std::numeric_limits<u64>::max());
         return result;
     };

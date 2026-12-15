@@ -2214,6 +2214,10 @@ public:
             return;
         }
         cmd = s.cmd;
+        // FEAT-SGT-079 (free21): the book is `mutex`'s: a draw without it takes it before using one.
+        if (o->book.IsOpen() || o->predicate != OcclusionQueryBook::NoSlot) {
+            Native::LockTime::FreeTakeAt(Native::LockTime::PointOcclusion);
+        }
         // DB_COUNT_CONTROL (context register 1): ZPASS_INCREMENT_DISABLE (bit 0) leaves the
         // draw out of the count.
         constexpr u32 DbCountControl = AmdGpu::Regs::ContextRegWordOffset + 1;

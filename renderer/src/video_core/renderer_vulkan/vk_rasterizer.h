@@ -235,8 +235,14 @@ public:
     void LeaveToOwner(bool second);   ///< FEAT-SGT-079
     void PublishLateList();           ///< FEAT-SGT-079 (late publish test)
     bool SecondContextCurrent() const; ///< FEAT-SGT-079
-    void UseSecondRecorderStages() {
-        t_recorder_stages = &second_recorder_stages;
+    /// FEAT-SGT-079 (free6): the calling recorder thread installs, binds and reads through slot
+    /// `slot` (its RecorderStages and each pipeline's draw_stages[slot]); 0 is the first recorder's
+    /// and every other thread's. Static: set at the thread's start, which may come before a
+    /// rasterizer is bound. Before free6 nothing set t_recorder_slot, so every recorder used slot 0
+    /// of each pipeline; and the stages were chosen through `rasterizer`, maybe still null then.
+    static void UseRecorderSlot(u32 slot) {
+        ASSERT(slot < MaxRecorders);
+        t_recorder_slot = slot;
     }
     void SetSelectedPipeline(SelectedPipeline* selected) {
         Rec().selected_pipeline = selected;
@@ -539,15 +545,13 @@ private:
         BufferPlan* buffer_plan{};             ///< PERF-067
         const Common::ReadCapture* read_capture{}; ///< PERF-063 (FEAT-SGT-079: per recorder thread)
     };
-    RecorderStages main_recorder_stages;
-    RecorderStages second_recorder_stages; ///< FEAT-SGT-079: the second recorder thread's
-    /// FEAT-SGT-079: a second recorder thread's own stages, set by that thread; none today.
-    static inline thread_local RecorderStages* t_recorder_stages = nullptr;
+    /// FEAT-SGT-079 (free6): one per recorder slot (t_recorder_slot, UseRecorderSlot).
+    std::array<RecorderStages, MaxRecorders> recorder_stages;
     RecorderStages& Rec() {
-        return t_recorder_stages ? *t_recorder_stages : main_recorder_stages;
+        return recorder_stages[t_recorder_slot];
     }
     const RecorderStages& Rec() const {
-        return t_recorder_stages ? *t_recorder_stages : main_recorder_stages;
+        return recorder_stages[t_recorder_slot];
     }
     // FIX-077 (under the lookup lock): the identity each cache info was last seeded with.
     tsl::robin_map<const Shader::Info*, u64, Common::PointerHash> seeded_infos; ///< PERF-SGT-026

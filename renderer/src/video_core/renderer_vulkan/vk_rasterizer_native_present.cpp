@@ -40,12 +40,18 @@ void NativeRenderer::StampJob(Stream& s) {
         }
         if (map_count) MapListCheck(s, true, number); // FEAT-SGT-079 (SHADGT_RECORDER_B_MAP=1)
         s.job_first = s.job_last = number;
+        // FEAT-SGT-079 (free17): entered in the mark book once the list is begun (BookListBegun).
+        if (s.book_pending_job == 0 || (number != 0 && number < s.book_pending_job)) {
+            s.book_pending_job = number;
+            s.book_pending_owner = AmdGpu::DrawPipe::JobOwner();
+        }
         s.chunk_first = s.chunk_last = chunk;
     } else if (number != 0) {
         if (number != s.job_last && gate_mode.load(std::memory_order_relaxed) != 0) {
             GateSpan(s, number); // FEAT-SGT-079
         }
         if (map_count && number != s.job_last) MapListCheck(s, false, number); // FEAT-SGT-079
+        BookStamp(s, AmdGpu::DrawPipe::JobOwner(), number); // FEAT-SGT-079 (free17)
         if (s.job_first == 0) {
             s.job_first = number;
             s.chunk_first = chunk;
@@ -58,8 +64,41 @@ void NativeRenderer::StampJob(Stream& s) {
     }
 }
 
+bool NativeRenderer::LifeOn() {
+    static const bool on = [] {
+        const char* env = std::getenv("SHADGT_RECORDER_B_LIFE");
+        return Native::LockTime::Free25On() && !(env && env[0] == '0');
+    }();
+    return on;
+}
+
+void NativeRenderer::LifeResolve(u64 id, u64 tick) {
+    // FEAT-SGT-079 (free25d): the sequencer resolved S3 mark `id` (its lists ran, submit `tick`). Written
+    // whether or not a ListMark took it yet (one taking it later finds it resolved).
+    LifeMarks& l = life_marks;
+    std::scoped_lock lock{l.mutex};
+    LifeMarks::Entry& e = l.table[id & (LifeMarks::Size - 1)];
+    if (e.id != id) e = {id, 0, 0, false};
+    e.tick = tick;
+    e.resolved = true;
+    l.resolved.fetch_add(1, std::memory_order_relaxed);
+}
+
 u64 NativeRenderer::ListMark(u64 tick) {
     Scheduler::MergeFollow& f = merge_follow;
+    // FEAT-SGT-079 (free25d): the lists ListMark below names are only the open ones of contexts 0 and 1;
+    // an owner with none open but lists published and not yet run was not waited for (an image view
+    // given up then was destroyed once `tick` was done, possibly before such a list ran).
+    if (life_marks.on.load(std::memory_order_acquire)) {
+        const u64 id = TakeRetireMark();
+        LifeMarks& l = life_marks;
+        std::scoped_lock lock{l.mutex};
+        LifeMarks::Entry& e = l.table[id & (LifeMarks::Size - 1)];
+        if (e.id != id) e = {id, 0, 0, false};
+        e.floor = std::max(e.floor, tick);
+        l.made.fetch_add(1, std::memory_order_relaxed);
+        return LifeMarkBit | id;
+    }
     if (!ListMarksOn() || !f.stamps[0].signal) {
         return tick;
     }
@@ -96,6 +135,27 @@ u64 NativeRenderer::ListMark(u64 tick) {
 }
 
 bool NativeRenderer::MarkFree(u64 mark, u64 done) {
+    if ((mark & (ListMarkBit | LifeMarkBit)) == LifeMarkBit) { // FEAT-SGT-079 (free25d)
+        const u64 id = mark & ~LifeMarkBit;
+        LifeMarks& l = life_marks;
+        std::scoped_lock lock{l.mutex};
+        const LifeMarks::Entry& e = l.table[id & (LifeMarks::Size - 1)];
+        if (e.id != id) {
+            // Its slot was taken again (65,536 marks on): free once the GPU has run everything submitted.
+            l.wraps.fetch_add(1, std::memory_order_relaxed);
+            return r.scheduler.CurrentTick() <= done + 1;
+        }
+        if (!e.resolved) {
+            l.waits_mark.fetch_add(1, std::memory_order_relaxed);
+            return false;
+        }
+        if (std::max(e.floor, e.tick) > done) {
+            l.waits_tick.fetch_add(1, std::memory_order_relaxed);
+            return false;
+        }
+        l.freed.fetch_add(1, std::memory_order_relaxed);
+        return true;
+    }
     if ((mark & ListMarkBit) == 0) {
         return mark <= done;
     }
@@ -217,6 +277,7 @@ void NativeRenderer::ResolveRetireMarks() {
     // every list it names has run here and its submit is known; it is freed once the latest of
     // those submits (and its own tick + 2) is done.
     if (KeepsOn()) KeepsSequencerSweep(); // FEAT-SGT-079 (KEEPS): keeps due since their marker
+    if (S12() && Native::LockTime::g_free_allowed.load(std::memory_order_relaxed)) S12SequencerSweep(); // FEAT-SGT-079 (free7)
     RetireMarks& k = retire_marks;
     if (k.closed.load(std::memory_order_acquire)) return; // the device frees what is left
     using Follow = Scheduler::MergeFollow;
@@ -267,7 +328,10 @@ void NativeRenderer::ResolveRetireMarks() {
             k.entries.pop_front();
         }
     }
-    for (const auto& [id, tick] : done) device->ResolveRetireMark(id, tick);
+    for (const auto& [id, tick] : done) {
+        device->ResolveRetireMark(id, tick);
+        if (life_marks.on.load(std::memory_order_relaxed)) LifeResolve(id, tick); // FEAT-SGT-079 (free25d)
+    }
 }
 
 void NativeRenderer::InstallRetireMarks() {
@@ -277,6 +341,14 @@ void NativeRenderer::InstallRetireMarks() {
         PrepareOrderLocked();
     }
     device->SetRetireMarks([this] { return TakeRetireMark(); });
+    if (LifeOn()) { // FEAT-SGT-079 (free25d): from here every ListMark is one of these
+        life_marks.table = std::make_unique<LifeMarks::Entry[]>(LifeMarks::Size);
+        life_marks.on.store(true, std::memory_order_release);
+        device->HoldInitedImages(true);
+        LOG_WARNING(Render_Vulkan, "FEAT-SGT-079 free25d: what is given up while lists are recorded (views, kept "
+                                   "sets, pooled images) waits for every list that may still use it to run and its "
+                                   "submit to finish (SHADGT_RECORDER_B_LIFE=0: as free25c)");
+    }
     LOG_WARNING(Render_Vulkan, "FEAT-SGT-079: S3: objects given up while two contexts record are freed "
                                "once every list that may use them has run and its submit is done");
 }
@@ -529,7 +601,11 @@ void NativeRenderer::PublishOrdered(CommandRing* own, u64 start, u64 end,
     if (MergeFollowOn()) {
         using Follow = Scheduler::MergeFollow;
         Follow& f = merge_follow;
-        if (!order_run_open) {
+        if (!order_run_open && FreeRoutesRuns()) {
+            // FEAT-SGT-079 (free4): out of turn the first owner may be recording on the main ring:
+            // the list waits in its queue for the run the first owner opens when asked.
+            FreeAskRun();
+        } else if (!order_run_open) {
             // FEAT-SGT-079: the second owner's thread finds no run open (one was opened at the
             // first owner's hand-over, and closed since): it still opens one, counted.
             if (AmdGpu::Liverpool::OnSecondRecorder()) ++second_run_opens;
@@ -582,6 +658,9 @@ void NativeRenderer::PublishOrdered(CommandRing* own, u64 start, u64 end,
             l.first = first;
             l.last = last;
             l.guess = guess;
+            l.book_key = s ? s->book_key : 0; // FEAT-SGT-079 (free17): still unpublished
+            l.book_low = s ? s->book_low : decltype(l.book_low){};
+            t_book_held_key = l.book_key;
             f.late_state.fetch_add(1, std::memory_order_release);
             AmdGpu::DrawPipe::SetLateListDue(
                 u64(std::chrono::duration_cast<std::chrono::nanoseconds>(
@@ -591,15 +670,17 @@ void NativeRenderer::PublishOrdered(CommandRing* own, u64 start, u64 end,
             ++order_published;
             return;
         }
-        PushMerged(context, own, start, end, list, first, last, guess);
+        PushMerged(context, own, start, end, list, first, last, guess, s && s->hud);
         if (merge_follow.requests_on) {
             // FEAT-SGT-079 (S2): after the list, the tick its publisher allotted it.
             PushRequestLocked(context, Follow::ListEnd, {guess, s ? s->commands : 0, 0}, last);
         }
         // The list is in the queue: this owner's mark may move again (unless it has another
         // list open).
-        const Stream& open = context ? b_record_context->stream : main_record_context.stream;
-        AmdGpu::DrawPipe::SetOwnerListOpen(context, &open != s && open.list != nullptr);
+        // FEAT-SGT-079 (free13): any of the owner's lists still open other than this one, its HUD
+        // lists too: a HUD list holds commands of jobs already counted done, and a mark past them
+        // let the other owner's lone list go ahead of them ("by mark").
+        RefreshOwnerMark(context, s); // FEAT-SGT-079 (free15): as free13, plus the floor
         ++order_published;
         return;
     }
@@ -647,6 +728,7 @@ void NativeRenderer::PrepareOrderLocked() {
             f.queue[0].table = std::make_unique<Follow::Entry[]>(Follow::Size);
             f.queue[1].table = std::make_unique<Follow::Entry[]>(Follow::Size);
             f.stops = std::make_unique<Follow::Stop[]>(Follow::Size);
+            f.free_runs = Native::LockTime::FreeConfigured() >= 2; // FEAT-SGT-079 (free4): before the first run
             if (ListMarksOn()) {
                 list_marks.table = std::make_unique<ListMarks::Entry[]>(ListMarks::Size);
                 f.stamps[1].signal = std::make_unique<std::atomic<u64>[]>(Follow::StampSize);
@@ -753,11 +835,22 @@ void NativeRenderer::PushRequestLocked(u32 context, u32 kind, const std::array<u
         // The command thread is a whole queue behind: as a full list queue does (counted). With
         // no run open nothing would empty it: one is opened first.
         d.req_full.fetch_add(1, std::memory_order_relaxed);
-        if (!order_run_open) {
+        // FEAT-SGT-079 (free4): out of turn the second owner asks the first for the run; after 100 ms
+        // (the first may wait for `mutex` this thread holds) it opens it itself (FreeSpaceWait's rule).
+        const bool ask = !order_run_open && FreeRoutesRuns();
+        if (ask) {
+            FreeAskRun();
+        } else if (!order_run_open) {
             if (AmdGpu::Liverpool::OnSecondRecorder()) ++second_run_opens;
             OpenMergedRunLocked();
         }
+        const auto asked_at = std::chrono::steady_clock::now();
         while (at - q.tail.load(std::memory_order_acquire) >= Follow::Size) {
+            if (ask && !order_run_open && std::chrono::steady_clock::now() - asked_at >= std::chrono::milliseconds{100}) {
+                OpenMergedRunLocked(); // under order_mutex here
+                free_run_last_resort.fetch_add(1, std::memory_order_relaxed);
+                Native::LockTime::FreeFallback(3);
+            }
             std::this_thread::yield();
         }
     }
@@ -784,7 +877,7 @@ void NativeRenderer::PushRequestLocked(u32 context, u32 kind, const std::array<u
 }
 
 void NativeRenderer::PushMerged(u32 context, CommandRing* own, u64 start, u64 end,
-                                const vk::CommandBuffer* list, u64 first, u64 last, u64 guess) {
+                                const vk::CommandBuffer* list, u64 first, u64 last, u64 guess, bool hud) {
     using Follow = Scheduler::MergeFollow;
     Follow& f = merge_follow;
     Follow::Queue& q = f.queue[context];
@@ -802,11 +895,22 @@ void NativeRenderer::PushMerged(u32 context, CommandRing* own, u64 start, u64 en
     entry.list = list;
     entry.first = first;
     entry.last = last;
+    // FEAT-SGT-079 (free9): the classes the merge cannot order by key (FREE_ALT's phase line).
+    if (first == 0) {
+        f.phase_unnumbered.fetch_add(1, std::memory_order_relaxed);
+    } else {
+        if (first < merge_prev_key[context]) f.phase_raised.fetch_add(1, std::memory_order_relaxed);
+        if (last > first && AmdGpu::DrawPipe::OwnerJobsBefore(1 - context, last) >
+                                AmdGpu::DrawPipe::OwnerJobsBefore(1 - context, first)) {
+            f.phase_spans.fetch_add(1, std::memory_order_relaxed);
+        }
+    }
     entry.key = std::max(first, merge_prev_key[context]);
     merge_prev_key[context] = entry.key;
     entry.need = AmdGpu::DrawPipe::OwnerJobsBefore(1 - context, first);
     entry.seq = merge_seq++;
     entry.guess = guess;
+    entry.tags = hud ? Follow::TagHud : 0u; // FEAT-SGT-079 (free15)
     q.head.store(at + 1, std::memory_order_release);
     t_published_pos = at + 1; // FEAT-SGT-079 (S3): its place, for the list's end work
     t_published_owner = context;
@@ -820,6 +924,210 @@ u32 NativeRenderer::LatePublishEvery() {
     return every;
 }
 
+bool NativeRenderer::OwnerHasOtherListOpen(u32 context, const Stream* except, bool main_counts) {
+    // FEAT-SGT-079 (free13): the owner's main and HUD lists (the late-held list is not open).
+    // SHADGT_RECORDER_B_MARK_HUD: on by default at FREE=2 or 3 (=0 off: the main list only, as
+    // free12; =1 on at any level), a bisect switch for the mark standing still longer.
+    static const bool hud = [] {
+        const char* env = std::getenv("SHADGT_RECORDER_B_MARK_HUD");
+        const u32 level = Native::LockTime::FreeConfigured();
+        return env && *env ? env[0] == '1' : level == 2 || level == 3;
+    }();
+    RecordContext* const owner = context ? b_record_context.get() : &main_record_context;
+    if (!owner) return false;
+    if (!hud) return main_counts && &owner->stream != except && owner->stream.list != nullptr;
+    for (const Stream* open : {&owner->stream, &owner->hud_stream, &owner->hud_black_stream}) {
+        if (open != except && open->list != nullptr) return true;
+    }
+    return false;
+}
+
+bool NativeRenderer::MarkFloorOn() {
+    // FEAT-SGT-079 (free16): opt-in (=1). free15 had it on at FREE 2/3, and the menu met the free12
+    // "by mark" sample again (one list in 20 s); free16 keeps free14's mark by default.
+    static const bool on = [] {
+        const char* env = std::getenv("SHADGT_RECORDER_B_MARK_FLOOR");
+        const u32 level = Native::LockTime::FreeConfigured();
+        return env && env[0] == '1' && (level == 2 || level == 3);
+    }();
+    return on;
+}
+
+static_assert(AmdGpu::MarkBookOwners == AmdGpu::DrawPipe::BookOwners);
+
+bool NativeRenderer::BookKept() {
+    // FEAT-SGT-079 (free17): the book is kept (entries and the must-be-0 check) at a configured FREE of
+    // 2 or 3 whether or not the mark is derived from it (SHADGT_RECORDER_B_MARK_BOOK=0: free16's mark,
+    // checked by the same counter).
+    static const bool kept = [] {
+        const u32 level = Native::LockTime::FreeConfigured();
+        return level == 2 || level == 3;
+    }();
+    return kept;
+}
+
+void NativeRenderer::BookStamp(Stream& s, u32 owner, u64 job) {
+    if (job == 0 || s.book_key == 0 || owner >= s.book_low.size()) return;
+    u64& low = s.book_low[owner];
+    if (low != 0 && low <= job) return;
+    low = job;
+    AmdGpu::DrawPipe::BookHold(owner, s.book_key, job);
+}
+
+void NativeRenderer::BookListBegun(Stream& s) {
+    s.book_low = {};
+    s.book_key = BookKept() ? book_keys.fetch_add(1, std::memory_order_relaxed) + 1 : 0;
+    if (s.book_key != 0) book_lists.fetch_add(1, std::memory_order_relaxed);
+    BookStamp(s, s.book_pending_owner, std::exchange(s.book_pending_job, 0)); // the lowest one
+
+}
+
+void NativeRenderer::BookPublish(u64 key, const std::array<u64, AmdGpu::MarkBookOwners>& low) {
+    if (key == 0) return;
+    // The check first, while this list still holds its jobs: an owner's mark past the lowest job of
+    // it this list holds said "published" for a job that was not (the by-mark list out of order).
+    using Pipe = AmdGpu::DrawPipe;
+    for (u32 o = 0; o < low.size(); ++o) {
+        if (low[o] == 0) continue;
+        const u64 mark = Pipe::OwnerMark(o), before = Pipe::OwnerJobsBefore(o, low[o]);
+        if (mark > before) {
+            static std::atomic<u32> logged{0};
+            if (book_lies[o].fetch_add(1, std::memory_order_relaxed) < 8 &&
+                logged.fetch_add(1, std::memory_order_relaxed) < 8) {
+                LOG_ERROR(Render_Vulkan,
+                          "FEAT-SGT-079 free17: a mark that lied: a list holding owner {}'s job {} published with "
+                          "that owner's mark at {} (its jobs before that job {}, done {}; mark from the book {})",
+                          o, low[o], mark, before, Pipe::OwnerJobsDone(o),
+                          Pipe::book_on.load(std::memory_order_relaxed) ? "yes" : "no");
+            }
+        }
+    }
+    Pipe::BookRelease(key);
+}
+bool NativeRenderer::ComposeByJob() {
+    return AmdGpu::DrawPipe::frame_book_on.load(std::memory_order_relaxed); // FEAT-SGT-079 (free18)
+}
+
+void NativeRenderer::NoteNullStorage(bool image, u32 why, u64 program, u32 stage, u32 binding, u64 address,
+                                     u64 size) {
+    // FEAT-SGT-079 (free18): a storage image is written by the stage that binds it; a buffer by
+    // the shader info's is_written (why = 1). With nullDescriptor a write there is dropped: the
+    // picture or buffer it stood for is left without that write. Counted at every level; logged
+    // (the first 8 written ones of each kind) at a configured FREE of 2 or 3.
+    const bool written = image || why != 0;
+    if (written) LostBook::NoteNullWritten(); // FEAT-SGT-079 (free25): the next checkpoint record's
+    const bool free_now = Native::LockTime::FreeStretchNow();
+    null_storage_split[image ? 2 : written ? 0 : 1].fetch_add(1, std::memory_order_relaxed);
+    if (written && free_now) null_storage_split[image ? 4 : 3].fetch_add(1, std::memory_order_relaxed);
+    if (image) null_image_why[std::min<u32>(why, 8)].fetch_add(1, std::memory_order_relaxed);
+    if (!written || !BookKept()) return;
+    static std::array<std::atomic<u32>, 2> logged{};
+    if (logged[image ? 1 : 0].fetch_add(1, std::memory_order_relaxed) >= 8) return;
+    static constexpr std::array<const char*, 9> kImageWhy{
+        "an empty T# (no address or format)", "not a GPU mapping", "no Vulkan format", "a geometry the device refuses",
+        "no backing memory or an unmapped start", "the special program's slot with no picture",
+        "the registry made no picture", "a picture without storage use, or nothing to read",
+        "a picture found, but no storage view of it"};
+    LOG_ERROR(Render_Vulkan,
+              "FEAT-SGT-079 free18 null storage {} written: program {:#018x} stage {} binding {} at {:#x} {} {}: {}; "
+              "job {} owner {}, {}",
+              image ? "image" : "buffer", program, stage, binding, address, image ? "extent" : "size",
+              image ? fmt::format("{}x{}", size >> 32, size & 0xffffffff) : fmt::format("{:#x}", size),
+              image ? kImageWhy[std::min<u32>(why, 8)]
+                    : address == 0 ? "an empty V# (address 0)" : "an impossible, unmapped or cut range",
+              ClearedMetaJob(), ThreadOwner(),
+              free_now ? "in the draw's stretch without `mutex`" : "holding `mutex`");
+}
+bool NativeRenderer::HudClearHere() {
+    static const bool here = [] {
+        const char* env = std::getenv("SHADGT_RECORDER_B_HUD_CLEAR_HERE");
+        return env && env[0] == '1';
+    }();
+    return here;
+}
+
+void NativeRenderer::PublishAskedHook(u32 owner) {
+    if (NativeRenderer* const self = publish_renderer.load(std::memory_order_acquire)) self->PublishAskedList(owner);
+}
+
+void NativeRenderer::PublishAskedList(u32 owner) {
+    // FEAT-SGT-079 (free16): on the owner's thread, between jobs (a job boundary, before a turn wait,
+    // before sleeping for work). The sequencer was waiting for this owner's mark with a list of it
+    // open: published now, the mark moves as at any publish (RefreshOwnerMark). No wait here.
+    if (!t_ctx || ContextIndex() != owner) {
+        publish_answers[3].fetch_add(1, std::memory_order_relaxed);
+        return;
+    }
+    RecordContext& own = Ctx();
+    if (own.stream.list) {
+        Splice(); // the main list, then its HUD lists
+        publish_answers[0].fetch_add(1, std::memory_order_relaxed);
+    } else if ((own.hud_stream.list || own.hud_black_stream.list) && temporal.hud_batch_open) {
+        Native::LockTime::Lock lock{mutex, Native::LockTime::SiteLists};
+        CloseHudBatch(); // no main list open: the HUD lists alone (no Splice under this lock)
+        publish_answers[1].fetch_add(1, std::memory_order_relaxed);
+    } else {
+        publish_answers[2].fetch_add(1, std::memory_order_relaxed);
+    }
+    // The open flag a publish inside a Splice left standing (its HUD publishes found the main list
+    // still set), or one standing with no list at all: with every list of the owner closed (and
+    // none held back by the late-publish test) the flag goes, and the mark with it (free14's rule:
+    // no list open, the jobs done).
+    const bool held = owner == 1 && late_list.held;
+    if (!own.stream.list && !own.hud_stream.list && !own.hud_black_stream.list && !held &&
+        AmdGpu::DrawPipe::OwnerListOpen(owner)) {
+        AmdGpu::DrawPipe::SetOwnerListOpen(owner, false);
+        publish_answers[4].fetch_add(1, std::memory_order_relaxed);
+    }
+}
+
+void NativeRenderer::RefreshOwnerMark(u32 context, const Stream* except, bool main_counts) {
+    // FEAT-SGT-079 (free15). free13/14 kept the open flag a publish found, and the mark it froze. A
+    // main list's Splice publishes the main list, then its HUD lists while the main list is still
+    // set (it is let go at the Splice's end): the main publish found the HUD lists open (MARK_HUD)
+    // and the HUD publishes found the main list "open", so the flag stayed set with no list open
+    // and the mark stood at its value from before the main list (NoteOwnerJobDone does not move it
+    // while set) until the owner's next publish. With the turn kept the owner then waits for its
+    // turn, and the other owner's requests waited 50 ms each for that mark, every one timing out
+    // (free14, FREE_TURN=1: 110 in 10 s; none with MARK_HUD=0, where the main publish moved it).
+    // Now the mark follows the lists really open: none, the jobs done; some, the owner's jobs before
+    // the lowest job any of them holds (main or HUD, as OwnerHasOtherListOpen counts them; never
+    // down). Recomputed where a list is published and where the main list is let go.
+    const bool open = OwnerHasOtherListOpen(context, except, main_counts);
+    if (!MarkFloorOn()) {
+        AmdGpu::DrawPipe::SetOwnerListOpen(context, open);
+        return;
+    }
+    if (!open && AmdGpu::DrawPipe::OwnerListOpen(context)) mark_unfrozen.fetch_add(1, std::memory_order_relaxed);
+    AmdGpu::DrawPipe::SetOwnerListOpen(context, open);
+    if (!open) return;
+    // Lists still open: the owner's jobs before the lowest job any of them holds are recorded and
+    // in published lists (its jobs run in order on its one thread; a list's jobs are at or after
+    // its first). Unknown (a list with no job number, the late-publish test's held list, or a job
+    // past half the books' window): the mark stays where it is, as before.
+    RecordContext* const owner = context ? b_record_context.get() : &main_record_context;
+    if (!owner || (context == 1 && late_list.held) || !AmdGpu::DrawPipe::JobBooksOn()) return;
+    static const bool hud = [] {
+        const char* env = std::getenv("SHADGT_RECORDER_B_MARK_HUD");
+        const u32 level = Native::LockTime::FreeConfigured();
+        return env && *env ? env[0] == '1' : level == 2 || level == 3;
+    }();
+    u64 low = ~u64{0};
+    for (const Stream* s : {&owner->stream, &owner->hud_stream, &owner->hud_black_stream}) {
+        if (s == except || s->list == nullptr) continue;
+        // Only what OwnerHasOtherListOpen counted as open.
+        if (s == &owner->stream ? !hud && !main_counts : !hud) continue;
+        if (s->job_first == 0) return;
+        low = std::min(low, s->job_first);
+    }
+    if (low == ~u64{0}) return;
+    const u64 taken = AmdGpu::DrawPipe::JobsTaken();
+    if (taken > low && taken - low >= AmdGpu::DrawPipe::JobBooksWindow() / 2) return;
+    if (AmdGpu::DrawPipe::RaiseOwnerMark(context, AmdGpu::DrawPipe::OwnerJobsBefore(context, low))) {
+        mark_floor_raised.fetch_add(1, std::memory_order_relaxed);
+    }
+}
+
 void NativeRenderer::PublishLateLocked(bool closing) {
     LateList& l = late_list;
     if (!l.held) {
@@ -829,7 +1137,9 @@ void NativeRenderer::PublishLateLocked(bool closing) {
     // the first owner published meanwhile; then the second owner's mark may move.
     l.held = false;
     PushMerged(1, l.ring, l.start, l.end, l.list, l.first, l.last, l.guess);
-    AmdGpu::DrawPipe::SetOwnerListOpen(1, b_record_context->stream.list != nullptr);
+    BookPublish(std::exchange(l.book_key, 0), l.book_low); // FEAT-SGT-079 (free17): in its queue now
+    book_late.fetch_add(1, std::memory_order_relaxed);
+    RefreshOwnerMark(1, nullptr); // free13: HUD lists too (free15: and the floor)
     merge_follow.late_state.fetch_add(1, std::memory_order_release);
     AmdGpu::DrawPipe::SetLateListDue(0);
     ++(closing ? l.early : l.published);
@@ -979,6 +1289,20 @@ void NativeRenderer::ExecuteList(const CmdBuf& list, const Stream* s) {
             }
         }
     } publish_note{s && S3() ? this : nullptr, s};
+    // FEAT-SGT-079 (free17): once the list is in its queue (or recorded in order), it leaves the mark
+    // book; a list the late-publish test holds leaves it when it is pushed (PublishLateLocked).
+    struct BookNote {
+        NativeRenderer* n;
+        const Stream* s;
+        ~BookNote() {
+            if (!n || s->book_key == 0) return;
+            if (t_book_held_key == s->book_key) {
+                t_book_held_key = 0;
+                return;
+            }
+            n->BookPublish(s->book_key, s->book_low);
+        }
+    } book_note{s && BookKept() ? this : nullptr, s};
     if (publish_note.n) t_published_pos = 0;
     if (CommandRing* own = list.Ring(); own && (own == b_ring.get() || own == a_ring.get())) {
         // FEAT-SGT-079: a context's own ring up to here (the list's commands, its binds'
@@ -1189,6 +1513,20 @@ void NativeRenderer::ExecuteList(const CmdBuf& list, const Stream* s) {
                                                 f.queue[1].head.load(std::memory_order_relaxed) -
                                                     f.stamps[1].stamped.load(std::memory_order_relaxed),
                                                 take(f.guess_same), take(f.guess_later), take(f.guess_earlier));
+                                    if (life_marks.on.load(std::memory_order_relaxed)) { // FEAT-SGT-079 (free25d)
+                                        LifeMarks& l = life_marks;
+                                        LOG_WARNING(Render_Vulkan,
+                                                    "FEAT-SGT-079 free25d lifetime in 10 s: marks taken {} (S3 retire "
+                                                    "marks), resolved by the sequencer {}; frees that waited for the "
+                                                    "lists to run {}, for the submit to finish {}; freed {}; table slots "
+                                                    "taken again {} (freed once everything submitted was done); pool "
+                                                    "takes refused while cooling {} (a new image made instead); images "
+                                                    "whose destroy waited for the submit of a list that took their "
+                                                    "first layout change after their give-up {}",
+                                                    take(l.made), take(l.resolved), take(l.waits_mark),
+                                                    take(l.waits_tick), take(l.freed), take(l.wraps),
+                                                    take(recycle_cooling), device->TakeInitHeld());
+                                    }
                                 }
                                 Native::LockTime::Lock marks_lock{mutex, Native::LockTime::SiteLists}; // FEAT-SGT-079 (LOCKTIME)
                                 LOG_WARNING(Render_Vulkan,
@@ -1228,7 +1566,8 @@ void NativeRenderer::ExecuteList(const CmdBuf& list, const Stream* s) {
         if (merge_follow.late_state.load(std::memory_order_relaxed) & 1) {
             CloseOrderedRun(); // FEAT-SGT-079 (late publish test): the held list first, as its emit would
         }
-        AmdGpu::DrawPipe::SetOwnerListOpen(ContextIndex() != 0, false);
+        // FEAT-SGT-079 (free13): unless another of its lists (a HUD list) is still open.
+        RefreshOwnerMark(ContextIndex() != 0, s, false); // free15: and the floor
     }
     r.scheduler.CommandBuffer().executeCommands(list);
 }
@@ -1236,6 +1575,7 @@ void NativeRenderer::ExecuteList(const CmdBuf& list, const Stream* s) {
 void NativeRenderer::Splice(std::source_location where) {
     Native::OrderedTiming::Scope ordered_timing{Native::OrderedTiming::Splice}; // DIAG-SGT-023
     Native::LockTime::Lock lock{mutex, Native::LockTime::SiteLists}; // FEAT-SGT-079 (LOCKTIME)
+    if (validate) [[unlikely]] ValFlush(); // FEAT-SGT-079 (free4): the answers go before their list ends
     CtxCheck(2);
     if (MarksOn() || SubmitPositionsOn()) {
         NoteMarksSubmit();
@@ -1305,6 +1645,7 @@ void NativeRenderer::Splice(std::source_location where) {
     }
     if (!wrapped) {
         ExecuteList(s.cmd, &s); // FEAT-SGT-079
+        s.book_key = 0; // FEAT-SGT-079 (free17): released; a stamp before the next list waits for it
     }
     // FEAT-SGT-079 (S3): the list's place in its owner's merge queue (0: not merged, its tick is
     // known here). Its end work below waits for the submit that really carries it.
@@ -1453,6 +1794,8 @@ void NativeRenderer::Splice(std::source_location where) {
     device->Collect(); // objects the GPU finished with (staging buffers of uploads)
     s.wrapped_list.reset();
     s.list = nullptr;
+    // FEAT-SGT-079 (free15): the main list is let go only here, after its HUD lists were published.
+    if (MergeFollowOn() && MarkFloorOn()) RefreshOwnerMark(ContextIndex() != 0, nullptr);
     s.cmd = CmdBuf{};
     s.rendering = false;
     ++s.serial;        // OPT-015: the list's upload memory retires with it
@@ -1838,6 +2181,27 @@ static void ReportOrderedWork(u32 slots, double per, double ticks_per_ns, double
                 fr(fd[FH + FB + FE + 1]), fr(fd[FH + FB + FE]));
 }
 
+// FEAT-SGT-079 (free1): the free marks' names, in lock_time.h's FreeRead order (free6: and its take points).
+static constexpr std::array<const char*, Native::LockTime::FreeReads> kFreeReadNames{
+    "texture extent clamp*", "bind hash*", "HUD batch flag*", "per-frame drop flag*", "ahead arena counters*",
+    "texture hit quiet test", "buffer hit stamped in place", "rewrite flags", "rewrite work",
+    "new list", "targets off the memo", "write-backs with GPU writes", "prepare images with work",
+    "long sets upkeep", "per-frame drop due", "mirror with dirty pages", "HUD batch closed", "picture written (write clock)",
+    "fill history forgotten", "CPU write-back Admit/OverLimit", "write-back queued", "pipeline full lookup",
+    "long set unlocked", "S8 way back applied", "layer change applied", "mirror live index", "mirror candidate path (unused)",
+    "view checks (check-only, not touched)", "region refresh work", "mirror intents emitted",
+    "snapshot path not read", "import work", "HUD batch opened", "region live index",
+    "write-back already queued (list read)", "one-off or no pipeline (free6)", "draw tail past the pipeline (free6)",
+    "indirect arguments (free7)", "display, HUD map, DLSS, composition or dump (free7)",
+    "map lock taken exclusively (free7)", "rare work: stand-in, depth twin, hi-res UI (free7)",
+    "past the bindings (free7)"};
+// FEAT-SGT-079 (ordered1): the ordered bits' names, in lock_time.h's order.
+static constexpr std::array<const char*, Native::LockTime::OrdBits> kOrdBitNames{
+    "region", "mirror", "buffer generation", "registry", "view", "pipeline", "sampler",
+    "pending writes/mirrors", "write-back", "picture state", "copy/fill/clear", "barrier",
+    "global barrier", "page take", "[c] stamps", "[c] sampler line", "[c] shared set", "[c] layer check",
+    "[c] mirror queued"};
+
 // FEAT-SGT-079 (free1, SHADGT_RECORDER_B_FREE=1 with SHADGT_RECORDER_B_LOCKTIME=1; stage 1, counting
 // only): the draw jobs that are free candidates, what they turned out to do, and the state only
 // `mutex` protects that the ones with no hard bit touched (the read inventory's sites and marks).
@@ -1896,16 +2260,7 @@ static void ReportFreeJobs(u32 slots, double per, double ticks_per_ns, bool prim
     static constexpr std::array<const char*, P> phases{"map", "picture", "pipeline", "binding", "emit", "writeback",
                                                        "bind stages", "bind vertices", "bind pass", "bind prepared",
                                                        "none"};
-    static constexpr std::array<const char*, Rd> reads{
-        "texture extent clamp*", "bind hash*", "HUD batch flag*", "per-frame drop flag*", "ahead arena counters*",
-        "texture hit quiet test", "buffer hit stamped in place", "rewrite flags", "rewrite work",
-        "new list", "targets off the memo", "write-backs with GPU writes", "prepare images with work",
-        "long sets upkeep", "per-frame drop due", "mirror with dirty pages", "HUD batch closed", "picture written (write clock)",
-        "fill history forgotten", "CPU write-back Admit/OverLimit", "write-back queued", "pipeline full lookup",
-        "long set unlocked", "S8 way back applied", "layer change applied", "mirror live index", "mirror candidate path (unused)",
-        "view checks (check-only, not touched)", "region refresh work", "mirror intents emitted",
-        "snapshot path not read", "import work", "HUD batch opened", "region live index",
-        "write-back already queued (list read)"};
+    const auto& reads = kFreeReadNames;
     // free2: the freed class clean once batches 1 to k are converted (1: one-value globals, 2: picture
     // state, 3: none left (its marks are work), 4: lookup sites); work found (rewrite, new list, ...) and
     // the sites left in the mask stay.
@@ -1967,6 +2322,435 @@ static void ReportFreeJobs(u32 slots, double per, double ticks_per_ns, bool prim
                 by_read.empty() ? "none" : by_read, sole.empty() ? "none" : sole, batches, by_slot.empty() ? "none" : by_slot, bound_clean, bound_easy,
                 fr(d[oRo]), ms(d[oRoN]), fr(d[oRoGb]), ms(d[oRoGbN]), fr(d[oRo] - d[oRoGb]),
                 ms(d[oRoN] - d[oRoGbN]));
+}
+// FEAT-SGT-079 (free4, SHADGT_RECORDER_B_FREE=2 or 3 with LOCKTIME=1): once a frame (the thread that
+// counts it, under `mutex`). The prerequisites (once); the fall-back to level 1 (logged once); the
+// levels this window's frames ran at (the 10 s lines' tag); every 10 s the free4 counts; and with
+// SHADGT_RECORDER_B_FREE_ALT=<seconds>, the level alternates between 1 and the configured one, each
+// phase ending at a frame with one line. The switch is by job number (from a little past the highest
+// job taken): a level-1 job then waits, by the turn, for every earlier job of the other owner, so
+// no level-1 job overlaps a free one. The phase line's figures come from the LOCKTIME slots.
+void NativeRenderer::FreeFrame() {
+    namespace L = Native::LockTime;
+    using Clock = std::chrono::steady_clock;
+    if (L::FreeConfigured() < 2) return;
+    FreeCheckAllowed();
+    const u64 taken = AmdGpu::DrawPipe::JobsTaken();
+    L::g_free_levels_seen.fetch_or(1u << L::FreeLevelOf(taken + 1), std::memory_order_relaxed);
+    // FEAT-SGT-079 (free7): a fall-back lasts to the phase's end (FREE_ALT; without it, to the run's
+    // end), logged once per cause and point: the take point, the kind of thread holding `mutex`.
+    static u32 fell_seen = 0; // the fall-back g_free_fallback held at the last look
+    if (const u32 why = L::g_free_fallback.load(std::memory_order_relaxed); why != 0 && why != fell_seen) {
+        fell_seen = why;
+        const u32 at = L::g_free_fallback_at.load(std::memory_order_relaxed);
+        static std::unordered_set<u32> logged_at;
+        if (logged_at.size() < 64 && logged_at.insert(why << 16 | (at & 0xffff)).second) {
+            const u32 cause = at >> 8, point = at & 0xff;
+            const std::string where =
+                at == ~0u                         ? std::string{"no take point"}
+                : cause == 0 && point < L::FreeReads ? fmt::format("mark or take point \"{}\"", kFreeReadNames[point])
+                : cause == 1 && point < L::OrdBits   ? fmt::format("hard bit {}", kOrdBitNames[point])
+                : cause == 2 && point < Native::OrderedTiming::SiteCount
+                    ? fmt::format("site {}", Native::OrderedTiming::kName[point])
+                    : fmt::format("cause {} point {}", cause, point);
+            const u8 holder = L::g_free_fallback_holder.load(std::memory_order_relaxed);
+            static constexpr std::array<const char*, 5> kinds{"other (game, present, idle)", "recorder",
+                                                                "sequencer", "mapping change", "none known"};
+            LOG_WARNING(Render_Vulkan,
+                        "FEAT-SGT-079 free7: fell back to level 1 until the phase ends{}: {}; at {}, `mutex` held "
+                        "then by: {}",
+                        L::g_free_switch.load(std::memory_order_relaxed) != 0 ? "" : " (no FREE_ALT: the run's end)",
+                        why == 1 ? "a draw without `mutex` waited 10 s for it at a take point (and kept waiting)"
+                                 : "the second owner opened a run itself (it waited 100 ms with its list in "
+                                   "no run)",
+                        where, kinds[std::min<u32>(holder, 4)]);
+        }
+    }
+    const auto now = Clock::now();
+    // The free4 counts, every 10 s.
+    static Clock::time_point counts_since = now;
+    static u64 counts_ticks = L::Ticks();
+    if (L::Timed() && now - counts_since >= std::chrono::seconds{10}) { // free30: a line only when timed
+        const double ticks_per_ns = double(L::Ticks() - counts_ticks) /
+                                    std::max(1.0, std::chrono::duration<double, std::nano>(now - counts_since).count());
+        const auto take = [](std::atomic<u64>& v) { return v.exchange(0, std::memory_order_relaxed); };
+        auto& e = L::g_free_esc;
+        auto& f = merge_follow;
+        LOG_WARNING(Render_Vulkan,
+                    "FEAT-SGT-079 free4 in 10 s (level {}{}): draws run without `mutex` {}; they took it at a free "
+                    "mark {}, a hard ordered bit {}, a mutex-only site {}, a main-ring command {}; reached their "
+                    "end without it {}; waited 1 s or more for it (and kept waiting, free7) {}; kept locked (a gate "
+                    "up) {}; lock wait at those points {:.3f} ms; gate waits timed out {}; turns not given in 2 s {} | "
+                    "second owner asked for a run {}, the first opened {}, the second opened itself {} | closed "
+                    "runs: taken past the close {}, waited for an owner's earlier lists {}, timed out {} | free7: "
+                    "take points reached holding the map lock {} (must be 0; counted with "
+                    "SHADGT_RECORDER_B_FREE_LEAF=1), of them gone on without `mutex` after 10 s {} (must be 0)",
+                    L::FreeConfigured(), L::g_free_allowed.load(std::memory_order_relaxed) ? "" : ", not in force",
+                    take(e[0]), take(e[1]), take(e[2]), take(e[3]), take(e[4]), take(e[5]), take(e[6]), take(e[7]),
+                    double(take(e[8])) / ticks_per_ns / 1e6, take(e[9]), AmdGpu::DrawPipe::TakeTurnTimeouts(),
+                    take(free_run_asks), take(free_run_opened), take(free_run_last_resort),
+                    take(f.closed_extended), take(f.closed_waits), take(f.closed_wait_timeouts),
+                    L::FreeLeafCheck() ? std::to_string(take(L::g_free_leaf[0])) : std::string{"not counted"},
+                    take(L::g_free_leaf[1]));
+        counts_since = now;
+        counts_ticks = L::Ticks();
+    }
+    // SHADGT_RECORDER_B_FREE_ALT=<seconds>.
+    static const u64 alt = [] {
+        const char* env = std::getenv("SHADGT_RECORDER_B_FREE_ALT");
+        return env && *env ? std::strtoull(env, nullptr, 10) : u64{0};
+    }();
+    // FEAT-SGT-079 (free18): without FREE_ALT the phase line comes every 20 s at the configured level (no
+    // switch), with every count the alternating run's line has.
+    if (!L::g_free_allowed.load(std::memory_order_relaxed)) return;
+    // FEAT-SGT-079 (free30): at a steady level, nothing below but the phase line (counts kept only when timed).
+    if (alt == 0 && !L::Timed()) return;
+    const u64 period = alt != 0 ? alt : 20;
+    struct Mark {
+        Clock::time_point at{};
+        u64 ticks = 0, frames = 0, push_wait_ns = 0;
+        std::array<std::array<u64, 7>, L::kSlots> slot{}; // turn, queue, in jobs, lock wait, busy, following, idle
+    };
+    const auto mark = [&] {
+        Mark m;
+        m.at = now;
+        m.ticks = L::Ticks();
+        m.frames = L::g_frames.load(std::memory_order_relaxed);
+        m.push_wait_ns = AmdGpu::DrawPipe::PushWaitNs();
+        for (u32 i = 0; i < L::kSlots; ++i) {
+            const L::Slot& s = L::g_slots[i];
+            const auto ld = [](const std::atomic<u64>& v) { return v.load(std::memory_order_relaxed); };
+            u64 wait = 0;
+            for (const auto& row : s.wait) for (const auto& c : row) wait += ld(c);
+            m.slot[i] = {ld(s.t[L::Turn]), ld(s.t[L::QueueWait]), ld(s.t[L::InJob]), wait, ld(s.t[L::SeqBusy]),
+                         ld(s.seq_follow), ld(s.t[L::SeqIdle])};
+        }
+        return m;
+    };
+    // FEAT-SGT-079 (free6): the phase's free draws (L::g_free_phase, taken): draws opened and ms a
+    // frame without `mutex` against ms a frame from opening to the end, by recorder slot (N slots),
+    // and where they took `mutex`, by class and by point (mark or take point, hard bit, site).
+    const auto free_phase_text = [&](double ticks_per_ns = 1.0, double per = 1.0) {
+        auto& p = L::g_free_phase;
+        const auto take = [](std::atomic<u64>& v) { return v.exchange(0, std::memory_order_relaxed); };
+        const auto ms = [&](u64 ticks) { return double(ticks) / ticks_per_ns / 1e6 / per; };
+        std::string by_rec, by_point;
+        u64 opened = 0;
+        for (u32 i = 0; i < L::kFreeRecorders; ++i) {
+            const u64 n = take(p.opened[i]), free_t = take(p.free_ticks[i]), open_t = take(p.open_ticks[i]);
+            const u64 ended = take(p.ended_free[i]); // free7
+            const u64 clean = take(p.tail_clean[i]); // free21
+            opened += n;
+            if (n == 0) continue;
+            by_rec += fmt::format("{}slot {}: {:.1f} opened, without `mutex` {:.3f} ms of {:.3f} ms from opening to "
+                                  "the end ({:.1f}%), reached the end without it {:.1f} ({:.1f}%), went on past the "
+                                  "bindings without it {:.1f} (free21)",
+                                  by_rec.empty() ? "" : "; ", i, double(n) / per, ms(free_t), ms(open_t),
+                                  open_t ? 100.0 * double(free_t) / double(open_t) : 0.0, double(ended) / per,
+                                  100.0 * double(ended) / double(n), double(clean) / per);
+        }
+        const u64 fallbacks = take(p.fallbacks); // free7
+        const u64 cls[4] = {take(p.cls[0]), take(p.cls[1]), take(p.cls[2]), take(p.cls[3])};
+        std::vector<std::pair<u64, std::string>> points; // free8: for the top five
+        for (u32 i = 0; i < L::FreeReads; ++i)
+            if (const u64 n = take(p.by_read[i])) points.emplace_back(n, kFreeReadNames[i]);
+        for (u32 i = 0; i < L::OrdBits; ++i)
+            if (const u64 n = take(p.by_bit[i])) points.emplace_back(n, fmt::format("hard bit {}", kOrdBitNames[i]));
+        for (u32 i = 0; i < 64; ++i)
+            if (const u64 n = take(p.by_site[i]))
+                points.emplace_back(n, fmt::format("site {}", i < Native::OrderedTiming::SiteCount
+                                                                   ? Native::OrderedTiming::kName[i]
+                                                                   : "?"));
+        for (const auto& [n, name] : points)
+            by_point += fmt::format("{}{} {:.1f}", by_point.empty() ? "" : ", ", name, double(n) / per);
+        std::ranges::stable_sort(points, std::ranges::greater{}, &std::pair<u64, std::string>::first);
+        std::string top;
+        for (size_t i = 0; i < points.size() && i < 5; ++i)
+            top += fmt::format("{}{} {:.1f}", top.empty() ? "" : ", ", points[i].second, double(points[i].first) / per);
+        if (!top.empty()) by_point = fmt::format("top five: {} | all: {}", top, by_point);
+        // FEAT-SGT-079 (free21): past the bindings, the takes there by reason, and the tail's own points.
+        std::string tail;
+        for (u32 i = 0; i < L::TailReasons; ++i)
+            if (const u64 n = take(p.tail_reason[i])) tail += fmt::format("{}{} {:.1f}", tail.empty() ? "" : ", ", L::kFreeTailNames[i], double(n) / per);
+        std::string tail_points;
+        for (u32 i = 0; i < L::PointCount; ++i)
+            if (const u64 n = take(p.tail_point[i]))
+                tail_points += fmt::format("{}{} {:.1f}", tail_points.empty() ? "" : ", ", L::kFreeTailPointNames[i], double(n) / per);
+        by_point += fmt::format(" | free21: taken past the bindings a frame, by reason: {}; later at the tail's points: {}",
+                                tail.empty() ? "none" : tail, tail_points.empty() ? "none" : tail_points);
+        // FEAT-SGT-079 (free23): the display family's takes by what the draw is; binder placeholders reached late.
+        std::string kinds;
+        for (u32 i = 0; i < L::DisplayKinds; ++i)
+            if (const u64 n = take(p.display_kind[i]))
+                kinds += fmt::format("{}{} {:.1f}", kinds.empty() ? "" : ", ", L::kDisplayKindNames[i], double(n) / per);
+        by_point += fmt::format(" | free23: display-family takes a frame by kind: {}; binder placeholders reached "
+                                "after a later job's (skipped, must be 0) {}",
+                                kinds.empty() ? "none" : kinds, take(p.binder_late));
+        // FEAT-SGT-079 (free25): targets off the memo found by free draws, and the "HUD map" class gone on free.
+        by_point += fmt::format(" | free25: targets off the memo resolved free a frame {:.1f} (took `mutex` to make a "
+                                "picture {:.1f}, a view {:.1f}); \"HUD map\" class draws gone on free {:.1f}",
+                                double(take(p.targets_found)) / per, double(take(p.targets_make)) / per,
+                                double(take(p.targets_view)) / per, double(take(p.hud_map_free)) / per);
+        { // FEAT-SGT-079 (free26): the leaf-lock rule (since the start, must be 0)
+            namespace LT = Native::LockTime;
+            std::string sites;
+            for (u32 l = 0; l < LT::LeafLocks; ++l) {
+                for (u32 c = 0; c < 4; ++c) {
+                    for (u32 a = 0; a < 64; ++a) {
+                        if (const u32 n = LT::g_leaf_takes[l][c][a].load(std::memory_order_relaxed); n != 0) {
+                            sites += fmt::format("{}{} cause {} point {}: {}", sites.empty() ? "" : ", ", LT::kLeafNames[l],
+                                                 c, a, n);
+                        }
+                    }
+                }
+            }
+            by_point += fmt::format(" | free26: multi-sample depth positions by job: writes {}, reads {}, reads below every "
+                                    "point kept {} (must be 0), points dropped {}, late writes below a read (must be 0) {}",
+                                    take(p.loc_writes), take(p.loc_reads), take(p.loc_misses), take(p.loc_drops),
+                                    take(p.loc_late));
+            if (LT::Free30On()) { // FEAT-SGT-079 (free30)
+                by_point += fmt::format(" | free30: texture sources as of the job: looked {}, with copies (took `mutex`) {}, "
+                                        "none {}; copies the flag (cleared by a later job) would have skipped {}; a source "
+                                        "drawn by a later job (flag set again) {}; readers below the kept history (late, "
+                                        "must stay near 0) {}; quiet binds refused {}",
+                                        take(p.src_asof), take(p.src_asof_copies), take(p.src_asof_none),
+                                        take(p.src_differs), take(p.src_later), take(p.src_late), take(p.src_not_quiet));
+            }
+            if (LT::Free29On()) { // FEAT-SGT-079 (free29)
+                by_point += fmt::format(" | free29: region uses with held flush marks in the region but none in their "
+                                        "range done without `mutex` {}, uses with some in range (took it, as before) {}",
+                                        take(p.held_free), take(p.held_in_range));
+            }
+            if (LT::Free28On()) { // FEAT-SGT-079 (free28)
+                by_point += fmt::format(" | free28: region uses with nothing due in their range done without `mutex` {}, "
+                                        "uses that found pages due (took it, as before) {}",
+                                        take(p.region_free), take(p.region_due));
+            }
+            if (LT::Free27On()) { // FEAT-SGT-079 (free27)
+                std::string begins;
+                for (u32 i = 0; i < LT::BeginReasons; ++i) {
+                    begins += fmt::format("{}{} {}", i ? ", " : "", LT::kBeginNames[i], take(p.begin_take[i]));
+                }
+                by_point += fmt::format(" | free27: new lists a draw without `mutex` began without it {} (opening barrier "
+                                        "into its own list), took it ({}), began free but took it before the barrier {}; indirect arguments looked up without it {}, "
+                                        "indirect draws drawn to their end without it {}, returned early without it {}, looked up again at a rebind {}",
+                                        take(p.begin_free), begins, take(p.begin_lost), take(p.indirect_free), take(p.indirect_drawn_free),
+                                        take(p.indirect_skipped_free), take(p.indirect_again));
+            }
+            if (!LT::WhereOn()) {
+                by_point += " | free26: took `mutex` while holding a leaf lock: not tracked (SHADGT_RECORDER_B_LOCKTIME=1)";
+            } else {
+                by_point += fmt::format(" | free26: took `mutex` while holding a leaf lock (must be 0) {}{}",
+                                        LT::g_leaf_takes_all.load(std::memory_order_relaxed),
+                                        sites.empty() ? std::string{} : " (" + sites + ")");
+            }
+        }
+        return fmt::format("draws opened free {:.1f} a frame ({}) | took `mutex` a frame: at a mark or take point "
+                           "{:.1f}, a hard ordered bit {:.1f}, a mutex-only site {:.1f}, a main-ring command {:.1f} "
+                           "| by point: {} | free7: depth {}, fall-backs (a take point waited 10 s) {}",
+                           double(opened) / per, by_rec.empty() ? "none" : by_rec, double(cls[0]) / per,
+                           double(cls[1]) / per, double(cls[2]) / per, double(cls[3]) / per,
+                           by_point.empty() ? "none" : by_point,
+                           L::FreeDepth() >= 2 && S12() ? "2 (past the bindings for a reason only)"
+                           : L::FreeDepth() >= 1 && S12() ? "1 (past the bindings)"
+                           : L::FreeDepth() >= 1        ? "0 (asked 1, but S12 is not in force)"
+                                                        : "0 (past the pipeline, as free6)",
+                           fallbacks);
+    };
+    // FEAT-SGT-079 (free9): the classes the merge cannot order by key, and the first out-of-order
+    // lists as the sequencer saw them (taken).
+    const auto order_text = [&] {
+        auto& f = merge_follow;
+        std::string samples;
+        const u32 n = std::min<u32>(f.back_samples.load(std::memory_order_acquire), Scheduler::MergeFollow::BackSamples);
+        static constexpr const char* kHow[5] = {"by key", "by mark", "closed run", "after 50 ms", "publish order"};
+        for (u32 i = 0; i < n; ++i) {
+            const auto& s = f.back_sample[i];
+            const u64 w = s[0].load(std::memory_order_relaxed), o = s[5].load(std::memory_order_relaxed);
+            // free13: whether it was wholly before the last job run (the must-be-0) or overlapped it.
+            const u64 first = s[1].load(std::memory_order_relaxed), last = s[2].load(std::memory_order_relaxed);
+            const u64 after = s[4].load(std::memory_order_relaxed);
+            samples += fmt::format("{}[owner {} jobs {}-{} key {} after job {} of owner {}, {}{}, {}]", samples.empty() ? "" : " ",
+                                   w >> 8, first, last, s[3].load(std::memory_order_relaxed), after, o >> 1,
+                                   kHow[std::min<u64>(w & 0xff, 4)], (o & 1) ? ", closed run" : "",
+                                   last < after ? "WHOLLY BEFORE" : "overlapping");
+        }
+        f.back_samples.store(0, std::memory_order_release);
+        return fmt::format("free9: lists published below their owner's last key {}, with no job number {}, holding "
+                           "the other owner's jobs {}; first out-of-order lists: {} | free11: fast clears left for "
+                           "the higher job that set them {}, taken by a higher job before the lower one that should "
+                           "have had them {} (must be 0) | free13: fast clears decided by the sequencer: set by "
+                           "marker {}, set with no ring (arrival order) {} (must be 0), pass begins asking {}, "
+                           "taken {}, answered again in the same draw {}, replayed below the last job {} "
+                           "(must be 0), recorded with no ring {} (must be 0); depth draws given a "
+                           "writable layout for such a clear {}, draws kept off the parallel path {} | "
+                           "free13: decided by a higher job before a lower job that should have decided "
+                           "it (each must be 0): CLEAR-PENDING {} (free15: the one count that told the faulting run "
+                           "apart; the HUD layer's draw notes it beside composition unless the sequencer decides it), picture rewrite {}, HUD "
+                           "batch open/extend/close {}, targets off the memo {}, write-back queued {}, "
+                           "composition {} (upper bounds: some note every touch) | free13 handle check "
+                           "(SHADGT_RECORDER_B_FREE_HANDLES): null where Vulkan allows it {}, null elsewhere {}, "
+                           "dead at record {}, dead at replay {} | free14: buffer releases bumped as a change "
+                           "with no job {}; generation reads as of a job leaving later jobs' bumps out (shown "
+                           "apart) {}; dead answers refused, the full path taken (each must be 0): GuestBuffer "
+                           "memo {}, prepared vertices {}, bind memo {}, draws skipped still dead {} | free15: "
+                           "null where allowed by kind (uniform buffer {}, storage buffer {}, sampled image {}, "
+                           "storage image {}, uniform texel {}, storage texel {}, attachment {}, vertex or other {}; "
+                           "of all {} at replay, the rest at record: one write is checked at both); HUD lists run "
+                           "after later jobs by design {} (wholly before {}), not in the out-of-order counts; marks "
+                           "raised to an open main list's first job {}, left standing with no list open and moved "
+                           "{}; HUD layer clears by the sequencer: cleared {}, loaded {}, an older frame met {}",
+                           f.phase_raised.exchange(0, std::memory_order_relaxed),
+                           f.phase_unnumbered.exchange(0, std::memory_order_relaxed),
+                           f.phase_spans.exchange(0, std::memory_order_relaxed), samples.empty() ? "none" : samples,
+                           cleared_meta_counts[0].exchange(0, std::memory_order_relaxed),
+                           cleared_meta_counts[1].exchange(0, std::memory_order_relaxed),
+                           seq_clears.counts[0].exchange(0, std::memory_order_relaxed),
+                           seq_clears.counts[1].exchange(0, std::memory_order_relaxed),
+                           seq_clears.counts[2].exchange(0, std::memory_order_relaxed),
+                           seq_clears.counts[3].exchange(0, std::memory_order_relaxed),
+                           seq_clears.counts[4].exchange(0, std::memory_order_relaxed),
+                           seq_clears.counts[7].exchange(0, std::memory_order_relaxed),
+                           seq_clears.counts[8].exchange(0, std::memory_order_relaxed),
+                           seq_clears.counts[5].exchange(0, std::memory_order_relaxed),
+                           seq_clears.counts[6].exchange(0, std::memory_order_relaxed),
+                           order_book.late[OrderClearPending].exchange(0, std::memory_order_relaxed),
+                           order_book.late[OrderRewrite].exchange(0, std::memory_order_relaxed),
+                           order_book.late[OrderHudBatch].exchange(0, std::memory_order_relaxed),
+                           order_book.late[OrderTargets].exchange(0, std::memory_order_relaxed),
+                           order_book.late[OrderWriteback].exchange(0, std::memory_order_relaxed),
+                           order_book.late[OrderComposition].exchange(0, std::memory_order_relaxed),
+                           handle_fail_counts[0].exchange(0, std::memory_order_relaxed),
+                           handle_fail_counts[1].exchange(0, std::memory_order_relaxed),
+                           handle_fail_counts[2].exchange(0, std::memory_order_relaxed),
+                           handle_fail_counts[3].exchange(0, std::memory_order_relaxed),
+                           [] { // free14: GuestBuffer compares the count itself: only read here
+                               static u64 last = 0;
+                               const u64 now = release_bumped.load(std::memory_order_relaxed);
+                               return now - std::exchange(last, now);
+                           }(),
+                           v1_shown_apart.exchange(0, std::memory_order_relaxed),
+                           dead_refused[RefuseMemo].exchange(0, std::memory_order_relaxed),
+                           dead_refused[RefusePrepared].exchange(0, std::memory_order_relaxed),
+                           dead_refused[RefuseBindMemo].exchange(0, std::memory_order_relaxed),
+                           dead_refused[RefuseSkipped].exchange(0, std::memory_order_relaxed),
+                           null_by_kind[0].exchange(0, std::memory_order_relaxed),
+                           null_by_kind[1].exchange(0, std::memory_order_relaxed),
+                           null_by_kind[2].exchange(0, std::memory_order_relaxed),
+                           null_by_kind[3].exchange(0, std::memory_order_relaxed),
+                           null_by_kind[4].exchange(0, std::memory_order_relaxed),
+                           null_by_kind[5].exchange(0, std::memory_order_relaxed),
+                           null_by_kind[6].exchange(0, std::memory_order_relaxed),
+                           null_by_kind[7].exchange(0, std::memory_order_relaxed),
+                           null_at_replay.exchange(0, std::memory_order_relaxed),
+                           f.hud_late.exchange(0, std::memory_order_relaxed),
+                           f.hud_late_whole.exchange(0, std::memory_order_relaxed),
+                           mark_floor_raised.exchange(0, std::memory_order_relaxed),
+                           mark_unfrozen.exchange(0, std::memory_order_relaxed),
+                           seq_clears.hud_counts[0].exchange(0, std::memory_order_relaxed),
+                           seq_clears.hud_counts[1].exchange(0, std::memory_order_relaxed),
+                           seq_clears.hud_counts[2].exchange(0, std::memory_order_relaxed));
+    };
+    static Mark from{};
+    static u32 level = 0; // the phase's level (0: not started)
+    if (level == 0) {
+        from = mark();
+        level = L::FreeConfigured();
+        merge_follow.phase_lists.exchange(0, std::memory_order_relaxed); // FEAT-SGT-079 (free5)
+        merge_follow.phase_back.exchange(0, std::memory_order_relaxed);
+        for (auto& c : merge_follow.phase_back_why) c.exchange(0, std::memory_order_relaxed); // free8
+        merge_follow.phase_back_whole.exchange(0, std::memory_order_relaxed);
+        stop_free_waits.exchange(0, std::memory_order_relaxed);
+        phase_stop_gave_up.exchange(0, std::memory_order_relaxed);
+        free_rebinds.exchange(0, std::memory_order_relaxed);
+        free_rebind_targets.exchange(0, std::memory_order_relaxed); // free11
+        free_rebind_special.exchange(0, std::memory_order_relaxed); // free12
+        free_rebind_late.exchange(0, std::memory_order_relaxed);
+        static_cast<void>(order_text()); // free9
+        static_cast<void>(free_phase_text()); // FEAT-SGT-079 (free6): counted from the phase's start
+        if (alt != 0) {
+            LOG_WARNING(Render_Vulkan, "FEAT-SGT-079 free4: SHADGT_RECORDER_B_FREE_ALT={}: the level alternates between 1 "
+                                       "and {} every {} s, starting at {}",
+                        alt, level, alt, level);
+        } else {
+            LOG_WARNING(Render_Vulkan, "FEAT-SGT-079 free18: no FREE_ALT: the phase line every {} s at level {}", period,
+                        level);
+        }
+        return;
+    }
+    if (now - from.at < std::chrono::seconds{period}) return;
+    const Mark to = mark();
+    const bool fell = L::g_free_fallback.load(std::memory_order_relaxed) != 0;
+    const double wall_ns = std::chrono::duration<double, std::nano>(to.at - from.at).count();
+    const double ticks_per_ns = double(to.ticks - from.ticks) / std::max(1.0, wall_ns);
+    const u64 frames = to.frames - from.frames;
+    const double per = frames ? double(frames) : 1.0;
+    const auto ms = [&](u64 ticks) { return double(ticks) / ticks_per_ns / 1e6 / per; };
+    std::array<std::array<u64, 4>, 2> rec{}; // by owner: turn, queue, in jobs, lock wait
+    std::array<u64, 3> seq{};
+    const u32 slots = std::min<u32>(L::g_slot_count.load(std::memory_order_relaxed), u32(L::kSlots));
+    for (u32 i = 0; i < slots; ++i) {
+        const u8 kind = L::g_slots[i].kind.load(std::memory_order_relaxed);
+        const u8 owner = L::g_slots[i].owner.load(std::memory_order_relaxed);
+        std::array<u64, 7> d{};
+        for (u32 k = 0; k < 7; ++k) d[k] = to.slot[i][k] - from.slot[i][k];
+        if (kind == L::KindRecorder && owner < 2) {
+            for (u32 k = 0; k < 4; ++k) rec[owner][k] += d[k];
+        } else if (kind == L::KindSequencer) {
+            seq[0] += d[4], seq[1] += d[5], seq[2] += d[6];
+        }
+    }
+    const auto owner_text = [&](u32 o) {
+        return fmt::format("in jobs {:.3f}, turn wait {:.3f}, queue wait {:.3f}, lock wait {:.3f}", ms(rec[o][2]),
+                           ms(rec[o][0]), ms(rec[o][1]), ms(rec[o][3]));
+    };
+    LOG_WARNING(Render_Vulkan,
+                "FEAT-SGT-079 free4 phase: level {}{} for {:.1f} s: {} frames, {:.3f} ms a frame (frame clock) | ms a "
+                "frame: recorder A {}; recorder B {}; sequencer busy {:.3f} (following {:.3f}), idle {:.3f}; GC "
+                "thread queue wait (Push waiting for queue space) {:.3f} | lists replayed {}, starting below the "
+                "last job run {} (free13: not a must-be-0: a list that only overlaps the last job run holds a job "
+                "run before it and one after; wholly before the last job run {} is the must-be-0; by how it was "
+                "picked: both queues by key {}, a lone list by the other's mark {}, "
+                "a lone list of a closed run {}, after a 50 ms wait {}, publish order {}) | free8: stops that took a "
+                "draw waiting for `mutex` as at rest {}, stops that gave up after 2 s {} (must be 0), free draws bound "
+                "again under `mutex` after a map change {} (free11: with other targets {}; free12: changed after the "
+                "draw's decisions {}, of a display or HUD-map draw {}, both must be 0), memory writes older "
+                "than the picture's last write left out {} | {} || free6: {}",
+                level, fell && level != 1 ? " (fell back to 1 during the phase; free7: resumed at its end)" : "",
+                wall_ns / 1e9, frames, frames ? wall_ns / 1e6 / double(frames) : 0.0, owner_text(0),
+                owner_text(1), ms(seq[0]), ms(seq[1]), ms(seq[2]),
+                double(to.push_wait_ns - from.push_wait_ns) / 1e6 / per,
+                merge_follow.phase_lists.exchange(0, std::memory_order_relaxed),
+                merge_follow.phase_back.exchange(0, std::memory_order_relaxed),
+                merge_follow.phase_back_whole.exchange(0, std::memory_order_relaxed),
+                merge_follow.phase_back_why[0].exchange(0, std::memory_order_relaxed),
+                merge_follow.phase_back_why[1].exchange(0, std::memory_order_relaxed),
+                merge_follow.phase_back_why[2].exchange(0, std::memory_order_relaxed),
+                merge_follow.phase_back_why[3].exchange(0, std::memory_order_relaxed),
+                merge_follow.phase_back_why[4].exchange(0, std::memory_order_relaxed),
+                stop_free_waits.exchange(0, std::memory_order_relaxed),
+                phase_stop_gave_up.exchange(0, std::memory_order_relaxed),
+                free_rebinds.exchange(0, std::memory_order_relaxed),
+                free_rebind_targets.exchange(0, std::memory_order_relaxed),
+                free_rebind_late.exchange(0, std::memory_order_relaxed),
+                free_rebind_special.exchange(0, std::memory_order_relaxed),
+                registry->older_writes_skipped.exchange(0, std::memory_order_relaxed), order_text(),
+                free_phase_text(ticks_per_ns, per));
+    if (alt == 0) { // free18: steady: no switch, and a fall-back still lasts to the run's end
+        from = to;
+        return;
+    }
+    if (fell) {
+        // FEAT-SGT-079 (free7): a fall-back lasts to the phase's end only; the alternation goes on.
+        L::g_free_fallback_at.store(~0u, std::memory_order_relaxed);
+        L::g_free_fallback.store(0, std::memory_order_relaxed);
+        fell_seen = 0;
+    }
+    const u32 next = level == 1 ? L::FreeConfigured() : 1u;
+    const u64 boundary = AmdGpu::DrawPipe::JobsTaken() + 256; // a little past the highest job taken: not started yet
+    L::g_free_switch.store(boundary << 8 | u64(level) << 4 | next, std::memory_order_release);
+    level = next;
+    from = to;
 }
 // FEAT-SGT-079 (SHADGT_RECORDER_B_LOCKTIME=1): the 10 s lines of lock_time.h, one per thread with a
 // slot (recorders, the sequencer) and a summary, written by the thread that counts the frame
@@ -2067,6 +2851,16 @@ static void ReportLockTime() {
     }
     const double wall_ns = std::chrono::duration<double, std::nano>(now - since).count();
     const double ticks_per_ns = double(now_ticks - since_ticks) / wall_ns;
+    // FEAT-SGT-079 (free4): the free levels this window's frames ran at, on each line below.
+    std::string level_tag;
+    if (L::FreeConfigured() != 0) {
+        const u32 seen = L::g_free_levels_seen.exchange(0, std::memory_order_relaxed);
+        for (u32 lv = 0; lv < 4; ++lv) {
+            if (seen & (1u << lv)) level_tag += fmt::format("{}{}", level_tag.empty() ? "" : "+", lv);
+        }
+        level_tag = fmt::format(" | free level {}{}", level_tag.empty() ? "1" : level_tag,
+                                std::popcount(seen) > 1 ? " (the window spans a switch)" : "");
+    }
     const u64 frames_now = L::g_frames.load(std::memory_order_relaxed);
     const u64 frames = frames_now - since_frames;
     const double per = frames ? double(frames) : 1.0;
@@ -2123,7 +2917,7 @@ static void ReportLockTime() {
                     "{:.3f}, binding split stages/vertices/pass/prepared/rest {:.3f}/{:.3f}/{:.3f}/{:.3f}/{:.3f} | waited behind recorder/sequencer/mapping/other/unknown {:.3f}/{:.3f}/{:.3f}/{:.3f}/"
                     "{:.3f} | "
                     "a frame: jobs {:.1f}, holds {:.1f}, lock waits {:.1f}, runs ended {:.1f} | CPU {:.3f} of wall {:.3f} | "
-                    "counting {:.4f}",
+                    "counting {:.4f}{}",
                     kinds[kind < L::Kinds ? kind : 0],
                     owner == 0xff ? std::string{} : fmt::format("owner {}", owner), i, ms(at(L::Turn)), ms(at(L::QueueWait)), ms(in_job),
                     ms(wait_in), ms(hold_in), ms(stop_free), ms(at(47)), ms(free), ms(wait_out), ms(hold_out),
@@ -2136,7 +2930,7 @@ static void ReportLockTime() {
                     ms(at(32)), ms(at(33)), ms(at(34)),
                     ms(at(31)), ms(wait_all > behind_known ? wait_all - behind_known : 0), double(at(50)) / per, double(at(48)) / per, double(at(49)) / per,
                     double(at(54)) / per, cpu_ms,
-                    wall_ms, counting_ms);
+                    wall_ms, counting_ms, level_tag);
         // FEAT-SGT-079: the stage lookups by how they were answered: a frame's count and its
         // estimated ms (the sampled one in 16's mean time times the count; inclusive).
         std::array<u64, 3 * L::Lookups> look_now{};
@@ -2198,7 +2992,7 @@ static void ReportLockTime() {
                 "holds {:.3f} in {:.1f} holds, waits {:.3f} (behind recorders {:.3f}, the sequencer {:.3f}); other "
                 "holds {:.3f} in {:.1f} holds, waits {:.3f} (behind recorders {:.3f}) | slots {} (refused {}); "
                 "clock {:.2f} ticks/ns, read {:.1f} ns, atomic add {:.1f} ns; counting on the slot threads "
-                "{:.4f} ms a frame",
+                "{:.4f} ms a frame{}",
                 wall_ns / 1e9, frames, ms(jobs_overlap - since_jobs_overlap), ms(wait_overlap - since_wait_overlap),
                 ms(ds[L::Kinds + L::KindMapping]), double(ds[2 * L::Kinds + L::KindMapping]) / per,
                 ms(ds[L::KindMapping]), ms(behind(L::KindMapping, L::KindRecorder)),
@@ -2206,7 +3000,7 @@ static void ReportLockTime() {
                 double(ds[2 * L::Kinds + L::KindOther]) / per, ms(ds[L::KindOther]),
                 ms(behind(L::KindOther, L::KindRecorder)), slots,
                 L::g_slots_refused.load(std::memory_order_relaxed), ticks_per_ns, read_ns, op_ns,
-                counting_ms_total);
+                counting_ms_total, level_tag);
     since = now;
     since_ticks = now_ticks;
     since_frames = frames_now;
@@ -2312,6 +3106,7 @@ std::optional<NativeRenderer::Display> NativeRenderer::FindDisplay(const VideoCo
                                                                    vk::Format view_format,
                                                                    vk::Extent2D output_size) {
     Native::OrderedTiming::Scope ordered_timing{Native::OrderedTiming::FindDisplay}; // DIAG-SGT-023
+    Native::LockTime::FreeGate free_gate; // FEAT-SGT-079 (free4): the frame's end sees no draw without the lock
     Native::LockTime::Lock lock{mutex, Native::LockTime::SiteOther}; // FEAT-SGT-079 (LOCKTIME)
     VersionSourceScope version_source{*this, VersionSource::Present}; // FEAT-SGT-079
     if (S3()) ResolveParkedEnds(-1, false); // FEAT-SGT-079 (S3): an owner that went quiet too
@@ -2327,6 +3122,7 @@ std::optional<NativeRenderer::Display> NativeRenderer::FindDisplay(const VideoCo
     for (auto* entry : frame_writebacks) {
         if (std::ranges::find(writebacks, entry) == writebacks.end()) {
             writebacks.push_back(entry);
+            wb_shared_hint = true; // FEAT-SGT-079 (free27)
         }
     }
     frame_writebacks.clear();
@@ -2368,15 +3164,17 @@ std::optional<NativeRenderer::Display> NativeRenderer::FindDisplay(const VideoCo
         center_wide_menu |= title;
     }
     ++frame;
-    if (Native::LockTime::On()) { // FEAT-SGT-079 (LOCKTIME)
+    if (Native::LockTime::On()) { // FEAT-SGT-079 (LOCKTIME; free30: or FREE=2/3, its lines only when timed)
         Native::LockTime::NoteFrame();
-        ReportLockTime();
+        FreeFrame(); // FEAT-SGT-079 (free4): before the 10 s lines, which it tags
+        if (Native::LockTime::Timed()) ReportLockTime();
     } else if (Native::LockTime::FreeAsked() != '\0') [[unlikely]] { // FEAT-SGT-079 (free1)
         static bool told = false;
         if (!told) {
             told = true;
-            LOG_WARNING(Render_Vulkan, "FEAT-SGT-079 free1: SHADGT_RECORDER_B_FREE is set but not in force: "
-                                       "it counts only with SHADGT_RECORDER_B_LOCKTIME=1");
+            LOG_WARNING(Render_Vulkan, "FEAT-SGT-079 free1: SHADGT_RECORDER_B_FREE=1 (count only) is not in force: it "
+                                       "counts only with SHADGT_RECORDER_B_LOCKTIME=1 (free30: 2 and 3 are in force "
+                                       "without it)");
         }
     }
     BufferRouteFrame(); // FEAT-SGT-079 (BUFMEMO)
@@ -2384,7 +3182,9 @@ std::optional<NativeRenderer::Display> NativeRenderer::FindDisplay(const VideoCo
         HitReaderCheck();
         ReportHits();
     }
-    BufferOrderFrame(); // PERF-SGT-120
+    // FEAT-SGT-079 (free8): not when the gate gave up waiting: a draw without `mutex` may still be
+    // indexing the contexts' order vectors that the rotation swaps and resizes (a hint only).
+    if (!free_gate.TimedOut()) BufferOrderFrame(); // PERF-SGT-120
     TrimIdleChunks();
     {
         std::scoped_lock watch_lock{fill_watch_mutex};

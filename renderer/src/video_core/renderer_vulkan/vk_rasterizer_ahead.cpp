@@ -166,7 +166,9 @@ Rasterizer::SelectedPipelinePtr Rasterizer::SelectPipelineAhead(
     selected.vertex_sgpr_offset = indirect ? indirect->vertex_sgpr_offset : 0;
     selected.instance_sgpr_offset = indirect ? indirect->instance_sgpr_offset : 0;
     selected.quad_tess_pipeline = nullptr;
+    Native::LockTime::WhereScope where_lookup{Native::LockTime::AtLookupWait, 1}; // FEAT-SGT-079 (free19): the hang report
     std::unique_lock lk{pipeline_cache.LookupMutex()};
+    Native::LockTime::SetWhere(Native::LockTime::AtLookupHeld, 1);
     selected.pipeline = pipeline_cache.GetGraphicsPipelineUnlocked(indirect ? *indirect : DrawIndirectParams{
         .vertex_sgpr_offset = 0,
         .instance_sgpr_offset = 0,
@@ -291,7 +293,9 @@ Rasterizer::SelectedPipelinePtr Rasterizer::SelectComputePipelineAhead() {
     selected.pipeline = nullptr;
     selected.indirect = false;
     selected.is_compute = true;
+    Native::LockTime::WhereScope where_lookup{Native::LockTime::AtLookupWait, 2}; // FEAT-SGT-079 (free19)
     std::scoped_lock lk{pipeline_cache.LookupMutex()};
+    Native::LockTime::SetWhere(Native::LockTime::AtLookupHeld, 2);
     selected.compute = pipeline_cache.GetComputePipeline(true);
     if (pipeline_cache.TakeComputeDeferred()) {
         // PERF-GTS-501: its build started; no selection, so the dispatch is a barrier job for

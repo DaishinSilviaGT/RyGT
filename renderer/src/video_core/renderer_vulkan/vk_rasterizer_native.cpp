@@ -360,6 +360,7 @@ bool NativeRenderer::BeginNativeFsr(const GraphicsPipeline& pipeline, Targets& t
             .image = image, .viewType = vk::ImageViewType::e2D, .format = scratch->format,
             .subresourceRange = {vk::ImageAspectFlagBits::eColor, 0, 1, 0, 1}});
         if (result != vk::Result::eSuccess) return false;
+        Native::DeadHandles::Born(static_cast<VkImageView>(*view)); // FEAT-SGT-079 (free13)
         scratch->view = std::move(view);
         fsr_composition = std::move(scratch);
         PrepareImages();
@@ -368,6 +369,7 @@ bool NativeRenderer::BeginNativeFsr(const GraphicsPipeline& pipeline, Targets& t
     // Leave unusual or ambiguous views to the game.
     {
         std::scoped_lock lock{views_mutex};
+        Native::LockTime::LeafHold leaf_hold_371{Native::LockTime::LeafViews}; // FEAT-SGT-079 (free26)
         const auto found = views.find(*scene);
         if (found == views.end()) return false;
         vk::DescriptorImageInfo* slot{};
@@ -470,6 +472,7 @@ NativeRenderer::NativeRenderer(Rasterizer& rasterizer)
     const char* dedup = std::getenv("SHADGT_DEDUP_DOWNLOAD_PAGES"); // PERF-SGT-231
     dedup_download_pages = !(dedup && dedup[0] == '0' && dedup[1] == '\0');
     if (KeepsOn()) KeepsStart(); // FEAT-SGT-079 (KEEPS): the book, before any thread can drop
+    HandlesCheckStart(this); // FEAT-SGT-079 (free13): SHADGT_RECORDER_B_FREE_HANDLES
     copy_literal_samplers = true; // PERF-SGT-232: on unless exactly 0
     if (const char* value = std::getenv("SHADGT_COPY_LITERAL_SAMPLERS")) { // PERF-SGT-232
         copy_literal_samplers = !(value[0] == '0' && value[1] == '\0');
@@ -509,6 +512,9 @@ NativeRenderer::NativeRenderer(Rasterizer& rasterizer)
     }
     registry->SetImageFactory([this](const VideoCore::ImageInfo& info, bool render_target) {
         return MakeImage(info, render_target);
+    });
+    registry->SetImageUnused([this](std::unique_ptr<Native::Rhi::Image>& image, u32 usage, u64 features) {
+        UnusedMadeImage(image, usage, features); // FEAT-SGT-079 (free25e)
     });
     registry->SetBackingValidator([this](VAddr address, u64 size) {
         return HasImageBacking(address, size);
@@ -968,6 +974,7 @@ NativeRenderer::NativeRenderer(Rasterizer& rasterizer)
 }
 
 NativeRenderer::~NativeRenderer() {
+    HandlesCheckStop(this); // FEAT-SGT-079 (free14): the release and context hooks go first
     order_shutdown = true; // FEAT-SGT-079
     CloseOrderedRun();
     r.scheduler.before_command_thread_wait = {};
@@ -1122,6 +1129,7 @@ void NativeRenderer::BeginHudStream() {
         return;
     }
     AcquireList(s); // PERF-GT7-018
+    BookListBegun(s); // FEAT-SGT-079 (free17)
     s.rendering = false;
     s.dynamic.Invalidate();
     s.pipelines.Invalidate();
@@ -1149,6 +1157,7 @@ void NativeRenderer::SpliceHudStream(u64 tick) {
     SpliceStream(Ctx().hud_stream, tick);
     SpliceStream(Ctx().hud_black_stream, tick); // DLSS-GT7-001
     temporal.hud_batch_open = false;
+    NoteOrder(OrderHudBatch, 0); // FEAT-SGT-079 (free13)
 }
 
 bool NativeRenderer::HudBatchOn() {
@@ -1161,6 +1170,7 @@ bool NativeRenderer::HudBatchOn() {
 
 void NativeRenderer::CloseHudBatch() {
     temporal.hud_batch_open = false;
+    NoteOrder(OrderHudBatch, 0); // FEAT-SGT-079 (free13)
     if (++temporal.batches == 1 || temporal.batches % 6000 == 0) {
         LOG_WARNING(Render_Vulkan,
                     "DLSS-GT7-001: HUD draws batched in their own lists: {} draws in {} batches",
@@ -1192,6 +1202,7 @@ void NativeRenderer::SpliceStream(Stream& s, u64 tick) {
     }
     s.list->End();
     ExecuteList(s.cmd, &s); // FEAT-SGT-079
+    s.book_key = 0; // FEAT-SGT-079 (free17): released; a stamp before the next list waits for it
     if (const u64 list_pos = S3() ? t_published_pos : 0; list_pos != 0) {
         // FEAT-SGT-079 (S3): the HUD list has its own place in the queue; its end work waits for
         // the submit that really carries it.
@@ -1305,6 +1316,7 @@ void NativeRenderer::Gt7ShowMiddle(DrawBindings& b, bool hud, u64 dw, u64 dh) {
         std::vector<std::pair<size_t, VideoCore::ImageViewInfo>> uses;
         {
             std::scoped_lock lock{views_mutex};
+            Native::LockTime::LeafHold leaf_hold_1314{Native::LockTime::LeafViews}; // FEAT-SGT-079 (free26)
             const auto it = views.find(sampled);
             if (it != views.end()) {
                 for (size_t i = 0; i < b.images.size(); ++i) {

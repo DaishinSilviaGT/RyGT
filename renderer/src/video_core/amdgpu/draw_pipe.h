@@ -167,6 +167,22 @@ public:
     /// job, its number still set (the answer records' hand-over). Null with the switch off: a relaxed
     /// load a job.
     static inline std::atomic<void (*)()> job_end_hook{nullptr};
+    /// FEAT-SGT-079 (free4): whether job `number` is a draw (work kind 1 or 2; needs the job books).
+    static bool IsDrawJob(u64 number) noexcept {
+        const u64 work = JobInfoOf(number) & 0xff;
+        return work == 1 || work == 2;
+    }
+    /// FEAT-SGT-079 (free4): the command thread's waits for queue space in Push, in all (ns).
+    /// FEAT-SGT-079 (free4): turns not given within 2 s (with FREE=2 or 3 configured), since the last call.
+    static u64 TakeTurnTimeouts() noexcept {
+        return turn_timeouts.exchange(0, std::memory_order_relaxed);
+    }
+    static u64 PushWaitNs() noexcept {
+        return push_wait_ns.load(std::memory_order_relaxed);
+    }
+    /// FEAT-SGT-079 (free4): any thread asks the first owner's thread to run SecondQueueHooks::
+    /// first_call at its next job boundary, or at once if it waits for work (it is woken).
+    static void AskFirstOwner() noexcept;
     /// FEAT-SGT-079: a thread that records a job for the recorder takes the job's number.
     static void SetJobNumber(u64 number, u64 info = 0) noexcept {
         t_job_number = number;
@@ -182,6 +198,7 @@ public:
             job_before = std::make_unique<std::atomic<u64>[]>(JobInfoSize);
             job_info = std::make_unique<std::atomic<u64>[]>(JobInfoSize);
             job_ahead = std::make_unique<std::atomic<u64>[]>(JobInfoSize);
+            job_frame = std::make_unique<std::atomic<u64>[]>(JobInfoSize); // FEAT-SGT-079 (free18)
         }
     }
     /// FEAT-SGT-079 (SHADGT_RECORDER_B_AHEAD, counted in turn): the command thread marks a draw that
@@ -264,12 +281,131 @@ public:
     /// recorded with every list they left published. Written only by the owner's thread: after
     /// it publishes a list, and after a job of its own ends with no list open. It does not
     /// move while the owner has a list open.
+    /// FEAT-SGT-079 (free17): with the mark book on, derived from it (BookMark) instead.
     static u64 OwnerMark(u32 owner) noexcept {
+        if (book_on.load(std::memory_order_relaxed)) return BookMark(owner);
         return owner_mark[owner].load(std::memory_order_acquire);
     }
     /// FEAT-SGT-079: whether an owner has a list open (its mark stands still meanwhile).
-    static bool OwnerListOpen(u32 owner) noexcept {
+    /// free17: with the mark book on, whether any unpublished list holds a job of the owner.
+    /// FEAT-SGT-079 (free18): the frame book, noted by the game-command thread as it queues each job:
+    /// the frames ended before it (a flip job ends one: SetPushFrameEnd before queueing it) and
+    /// whether it is the first draw into its colour target in that frame (SetPushFirstInto). Every
+    /// recorder reads its own job's answer; no shared "current frame" is compared.
+    static void SetPushFrameEnd() noexcept {
+        t_push_frame_end = true;
+    }
+    static void SetPushFirstInto(bool first) noexcept {
+        t_push_first_into = first;
+    }
+    static u64 FramesPushed() noexcept {
+        return frames_pushed.load(std::memory_order_relaxed);
+    }
+    static inline std::atomic<bool> frame_book_on{false}; ///< the command thread notes first-into
+    /// Whether the calling thread's job has a frame (books on, a job, a frame end noted once).
+    static bool JobFrameKnown() noexcept {
+        return job_frame && t_job_number != 0 && !t_job_item && frames_pushed.load(std::memory_order_relaxed) != 0;
+    }
+    static u64 JobFrame() noexcept {
+        return job_frame[t_job_number & (JobInfoSize - 1)].load(std::memory_order_relaxed) & ~(u64{1} << 63);
+    }
+    static bool JobFirstInto() noexcept {
+        return (job_frame[t_job_number & (JobInfoSize - 1)].load(std::memory_order_relaxed) >> 63) != 0;
+    }    static bool OwnerListOpen(u32 owner) noexcept {
+        if (book_on.load(std::memory_order_relaxed)) return BookLow(owner) != 0;
         return owner_open[owner].load(std::memory_order_relaxed);
+    }
+    /// FEAT-SGT-079 (free17, SHADGT_RECORDER_B_MARK_BOOK; on at a configured FREE of 2 or 3, =0 off:
+    /// free16's mark). The mark book: per owner, the unpublished lists that hold a job of it and the
+    /// lowest such job each holds. A list is entered when it first takes a command of a job of the
+    /// owner (by the thread recording it) and leaves at its publish (by whoever publishes it, after
+    /// the list is in its queue). An owner's mark is then exact: its jobs done, but never past its
+    /// jobs before the lowest job any unpublished list holds. Per owner index, any number of owners.
+    static inline std::atomic<bool> book_on{false};
+    static constexpr u32 BookOwners = 2; ///< the owners the job books count (jobs_done)
+    static constexpr u32 BookSlots = 16;  ///< unpublished lists per owner at once
+    /// The owner of the job the calling thread runs (a second owner's job a first-owner thread
+    /// keeps is the second owner's).
+    static u32 JobOwner() noexcept {
+        return t_job_owner;
+    }
+    static void SetJobOwner(u32 owner) noexcept {
+        t_job_owner = owner;
+    }
+    /// List `key` holds job `job` of `owner` (kept at the lowest such job).
+    static void BookHold(u32 owner, u64 key, u64 job) noexcept {
+        if (owner >= BookOwners || key == 0 || job == 0) return;
+        auto& slots = book[owner];
+        for (auto& slot : slots) {
+            if (slot.key.load(std::memory_order_relaxed) == key) {
+                const u64 low = slot.low.load(std::memory_order_relaxed);
+                if (low == 0 || job < low) slot.low.store(job, std::memory_order_release);
+                return;
+            }
+        }
+        for (auto& slot : slots) {
+            u64 empty = 0;
+            if (slot.key.compare_exchange_strong(empty, key, std::memory_order_acq_rel)) {
+                slot.low.store(job, std::memory_order_release);
+                return;
+            }
+        }
+        book_full.fetch_add(1, std::memory_order_relaxed); // the mark is not held by this list
+    }
+    /// List `key` is published (in its queue): it holds nothing any more.
+    static void BookRelease(u64 key) noexcept {
+        if (key == 0) return;
+        for (auto& slots : book) {
+            for (auto& slot : slots) {
+                if (slot.key.load(std::memory_order_relaxed) == key) {
+                    slot.low.store(0, std::memory_order_release);
+                    slot.key.store(0, std::memory_order_release);
+                }
+            }
+        }
+    }
+    /// The lowest job an unpublished list of the owner holds (0: none).
+    static u64 BookLow(u32 owner) noexcept {
+        if (owner >= BookOwners) return 0;
+        u64 low = 0;
+        for (const auto& slot : book[owner]) {
+            const u64 v = slot.low.load(std::memory_order_acquire);
+            if (v != 0 && (low == 0 || v < low)) low = v;
+        }
+        return low;
+    }
+    /// Jobs done first, then the book: a job counted done had its lists entered before it ended.
+    static u64 BookMark(u32 owner) noexcept {
+        const u64 done = jobs_done[owner].load(std::memory_order_acquire);
+        const u64 low = BookLow(owner);
+        if (low == 0) return done;
+        if (!job_before) return owner_mark[owner].load(std::memory_order_acquire); // no job books
+        return std::min(done, OwnerJobsBefore(owner, low));
+    }
+    static u64 TakeBookFull() noexcept {
+        return book_full.exchange(0, std::memory_order_relaxed);
+    }
+    /// FEAT-SGT-079 (free15): the owner's thread, with lists open: the mark up to `value` (its jobs
+    /// before the lowest job its open lists hold), never down and never past its jobs done.
+    static bool RaiseOwnerMark(u32 owner, u64 value) noexcept {
+        value = std::min(value, jobs_done[owner].load(std::memory_order_relaxed));
+        if (value <= owner_mark[owner].load(std::memory_order_relaxed)) return false;
+        owner_mark[owner].store(value, std::memory_order_release);
+        return true;
+    }
+    /// FEAT-SGT-079 (free16, SHADGT_RECORDER_B_PUBLISH_ASK, on at FREE 2/3): the sequencer, about to
+    /// wait for an owner's mark while that owner has a list open, asks it to publish: the owner's
+    /// thread publishes at its next job boundary, before it blocks for the turn, and before it
+    /// sleeps for work (an ask wakes it). Per owner (any number); no thread waits for another here.
+    static inline std::atomic<void (*)(u32 owner)> publish_hook{nullptr};
+    static bool PublishAsked(u32 owner) noexcept {
+        return owner < publish_asked.size() && publish_asked[owner].load(std::memory_order_relaxed);
+    }
+    static void AskPublish(u32 owner) noexcept;
+    /// On the owner's thread, outside any job: publishes if asked.
+    static void OfferPublish(u32 owner) noexcept {
+        if (!PublishAsked(owner) || !publish_asked[owner].exchange(false, std::memory_order_acq_rel)) return;
+        if (const auto hook = publish_hook.load(std::memory_order_acquire)) hook(owner);
     }
     static void SetOwnerListOpen(u32 owner, bool open) noexcept {
         owner_open[owner].store(open, std::memory_order_relaxed);
@@ -291,6 +427,55 @@ public:
     }
     static void SetPushWork(u32 work) noexcept {
         push_work = work;
+    }
+    /// FEAT-SGT-079 (free9): jobs in flight, by recorder thread (N slots): the flight number each
+    /// job began at, 0 between jobs. KEEPS and S12 free what a dropper took out at flight number
+    /// FlightMark() only once FlightClear(mark): no job begun before the mark still runs. Their
+    /// job-count rule alone freed a kept mirror while an earlier-begun job was still binding (its
+    /// 1 s and window/2 shortcuts free with no job count at all).
+    static u64 FlightMark() noexcept {
+        return flight_next.fetch_add(1, std::memory_order_seq_cst) + 1;
+    }
+    static bool FlightClear(u64 mark) noexcept {
+        for (const auto& slot : flight) {
+            const u64 began = slot.load(std::memory_order_seq_cst);
+            if (began != 0 && began <= mark) return false;
+        }
+        return true;
+    }
+    class FlightScope {
+    public:
+        explicit FlightScope(u32 slot) noexcept
+            : at{&flight[std::min<size_t>(slot, flight.size() - 1)]},
+              job_at{&flight_job[std::min<size_t>(slot, flight_job.size() - 1)]} {
+            job_at->store(JobNumber(), std::memory_order_seq_cst); // FEAT-SGT-079 (free11)
+            at->store(flight_next.fetch_add(1, std::memory_order_seq_cst) + 1, std::memory_order_seq_cst);
+        }
+        ~FlightScope() {
+            at->store(0, std::memory_order_seq_cst);
+            job_at->store(0, std::memory_order_seq_cst);
+        }
+        FlightScope(const FlightScope&) = delete;
+        FlightScope& operator=(const FlightScope&) = delete;
+
+    private:
+        std::atomic<u64>* at;
+        std::atomic<u64>* job_at;
+    };
+    /// FEAT-SGT-079 (free11): the lowest job a recorder is in now (its FlightScope), else 0.
+    static u64 LowestRunningJob() noexcept {
+        u64 lowest = 0;
+        for (const auto& slot : flight_job) {
+            const u64 job = slot.load(std::memory_order_seq_cst);
+            if (job != 0 && (lowest == 0 || job < lowest)) lowest = job;
+        }
+        return lowest;
+    }
+    /// FEAT-SGT-079 (free12): the highest job a recorder is in now, else 0.
+    static u64 HighestRunningJob() noexcept {
+        u64 highest = 0;
+        for (const auto& slot : flight_job) highest = std::max(highest, slot.load(std::memory_order_seq_cst));
+        return highest;
     }
     /// FEAT-SGT-079: the number of the last job the recorder took from the queue.
     static u64 JobsTaken() noexcept {
@@ -376,6 +561,7 @@ public:
         std::function<void(u32 owner)> leave; ///< on the owner's thread: end its run, hand the turn over
         std::function<Work()> catch_up;       ///< command thread, before a first owner's job (may be empty)
         std::function<bool(bool before_work)> poll; ///< second thread: true while a held list is not due
+        std::function<void()> first_call; ///< FEAT-SGT-079 (free4): first owner's thread, when asked (AskFirstOwner)
     };
     /// Command thread, before the second thread runs RunSecond and before any job is queued.
     void EnableSecondQueue(SecondQueueHooks hooks);
@@ -517,17 +703,54 @@ private:
     void NoteAhead(u64 number, u32 work, bool run_start) noexcept;
     static inline std::atomic<u64> jobs_kept{0};
     static inline std::atomic<u64> jobs_taken{0};
+    static inline std::atomic<u64> flight_next{0}; ///< FEAT-SGT-079 (free9)
+    /// free9: by recorder thread (one per slot; slots past the last share it).
+    static inline std::array<std::atomic<u64>, 8> flight{};
+    /// free11: the job each slot's FlightScope is in (0 between jobs).
+    static inline std::array<std::atomic<u64>, 8> flight_job{};
+    /// FEAT-SGT-079 (free4): with two recorder threads, jobs_taken is the highest job taken (KEEPS'
+    /// stamp), not the last store of either thread.
+    static void NoteJobTaken(u64 number) noexcept {
+        u64 seen = jobs_taken.load(std::memory_order_relaxed);
+        while (number > seen && !jobs_taken.compare_exchange_weak(seen, number, std::memory_order_relaxed)) {
+        }
+    }
+    static inline std::atomic<u64> push_wait_ns{0};          // FEAT-SGT-079 (free4)
+    static inline std::atomic<u64> turn_timeouts{0};         // FEAT-SGT-079 (free4)
+    static inline std::atomic<DrawPipe*> first_pipe{nullptr}; // FEAT-SGT-079 (free4): the pipe with a second queue
+    std::atomic<bool> first_call_wanted{false};              // FEAT-SGT-079 (free4)
+    void RunFirstCall();
     static inline std::array<std::atomic<bool>, 2> owner_open{};
     static inline std::array<std::atomic<u64>, 2> owner_mark{};
+    // FEAT-SGT-079 (free16): one per owner the job books count.
+    static inline std::array<std::atomic<bool>, std::tuple_size_v<decltype(jobs_done)>> publish_asked{};
+    // FEAT-SGT-079 (free17): the mark book (BookHold).
+    struct BookSlot {
+        std::atomic<u64> key; ///< the list's book key (0: free; static storage starts at 0)
+        std::atomic<u64> low; ///< the lowest job of the owner it holds (0: none yet)
+    };
+    static_assert(BookOwners == std::tuple_size_v<decltype(jobs_done)>);
+    static inline std::array<std::array<BookSlot, BookSlots>, BookOwners> book{};
+    static inline std::atomic<u64> book_full{0};
+    static inline thread_local u32 t_job_owner = 0;
+    static inline std::unique_ptr<std::atomic<u64>[]> job_frame; // FEAT-SGT-079 (free18)
+    static inline std::atomic<u64> frames_pushed{0};
+    static inline thread_local bool t_push_frame_end = false, t_push_first_into = false;
     static inline std::atomic<u64> late_list_due{0}; // FEAT-SGT-079
     u64 push_second_jobs = 0; ///< command thread: second owner's jobs queued so far
     std::atomic<u64> pushed_second{0}; ///< FEAT-SGT-079: the same, for other threads
     u64 push_chunk = 0;       ///< command thread
     bool push_second = false; ///< command thread: the last job queued was the second owner's
     void NoteJobInfo(u64 number, u32 work) noexcept {
+        // FEAT-SGT-079 (free18): the job's frame and first-into-target note (frame book).
+        const bool frame_end = std::exchange(t_push_frame_end, false);
+        const bool first_into = std::exchange(t_push_first_into, false);
         if (!job_info) {
             return;
         }
+        const u64 frames = frames_pushed.load(std::memory_order_relaxed);
+        job_frame[number & (JobInfoSize - 1)].store(frames | (first_into ? u64{1} << 63 : 0), std::memory_order_relaxed);
+        if (frame_end) frames_pushed.store(frames + 1, std::memory_order_release);
         bool run_start = false;
         if (const bool second = work == 2; second != push_second) {
             push_second = second;

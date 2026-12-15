@@ -21,6 +21,7 @@
 #include "video_core/amdgpu/draw_pipe.h"
 #include "video_core/renderer_vulkan/vk_scheduler.h"
 #include "video_core/amdgpu/lock_time.h"
+#include "video_core/renderer_vulkan/vk_lost_book.h"
 #include "ryty_gpu/ryty_diag.h"
 #include "parallel_submit_context.h"
 
@@ -196,6 +197,10 @@ void Scheduler::ReplayChunk(CommandRing& worker_ring, u64 start, u64 end) {
     while (position < end) {
         auto* header = worker_ring.At(position);
         if (header->exec != nullptr) {
+            if (Native::LockTime::WhereOn()) { // FEAT-SGT-079 (free20): the hang report
+                Native::LockTime::g_seq_now.exec.store(reinterpret_cast<const void*>(header->exec),
+                                                       std::memory_order_relaxed);
+            }
             header->exec(*this, reinterpret_cast<u8*>(header) + header->fn_offset);
         }
         position += header->size;
@@ -209,6 +214,8 @@ void Scheduler::ReplayOrdered(OrderedChunk* table, u64 mask, u64 from, std::atom
         OrderedChunk& chunk = table[number & mask];
         u32 state;
         u32 spins = 0;
+        // FEAT-SGT-079 (free20): the hang report's word for the spin, and for the chunk's replay below.
+        Native::LockTime::WhereScope where_spin{Native::LockTime::AtSeqSpin, u32(number & 0xffffff)};
         while ((state = chunk.state.load(std::memory_order_acquire)) == 0) {
             if (spins == 0) waits.fetch_add(1, std::memory_order_relaxed);
             if (++spins < 4096) {
@@ -218,6 +225,7 @@ void Scheduler::ReplayOrdered(OrderedChunk* table, u64 mask, u64 from, std::atom
             }
         }
         if (state == 1) {
+            Native::LockTime::SetWhere(Native::LockTime::AtSeqList, u32(number & 0xfffff)); // free20: restored at the scope's end
             ReplayChunk(*chunk.ring, chunk.start, chunk.end);
             sessions.back().primary.executeCommands(*chunk.list);
         }
@@ -331,6 +339,22 @@ void Scheduler::RunRequest(MergeFollow& m, u32 owner, const MergeFollow::Request
     }
 }
 
+// FEAT-SGT-079 (free16): asks owner p to publish its open list; counted once per ask made.
+// Only once a wait has passed its spin (a wait that ends within it asks nothing), then every 256
+// turns, and only at level 2 or 3 (FREE_ALT's level-1 windows stay as before).
+static bool AskTime(u32 spins) {
+    return AmdGpu::DrawPipe::publish_hook.load(std::memory_order_relaxed) && spins >= 4096 && (spins & 255) == 0 &&
+           Native::LockTime::FreeLevelOf(AmdGpu::DrawPipe::JobsTaken()) >= 2;
+}
+
+static void AskOwnerPublish(Scheduler::MergeFollow& m, u32 p) {
+    if (AmdGpu::DrawPipe::PublishAsked(p)) return;
+    m.publish_asks.fetch_add(1, std::memory_order_relaxed);
+    AmdGpu::DrawPipe::AskPublish(p);
+}
+
+static_assert(std::tuple_size_v<decltype(Scheduler::MergeFollow::relied)> == AmdGpu::DrawPipe::BookOwners); // FEAT-SGT-079 (free17)
+
 void Scheduler::ReplayMerged(MergeFollow& m, u64 run) {
     using Entry = MergeFollow::Entry;
     MergeFollow::Stop& stop = m.stops[run & (MergeFollow::Size - 1)];
@@ -340,6 +364,12 @@ void Scheduler::ReplayMerged(MergeFollow& m, u64 run) {
     bool req_waiting = false; // FEAT-SGT-079 (S2): a request waits for the other owner's mark
     std::chrono::steady_clock::time_point req_wait_from{};
     Native::LockTime::FollowClock follow; // FEAT-SGT-079 (LOCKTIME): waits for an owner's list or mark
+    // FEAT-SGT-079 (free4): a closed run's heads, moved past the close for an owner whose earlier
+    // lists were published after it (free draws: the closer did not wait for the other owner).
+    std::array<u64, 2> extended{};
+    std::array<u64, MergeFollow::Owners> rq_extended{}; // and their requests anchored up to there
+    bool closed_waiting = false;
+    std::chrono::steady_clock::time_point closed_wait_from{};
     for (;;) {
         // FEAT-SGT-079 (late publish test): read before the heads, so a held list published
         // since is in them or shows as a change below.
@@ -357,9 +387,10 @@ void Scheduler::ReplayMerged(MergeFollow& m, u64 run) {
         }
         const bool closed = stop.set.load(std::memory_order_acquire) != 0;
         if (closed) {
-            head = {stop.at0.load(std::memory_order_relaxed), stop.at1.load(std::memory_order_relaxed)};
+            head = {std::max(stop.at0.load(std::memory_order_relaxed), extended[0]),
+                    std::max(stop.at1.load(std::memory_order_relaxed), extended[1])};
             for (u32 o = 0; m.requests_on && o < owners; ++o) {
-                rq_head[o] = stop.rq_at[o].load(std::memory_order_relaxed);
+                rq_head[o] = std::max(stop.rq_at[o].load(std::memory_order_relaxed), rq_extended[o]);
             }
         }
         const std::array<u64, 2> tail{m.queue[0].tail.load(std::memory_order_relaxed),
@@ -391,7 +422,7 @@ void Scheduler::ReplayMerged(MergeFollow& m, u64 run) {
                 const MergeFollow::Request& r = *req[o];
                 bool run_it = true;
                 bool other_first = false; // another owner's list is before it in job order
-                bool reread = false, mark_short = false;
+                bool reread = false, mark_short = false, extend = false;
                 for (u32 p = 0; p < owners; ++p) {
                     if (p == o || req[p]) {
                         continue; // its request's key is not lower
@@ -402,6 +433,28 @@ void Scheduler::ReplayMerged(MergeFollow& m, u64 run) {
                             m.req_cross.fetch_add(1, std::memory_order_relaxed);
                             if (closed || AmdGpu::DrawPipe::OwnerMark(o) >= other->need) other_first = true;
                         }
+                    } else if (closed && m.free_runs && p < list_head.size()) {
+                        // FEAT-SGT-079 (free5): as for a lone list below: the mark, then the owner's
+                        // list published past the close, which joins the run if it is before this.
+                        const u64 mark = AmdGpu::DrawPipe::OwnerMark(p);
+                        const u64 at = std::max(head[p], tail[p]); // an earlier run may have taken past it
+                        const u64 live = m.queue[p].head.load(std::memory_order_acquire);
+                        if (live > at) {
+                            const Entry& next = m.queue[p].table[at & (MergeFollow::Size - 1)];
+                            if (next.first != 0 && next.key < r.key) {
+                                extended[p] = at + 1;
+                                u64 rq = rq_head[p];
+                                const u64 rq_live = m.requests[p].head.load(std::memory_order_acquire);
+                                while (rq < rq_live &&
+                                       m.requests[p].table[rq & (MergeFollow::Size - 1)].anchor <= at + 1) {
+                                    ++rq;
+                                }
+                                rq_extended[p] = rq;
+                                extend = true;
+                            }
+                        } else if (mark < r.need[p]) {
+                            mark_short = true;
+                        }
                     } else if (!closed) {
                         const u64 mark = AmdGpu::DrawPipe::OwnerMark(p);
                         if (m.queue[p].head.load(std::memory_order_acquire) != head[p] ||
@@ -411,6 +464,10 @@ void Scheduler::ReplayMerged(MergeFollow& m, u64 run) {
                             mark_short = true;
                         }
                     }
+                }
+                if (extend) {
+                    m.closed_extended.fetch_add(1, std::memory_order_relaxed); // FEAT-SGT-079 (free5)
+                    continue;
                 }
                 if (reread) {
                     m.rereads.fetch_add(1, std::memory_order_relaxed);
@@ -425,6 +482,19 @@ void Scheduler::ReplayMerged(MergeFollow& m, u64 run) {
                             req_waiting = true;
                             req_wait_from = now;
                             m.req_waits.fetch_add(1, std::memory_order_relaxed);
+                            // FEAT-SGT-079 (free15): the owners it waits for, with a list open or none.
+                            bool open = false;
+                            for (u32 p = 0; p < owners; ++p) {
+                                open = open || (p != o && AmdGpu::DrawPipe::OwnerListOpen(p));
+                            }
+                            m.req_wait_open[open ? 0 : 1].fetch_add(1, std::memory_order_relaxed);
+                        }
+                        // FEAT-SGT-079 (free16): an owner waited for with a list open is asked to publish it
+                        // (at its next job boundary, turn wait or sleep); asked again while the wait lasts.
+                        if (AskTime(spins)) {
+                            for (u32 p = 0; p < owners; ++p) {
+                                if (p != o && AmdGpu::DrawPipe::OwnerListOpen(p)) AskOwnerPublish(m, p);
+                            }
                         }
                         if (u64(std::chrono::duration_cast<std::chrono::nanoseconds>(now - req_wait_from)
                                     .count()) < MergeFollow::FollowWaitNs) {
@@ -437,11 +507,13 @@ void Scheduler::ReplayMerged(MergeFollow& m, u64 run) {
                             continue;
                         }
                         m.req_timeouts.fetch_add(1, std::memory_order_relaxed);
+                        LostBook::Add(LostBook::RequestWaits); // FEAT-SGT-079 (free15)
                         run_it = true;
                     }
                 }
                 if (run_it) {
                     follow.Done();
+                    LostBook::Add(LostBook::Requests); // FEAT-SGT-079 (free15)
                     RunRequest(m, o, r, tail[o], stop.opened_ns.load(std::memory_order_relaxed), run);
                     m.requests[o].tail.store(rq_tail[o] + 1, std::memory_order_release);
                     spins = 0;
@@ -472,6 +544,7 @@ void Scheduler::ReplayMerged(MergeFollow& m, u64 run) {
         int pick = -1;
         u32 reason = 0; // why the merge did not decide: 0 not ready, 2 same key, 3 no number
         const Entry* short_pick = nullptr; // FEAT-SGT-079 (check)
+        u32 why = 4; // FEAT-SGT-079 (free8): how the pick was made (phase_back_why)
         if (a && b) {
             if (a->first == 0 || b->first == 0) {
                 reason = 3;
@@ -479,14 +552,80 @@ void Scheduler::ReplayMerged(MergeFollow& m, u64 run) {
                 reason = 2;
             } else {
                 pick = a->key < b->key ? 0 : 1;
+                why = 0;
             }
         } else {
             const int lone = a ? 0 : 1;
             const Entry* entry = a ? a : b;
             if (entry->first == 0) {
                 reason = 3;
+            } else if (closed && m.free_runs) {
+                // FEAT-SGT-079 (free5): out of turn a closed run's frozen heads do not hold every list
+                // the other owner published before this one. Its mark counts lists published, not
+                // lists in this run: a list published after the close (past the frozen head) raises
+                // the mark as well, and free4 took the lone list on the mark alone, before that list
+                // (vk_scheduler.cpp, the closed branch; 50 lists out of job order in 10 s at level 3).
+                // So the mark first (an owner stores it after its list's queue head), then the other
+                // owner's queue past the frozen head: its next list joins this run if it is before
+                // this one (one at a time, with its requests anchored up to it); a later one, or the
+                // mark covering this list's need with nothing before it published, lets this list go.
+                // Otherwise wait for it up to the follow cap.
+                const u32 other = 1 - lone;
+                const u64 mark = AmdGpu::DrawPipe::OwnerMark(other);
+                const u64 at = std::max(head[other], tail[other]); // an earlier run may have taken past it
+                const u64 live = m.queue[other].head.load(std::memory_order_acquire);
+                if (live > at) {
+                    const Entry& next = m.queue[other].table[at & (MergeFollow::Size - 1)];
+                    if (next.first != 0 && next.key < entry->key) {
+                        extended[other] = at + 1;
+                        if (m.requests_on) {
+                            u64 rq = rq_head[other];
+                            const u64 rq_live = m.requests[other].head.load(std::memory_order_acquire);
+                            while (rq < rq_live &&
+                                   m.requests[other].table[rq & (MergeFollow::Size - 1)].anchor <= at + 1) {
+                                ++rq;
+                            }
+                            rq_extended[other] = rq;
+                        }
+                        m.closed_extended.fetch_add(1, std::memory_order_relaxed);
+                        continue;
+                    }
+                }
+                if (live > at || mark >= entry->need) {
+                    pick = lone; // nothing of the other owner before this list is left out of the run
+                    why = 2;
+                    // FEAT-SGT-079 (free17): what the other owner's mark was relied on for.
+                    if (live <= at) m.relied[other] = std::max(m.relied[other], entry->need);
+                } else {
+                    const auto now = std::chrono::steady_clock::now();
+                    if (!closed_waiting) {
+                        closed_waiting = true;
+                        closed_wait_from = now;
+                        m.closed_waits.fetch_add(1, std::memory_order_relaxed);
+                    }
+                    if (AskTime(spins) &&
+                        AmdGpu::DrawPipe::OwnerListOpen(other)) {
+                        AskOwnerPublish(m, other); // FEAT-SGT-079 (free16)
+                    }
+                    if (u64(std::chrono::duration_cast<std::chrono::nanoseconds>(now - closed_wait_from).count()) <
+                        MergeFollow::FollowWaitNs) {
+                        follow.Wait(); // FEAT-SGT-079 (LOCKTIME)
+                        if (++spins < 4096) {
+                            _mm_pause();
+                        } else {
+                            std::this_thread::yield();
+                        }
+                        continue;
+                    }
+                    m.closed_wait_timeouts.fetch_add(1, std::memory_order_relaxed);
+                    closed_waiting = false;
+                    pick = lone; // as before: counted below as a short pick
+                    short_pick = entry;
+                    why = 3;
+                }
             } else if (closed) {
                 pick = lone; // nothing more comes in this run
+                why = 2;
                 // FEAT-SGT-079 (check): the other owner's earlier jobs are not in this run.
                 if (AmdGpu::DrawPipe::OwnerMark(1 - lone) < entry->need) short_pick = entry;
             } else {
@@ -499,6 +638,9 @@ void Scheduler::ReplayMerged(MergeFollow& m, u64 run) {
                 }
                 if (mark >= entry->need) {
                     pick = lone;
+                    why = 1;
+                    // FEAT-SGT-079 (free17): the other owner's jobs before this list, taken as published.
+                    m.relied[1 - lone] = std::max(m.relied[1 - lone], entry->need);
                 }
             }
         }
@@ -512,6 +654,11 @@ void Scheduler::ReplayMerged(MergeFollow& m, u64 run) {
                 waiting = true;
                 wait_from = now;
                 m.follow_waits.fetch_add(1, std::memory_order_relaxed);
+            }
+            // FEAT-SGT-079 (free16): the owner with no list in the queue, if it has one open, publishes it.
+            if (AskTime(spins)) {
+                if (!a && AmdGpu::DrawPipe::OwnerListOpen(0)) AskOwnerPublish(m, 0);
+                if (!b && AmdGpu::DrawPipe::OwnerListOpen(1)) AskOwnerPublish(m, 1);
             }
             if (u64(std::chrono::duration_cast<std::chrono::nanoseconds>(now - wait_from).count()) <
                     MergeFollow::FollowWaitNs ||
@@ -542,14 +689,66 @@ void Scheduler::ReplayMerged(MergeFollow& m, u64 run) {
             m.fallback[chosen ? 1 : reason].fetch_add(1, std::memory_order_relaxed);
             if (timed_out) m.follow_timeouts.fetch_add(1, std::memory_order_relaxed);
             chosen = next;
+            why = timed_out ? 3 : 4;
             pick = next == a ? 0 : 1;
         } else {
             m.picks.fetch_add(1, std::memory_order_relaxed);
         }
         spins = 0;
         waiting = false;
+        closed_waiting = false; // FEAT-SGT-079 (free4)
+        // FEAT-SGT-079 (free15): the list's tags for the lost book: wholly before the last job run,
+        // holding it, raised key, HUD, closed run, mark short.
+        u32 tags = 0;
         if (chosen->first != 0) {
-            if (chosen->first < m.last_job) m.back.fetch_add(1, std::memory_order_relaxed);
+            tags |= chosen->last < m.last_job ? 1u : 0u;
+            tags |= chosen->first < m.last_job && chosen->last > m.last_job ? 2u : 0u;
+            tags |= chosen->key > chosen->first ? 4u : 0u;
+        }
+        tags |= (chosen->tags & MergeFollow::TagHud) ? 8u : 0u;
+        tags |= closed ? 16u : 0u;
+        tags |= chosen == short_pick ? 32u : 0u;
+        // free15: a HUD list runs after its owner's later jobs by design (PublishOrdered's count
+        // exempts it too): counted apart, not as out of order.
+        const bool hud_late = (chosen->tags & MergeFollow::TagHud) && chosen->first != 0 && chosen->first < m.last_job;
+        if (hud_late) {
+            m.hud_late.fetch_add(1, std::memory_order_relaxed);
+            if (chosen->last < m.last_job) m.hud_late_whole.fetch_add(1, std::memory_order_relaxed);
+        }
+        if (chosen->first != 0 && !hud_late) {
+            if (chosen->first < m.last_job) {
+                m.back.fetch_add(1, std::memory_order_relaxed);
+                m.phase_back.fetch_add(1, std::memory_order_relaxed); // FEAT-SGT-079 (free5)
+                m.phase_back_why[why].fetch_add(1, std::memory_order_relaxed); // free8
+                // free8: wholly before the last job run (a list run late), or only overlapping it.
+                if (chosen->last < m.last_job) m.phase_back_whole.fetch_add(1, std::memory_order_relaxed);
+                // free9: the first few, whole (the phase line prints them).
+                // free13: once full, a list wholly before the last job run takes an overlapping one's place.
+                u32 n = m.back_samples.load(std::memory_order_relaxed);
+                u32 slot = n;
+                if (n >= MergeFollow::BackSamples && chosen->last < m.last_job) {
+                    for (u32 i = 0; i < MergeFollow::BackSamples; ++i) {
+                        if (m.back_sample[i][2].load(std::memory_order_relaxed) >=
+                            m.back_sample[i][4].load(std::memory_order_relaxed)) {
+                            slot = i;
+                            n = MergeFollow::BackSamples - 1;
+                            break;
+                        }
+                    }
+                }
+                if (slot < MergeFollow::BackSamples) {
+                    auto& s = m.back_sample[slot];
+                    s[0].store(u64(pick) << 8 | why, std::memory_order_relaxed);
+                    s[1].store(chosen->first, std::memory_order_relaxed);
+                    s[2].store(chosen->last, std::memory_order_relaxed);
+                    s[3].store(chosen->key, std::memory_order_relaxed);
+                    s[4].store(m.last_job, std::memory_order_relaxed);
+                    s[5].store(u64(m.last_owner) << 1 | (closed ? 1 : 0), std::memory_order_relaxed);
+                    m.back_samples.store(n + 1, std::memory_order_release);
+                }
+            }
+            if (chosen->last > m.last_job) m.last_owner = u32(pick); // free9
+            m.phase_lists.fetch_add(1, std::memory_order_relaxed); // FEAT-SGT-079 (free5)
             if (chosen == short_pick) m.closed_short.fetch_add(1, std::memory_order_relaxed);
             // FEAT-SGT-079 (checks): wholly before the last job run, or holding it.
             if (chosen->last < m.last_job) m.back_whole.fetch_add(1, std::memory_order_relaxed);
@@ -557,10 +756,48 @@ void Scheduler::ReplayMerged(MergeFollow& m, u64 run) {
                 m.overlap.fetch_add(1, std::memory_order_relaxed);
             }
             m.last_job = std::max(m.last_job, chosen->last);
+        } else if (hud_late) {
+            m.phase_lists.fetch_add(1, std::memory_order_relaxed);
+            if (chosen->last > m.last_job) m.last_owner = u32(pick);
+            m.last_job = std::max(m.last_job, chosen->last);
+        }
+        // FEAT-SGT-079 (free17): a list holding a job its owner's mark was relied on for as published
+        // (a lone list of the other owner went on that mark before it): a mark that lied. Must be 0.
+        if (chosen->first != 0 && u32(pick) < m.relied.size() &&
+            AmdGpu::DrawPipe::OwnerJobsBefore(u32(pick), chosen->first) < m.relied[pick]) {
+            if (m.mark_lies[pick].fetch_add(1, std::memory_order_relaxed) < 4) {
+                LOG_WARNING(Render_Vulkan,
+                            "FEAT-SGT-079 free17: a mark that lied: owner {} list jobs {}-{} run after that owner's "
+                            "mark was relied on for {} of its jobs (this list's first is after {}); mark from the "
+                            "book {}", pick, chosen->first, chosen->last, m.relied[pick],
+                            AmdGpu::DrawPipe::OwnerJobsBefore(u32(pick), chosen->first),
+                            AmdGpu::DrawPipe::book_on.load(std::memory_order_relaxed) ? "yes" : "no");
+            }
         }
         follow.Done();
+        LostBook::NoteList(u32(pick), why, tags, chosen->first, chosen->last, chosen->key); // free15
+        LostBook::Add(LostBook::Lists);
+        for (u32 bit = 0; bit < 6; ++bit) {
+            static constexpr LostBook::Count kTagCount[6] = {LostBook::Whole, LostBook::Overlap, LostBook::Raised,
+                                                             LostBook::Hud, LostBook::ClosedRun, LostBook::ShortPick};
+            if (tags & (1u << bit)) LostBook::Add(kTagCount[bit]);
+        }
+        if (why == 1) LostBook::Add(LostBook::ByMark);
+        // FEAT-SGT-079 (free20): the hang report names the list the sequencer is in (owner, last job).
+        Native::LockTime::WhereScope where_list{Native::LockTime::AtSeqList,
+                                                (u32(pick) & 0xf) << 20 | u32(chosen->last & 0xfffff)};
+        if (Native::LockTime::WhereOn()) { // and in full, on the report's own line
+            Native::LockTime::g_seq_now.owner.store(u64(pick), std::memory_order_relaxed);
+            Native::LockTime::g_seq_now.first.store(chosen->first, std::memory_order_relaxed);
+            Native::LockTime::g_seq_now.last.store(chosen->last, std::memory_order_relaxed);
+        }
+        // FEAT-SGT-079 (free25): the list its commands' checkpoints are given as it is replayed.
+        LostBook::t_list_owner = u32(pick), LostBook::t_list_first = chosen->first, LostBook::t_list_last = chosen->last;
         ReplayChunk(*chosen->ring, chosen->start, chosen->end);
+        LostBook::t_list_owner = ~0u;
+        LostBook::Checkpoint(sessions.back().primary, u32(pick), chosen->first, chosen->last, false); // free15
         sessions.back().primary.executeCommands(*chosen->list);
+        LostBook::Checkpoint(sessions.back().primary, u32(pick), chosen->first, chosen->last, true);
         if (chosen->seq == m.consumed) {
             ++m.consumed;
             // FEAT-SGT-079 (strict): lists already run ahead of publish order are passed over,
@@ -590,7 +827,30 @@ void CommandRing::WaitForSpace(size_t needed) {
     ++full_waits;
 #endif
     PublishHeld(); // PERF-SGT-463: the command thread frees space only past what it can see
+    // FEAT-SGT-079 (free25b): named in the hang report (a recorder holding `mutex` here waits on the sequencer,
+    // which may wait on the other recorder's list, which may wait for `mutex`).
+    Native::LockTime::WhereScope where_space{Native::LockTime::AtRingSpace,
+                                             Native::LockTime::t_free.m && Native::LockTime::t_free.held ? 1u : 0u};
+    static std::atomic<u32> space_logged{0};
+    // FEAT-SGT-079 (free4): after 100 ms the renderer's hook runs once (a list with no run open
+    // that only another recorder would open; see NativeRenderer::FreeSpaceWait). Null: as before.
+    const auto hook = space_wait_hook.load(std::memory_order_relaxed);
+    const auto from = hook ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+    bool hooked = false;
     while (head_local + needed - tail.load(std::memory_order_acquire) > Capacity) {
+        if (hook && !hooked && std::chrono::steady_clock::now() - from >= std::chrono::milliseconds{100}) {
+            hooked = true;
+            hook();
+            if (space_logged.fetch_add(1, std::memory_order_relaxed) < 8) { // FEAT-SGT-079 (free25b)
+                LOG_WARNING(Render_Vulkan,
+                            "FEAT-SGT-079 free25b: a command ring full for 100 ms ({} bytes asked, {} MB not yet "
+                            "replayed){}",
+                            needed, (head_local - tail.load(std::memory_order_relaxed)) >> 20,
+                            Native::LockTime::t_free.m && Native::LockTime::t_free.held
+                                ? ", by a draw holding `mutex` it took on its own"
+                                : "");
+            }
+        }
         std::this_thread::yield();
     }
 }
@@ -656,6 +916,7 @@ void Scheduler::WaitSubmitted(u64 tick) {
     }
     ring->PublishHeldHere(); // PERF-SGT-463
     u64 submitted = submitted_tick.load(std::memory_order_acquire);
+    Native::LockTime::WhereScope where{Native::LockTime::AtTickWait, u32(tick)}; // FEAT-SGT-079 (free19)
     while (submitted < tick) {
         submitted_tick.wait(submitted, std::memory_order_acquire);
         submitted = submitted_tick.load(std::memory_order_acquire);
@@ -724,6 +985,10 @@ void Scheduler::CommandThread(std::stop_token stoken) {
         while (position != end) {
             auto* header = commands.At(position);
             if (header->exec != nullptr) {
+                if (Native::LockTime::WhereOn()) { // FEAT-SGT-079 (free20): the hang report
+                    Native::LockTime::g_seq_now.exec.store(reinterpret_cast<const void*>(header->exec),
+                                                           std::memory_order_relaxed);
+                }
                 header->exec(*this, reinterpret_cast<u8*>(header) + header->fn_offset);
 #ifndef NDEBUG
                 ++window_commands;
@@ -1173,7 +1438,18 @@ void Scheduler::QueueSessions(SubmitInfo& info, bool texture_manager) {
         .pSignalSemaphores = info.signal_semas.data(),
     };
 
+    const u64 submit_job_hi = LostBook::current.job_hi; // FEAT-SGT-079 (free20): before the seal clears it
+    if (LostBook::on.load(std::memory_order_relaxed)) {
+        // FEAT-SGT-079 (free15): what this submit carries, sealed before it is made.
+        u64 tick = 0;
+        for (u32 i = 0; i < info.num_signal_semas; ++i) tick = std::max(tick, info.signal_ticks[i]);
+        const u64 hi = LostBook::current.job_hi;
+        LostBook::Seal(tick, work_semaphore.KnownGpuTick(), hi ? Native::LockTime::FreeLevelOf(hi) : 0,
+                       !texture_manager);
+    }
     {
+        // FEAT-SGT-079 (free20): the hang report's word for the submit (the highest job it carries, when known).
+        Native::LockTime::WhereScope where_submit{Native::LockTime::AtSubmit, u32(submit_job_hi & 0xffffff)};
         std::scoped_lock lk{submit_mutex};
         if (texture_manager) ImGui::Core::TextureManager::Submit();
         auto submit_result = instance.GetGraphicsQueue().submit(submit_info, info.fence);

@@ -24,8 +24,10 @@ struct PushData;
 namespace Vulkan {
 
 /// FEAT-SGT-022 step 2: how many recorder threads keep their own draw stages in a pipeline, and
-/// the slot this thread installs and reads them in. 0 on the one recorder today and on every
-/// thread that records nothing (those read what slot 0 holds, as they read `stages` before).
+/// the slot this thread installs and reads them in. 0 on the first recorder and on every thread
+/// that records nothing (those read what slot 0 holds, as they read `stages` before); a further
+/// recorder sets its own at its start (Rasterizer::UseRecorderSlot; FEAT-SGT-079 free6: the
+/// second recorder's 1; before free6 nothing set it, so both recorders used slot 0).
 inline constexpr u32 MaxRecorders = 2;
 inline constinit thread_local u32 t_recorder_slot = 0;
 

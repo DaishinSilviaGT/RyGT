@@ -583,6 +583,14 @@ void Liverpool::StartDrawPipe() {
                     }
                     return true;
                 };
+                hooks.first_call = [this] {
+                    // FEAT-SGT-079 (free4): on the first owner's thread, a run the second owner asked for.
+#ifdef RYTY_GPU
+                    if (rasterizer) {
+                        if (auto* native = rasterizer->Native()) native->FreeFirstCall();
+                    }
+#endif
+                };
                 draw_pipe->EnableSecondQueue(std::move(hooks));
                 // FEAT-SGT-079 (SHADGT_RECORDER_B_DOWNSTREAM=1, test): urgent work, the idle hook
                 // and the early-fence windows go by job numbers and each owner's own counts.
@@ -631,7 +639,7 @@ void Liverpool::StartDrawPipe() {
             // Its own copy of the draw registers and its own stages.
             recorder_state = recorder_b ? recorder_b.get() : recorder.get();
             t_second_recorder_thread = true;
-            if (rasterizer) rasterizer->UseSecondRecorderStages();
+            Vulkan::Rasterizer::UseRecorderSlot(1); // free6: not through `rasterizer` (null this early)
             auto& s = *second_recorder;
             s.id.store(std::this_thread::get_id(), std::memory_order_release);
             if (second_queue) {
@@ -1462,6 +1470,7 @@ void Liverpool::RecordDraw(Common::UniqueFunction<void>&& draw, bool compute, bo
                     s.pending_delta.clear();
                     s.pending_jobs = 0;
                 }
+                DrawPipe::SetJobOwner(1); // FEAT-SGT-079 (free17): the mark book's owner of this job
                 record();
                 DrawPipe::NoteOwnerJobDone(1); // FEAT-SGT-079: this thread's own count
             }};
@@ -1531,7 +1540,30 @@ void Liverpool::RecordDraw(Common::UniqueFunction<void>&& draw, bool compute, bo
     }};
     job.SetPrefetchHint(0, selection_hint, selection_hint ? 960 : 0);
     job.SetPrefetchHint(1, delta_hint, delta_hint_bytes);
-    DrawPipe::SetPushWork(compute ? 3 : (chunk_tag & 2) != 0 ? 2 : 1); // FEAT-SGT-079
+    // FEAT-SGT-079 (free18): the frame book's first-into note: this draw is the first into its colour
+    // target (CB0) in the frame (frames counted at the flip jobs queued so far).
+    if (!compute && DrawPipe::frame_book_on.load(std::memory_order_relaxed)) {
+        static std::unordered_map<VAddr, u64> target_frames; // this thread only
+        static VAddr last_target = 0;
+        static u64 last_frame = ~u64{0};
+        bool first = false;
+        if (regs.color_control.mode != ColorControl::OperationMode::Disable && regs.color_buffers[0] &&
+            regs.color_target_mask.GetMask(0)) {
+            const VAddr target = regs.color_buffers[0].Address();
+            const u64 frames = DrawPipe::FramesPushed();
+            if (frames != last_frame && target_frames.size() > 4096) {
+                target_frames.clear(); // at a frame's first draw: every entry is of a past frame
+            }
+            if (target != last_target || frames != last_frame) {
+                auto [it, fresh] = target_frames.try_emplace(target, frames);
+                first = fresh || it->second != frames;
+                it->second = frames;
+                last_target = target;
+                last_frame = frames;
+            }
+        }
+        DrawPipe::SetPushFirstInto(first);
+    }    DrawPipe::SetPushWork(compute ? 3 : (chunk_tag & 2) != 0 ? 2 : 1); // FEAT-SGT-079
     DrawPipe::SetPushPassFirst(!compute && chunk_tag != 0 && (chunk_tag >> 8) == 0); // FEAT-SGT-079
     if (job_tags) { // FEAT-SGT-079: this thread is the only one that queues jobs
         job_tags[(draw_pipe->PushedJobs() + 1) & (JobTagsSize - 1)].store(chunk_tag, std::memory_order_relaxed);
@@ -2004,10 +2036,13 @@ void Liverpool::ProcessCommands() {
     // Process incoming commands with high priority
     while (num_commands) {
         Common::UniqueFunction<void> callback{};
+        bool frame_end = false;
         {
             std::scoped_lock lk{submit_mutex};
             callback = std::move(command_queue.front());
             command_queue.pop();
+            frame_end = command_frame_end.front(); // FEAT-SGT-079 (free18)
+            command_frame_end.pop();
             --num_commands;
         }
         if (record) {
@@ -2016,6 +2051,7 @@ void Liverpool::ProcessCommands() {
             // barrier for the buffer stage all the same).
             if (draw_pipe) {
                 DrawPipe::SetPushWork(8); // FEAT-SGT-079
+                if (frame_end) DrawPipe::SetPushFrameEnd(); // FEAT-SGT-079 (free18): a flip
                 draw_pipe->Push(std::move(callback));
             } else {
                 callback();
@@ -2051,6 +2087,7 @@ void Liverpool::Process(std::stop_token stoken) {
         }
         Common::UpdateCoreOwner(0, true); // PERF-GT7-048
         {
+            Native::LockTime::WhereScope where_wait{Native::LockTime::AtGcWait}; // FEAT-SGT-079 (free20)
             std::unique_lock lk{submit_mutex};
             const auto has_work = [this] { return num_commands || num_tasks || submit_done; };
             // PERF-098: while the splash screen shows, or stored pipelines remain, the idle
@@ -2098,6 +2135,7 @@ void Liverpool::Process(std::stop_token stoken) {
             ProcessCommands();
 
             curr_qid = (curr_qid + 1) % num_mapped_queues.load(std::memory_order_acquire);
+            Native::LockTime::SetWhere(Native::LockTime::AtGcDecode, u32(curr_qid)); // FEAT-SGT-079 (free20)
 
             auto& queue = mapped_queues[curr_qid];
 
@@ -2618,6 +2656,7 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<c
                 case PM4CmdNop::PayloadType::PatchedFlip: {
                     // There is no evidence that GPU CP drives flip events by parsing
                     // special NOP packets. For convenience lets assume that it does.
+                    DrawPipe::SetPushFrameEnd(); // FEAT-SGT-079 (free18): an EOP flip ends the frame
                     RecordSafe(
                         [] { Platform::IrqC::Instance()->Signal(Platform::InterruptId::GfxFlip); });
                     break;

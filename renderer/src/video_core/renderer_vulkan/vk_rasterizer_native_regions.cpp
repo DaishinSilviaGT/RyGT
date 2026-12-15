@@ -141,7 +141,7 @@ NativeRenderer::Region* NativeRenderer::MakeRegion(VAddr address, u64 size, bool
         S14Extents view;
         auto from = std::chrono::steady_clock::now();
         u64 ns = 0;
-        if (S15Start(S15Make, &view)) {
+        if (S15Start(S15Make, &view, write)) {
             VAddr plan_begin = begin, plan_end = end;
             bool plan_replace = false;
             Native::ReplaceOverlappingRegions(
@@ -235,6 +235,7 @@ NativeRenderer::Region* NativeRenderer::MakeRegion(VAddr address, u64 size, bool
                     ChunkGateChange(old.begin, old.end); // FEAT-SGT-079
                     NoteMapChange(MapRegionTakenIn); // FEAT-SGT-079 (SHADGT_RECORDER_B_MAP=1)
                     if (retire) {
+                        S12Hold(&node.mapped()); // FEAT-SGT-079 (free12): before the rebuild publishes it
                         kept.push_back(std::move(node)); // FEAT-SGT-079 (S12)
                     } else {
                         merged.push_back(std::move(old));
@@ -321,6 +322,7 @@ NativeRenderer::Region* NativeRenderer::MakeRegion(VAddr address, u64 size, bool
                 ChunkGateChange(old.begin, old.end); // FEAT-SGT-079
                 NoteMapChange(MapRegionTakenIn); // FEAT-SGT-079 (SHADGT_RECORDER_B_MAP=1)
                 if (retire) {
+                    S12Hold(&node.mapped()); // FEAT-SGT-079 (free12): before the rebuild publishes it
                     kept.push_back(std::move(node)); // FEAT-SGT-079 (S12): the node stays where it is
                 } else {
                     merged.push_back(std::move(old));
@@ -337,7 +339,10 @@ NativeRenderer::Region* NativeRenderer::MakeRegion(VAddr address, u64 size, bool
         }
         NoteOwnedMapChange(); // PERF-GT7-133: regions may have been taken out
         RebuildRegionIndex(); // PERF-SGT-046
-        if (action == Native::RegionMergeDisposition::Preserve) return nullptr;
+        if (action == Native::RegionMergeDisposition::Preserve) {
+            if (!kept.empty()) S12Unhold(kept); // FEAT-SGT-079 (free12): not retired here
+            return nullptr;
+        }
     }
     } // FEAT-SGT-079 (S15)
     olds.reserve(merged.size() + kept.size());
@@ -366,9 +371,40 @@ NativeRenderer::Region* NativeRenderer::MakeRegion(VAddr address, u64 size, bool
         const char* env = std::getenv("SHADGT_REGION_COPY");
         return !(env && env[0] == '0');
     }();
+    // FEAT-SGT-079 (free22): a region taken in that a higher job made (two recorders: the higher job's make came
+    // first in arrival order) is filled by that job's list, which replays after this one: its buffer is empty
+    // when this make's copy runs, and the new region kept that emptiness for good (GT7: whole vertex buffers
+    // read as zeros at FREE=3 with mirrors off; the "free10: ... took out the extent that the higher job made"
+    // line). Its range is filled as of this make's job instead: from guest memory (a gap, below), then from the
+    // regions that job's make took in (kept whole by S12 until every lower job is recorded, this one too),
+    // which hold what lower jobs' GPU work wrote there. Their own copies are in lists that replay before this
+    // one. What jobs at or above the higher one wrote into its region is not carried (not repairable here).
+    const u64 make_job = AmdGpu::DrawPipe::JobItem() ? 0 : AmdGpu::DrawPipe::JobNumber();
+    const auto late = [&](const Region* old) { return make_job != 0 && old->made_job > make_job; };
+    std::vector<const Region*> late_sources;
     std::vector<Native::RegionInitRange> covered;
     covered.reserve(olds.size());
-    for (const Region* old : olds) covered.push_back({old->begin,old->end});
+    for (const Region* old : olds) {
+        if (!late(old)) {
+            covered.push_back({old->begin,old->end});
+            continue;
+        }
+        late_takeins[0].fetch_add(1, std::memory_order_relaxed);
+        const size_t had = late_sources.size();
+        S12KeptOf(old->made_job, old->begin, old->end, late_sources);
+        static std::atomic<u32> logged{};
+        if (logged.fetch_add(1, std::memory_order_relaxed) < 8) {
+            LOG_WARNING(Render_Vulkan,
+                        "FEAT-SGT-079 free22: the make {:#x}-{:#x} of job {} took in {:#x}-{:#x}, made by the higher "
+                        "job {} (filled by its list later): filled from guest memory and {} region(s) that job took in",
+                        begin, end, make_job, old->begin, old->end, old->made_job, late_sources.size() - had);
+        }
+    }
+    std::erase_if(late_sources, [&](const Region* source) {
+        const bool too_late = late(source); // made by a higher job as well: guest memory stays there
+        late_takeins[too_late ? 2 : 1].fetch_add(1, std::memory_order_relaxed);
+        return too_late || source->end <= begin || source->begin >= end;
+    });
     const auto gaps = Native::RegionInitGaps(begin,end,covered);
     u64 guest_init_bytes = 0;
     for (const auto gap : gaps) guest_init_bytes += gap.end-gap.begin;
@@ -409,8 +445,14 @@ NativeRenderer::Region* NativeRenderer::MakeRegion(VAddr address, u64 size, bool
     if (!olds.empty()) {
         s.list->Barrier(Native::Rhi::ScopeTransfer, Native::Rhi::ScopeTransfer);
     }
+    for (const Region* source : late_sources) { // FEAT-SGT-079 (free22): over the guest bytes of its range
+        const VAddr from = std::max(source->begin, begin), to = std::min(source->end, end);
+        s.cmd.copyBuffer(vk::Buffer{Handle<VkBuffer_T>(source->buffer->NativeHandle())}, dst,
+                         vk::BufferCopy{.srcOffset = from - source->begin, .dstOffset = from - begin, .size = to - from});
+    }
     for (Region* const old_ptr : olds) {
         Region& old = *old_ptr;
+        if (!late(&old)) // FEAT-SGT-079 (free22): a higher job's region: filled above instead
         s.cmd.copyBuffer(vk::Buffer{Handle<VkBuffer_T>(old.buffer->NativeHandle())}, dst,
                          vk::BufferCopy{.srcOffset = 0,
                                         .dstOffset = old.begin - begin,
@@ -451,6 +493,7 @@ NativeRenderer::Region* NativeRenderer::MakeRegion(VAddr address, u64 size, bool
              end - begin, olds.size());
 #endif
     NoteHistory(begin, end - begin, 10, olds.size()); // DIAG-187 (diagnosis)
+    region.made_job = make_job; // FEAT-SGT-079 (free20)
     std::unique_lock map_lock{buffer_map_mutex}; // OPT-010
     NoteOwnedMapChange(); // PERF-GT7-133
     auto [it, inserted] = regions.emplace(begin, std::move(region));
@@ -472,10 +515,15 @@ NativeRenderer::Region* NativeRenderer::MakeRegion(VAddr address, u64 size, bool
 void NativeRenderer::SortRegionWrites() {
     V1EmitScope v1_emit{*this}; // FEAT-SGT-079 (S16): mirror intents, once the map lock is released
     Native::OrderedTiming::Scope ordered_timing{Native::OrderedTiming::SortRegionWrites}; // DIAG-SGT-023
-    if (!has_pending_region_writes.exchange(false, std::memory_order_acq_rel)) {
+    // FEAT-SGT-079 (free7): looked at first; a draw without `mutex` takes it (the hard bit below)
+    // before claiming the writes, so the other recorder never sees them claimed but unsorted.
+    if (!has_pending_region_writes.load(std::memory_order_acquire)) {
         return;
     }
     Native::LockTime::NoteOrdered(Native::LockTime::OrdPending); // FEAT-SGT-079 (ordered1)
+    if (!has_pending_region_writes.exchange(false, std::memory_order_acq_rel)) {
+        return;
+    }
     HitReaderCheck(); // FEAT-SGT-079 (HITS): may drop mirrors a record names
     KeepFlush keep_flush{*this}; // FEAT-SGT-079 (KEEPS): the mirrors kept here, at the end
     // FEAT-SGT-079: asked only before a mirror is dropped here (no lock held there); marking
@@ -723,11 +771,20 @@ NativeRenderer::Mirror* NativeRenderer::MirrorHolding(VAddr address, u64 size) {
     return found;
 }
 
+namespace {
+/// FEAT-SGT-079 (free19): where this thread's last mirror answer came from (1 its view, 0 the live index).
+thread_local u32 t_mirror_from_view = 0;
+} // namespace
+
 NativeRenderer::Mirror* NativeRenderer::MirrorHoldingAnswer(VAddr address, u64 size) {
     MapLookup(); // FEAT-SGT-079 (SHADGT_RECORDER_B_MAP=1)
+    t_mirror_from_view = 0;
     if (mirror_view) { // FEAT-SGT-079 (S16): a recorder in a job answers from its view
         Mirror* found = nullptr;
-        if (V1Holding(address, size, found)) return found;
+        if (V1Holding(address, size, found)) {
+            t_mirror_from_view = 1;
+            return found;
+        }
     }
     Native::LockTime::NoteFreeRead(Native::LockTime::FreeMirrorLive); // FEAT-SGT-079 (free2)
     const size_t i = size_t(std::upper_bound(mirror_begins.begin(), mirror_begins.end(), address) -
@@ -808,21 +865,53 @@ std::optional<std::pair<vk::Buffer, u64>> NativeRenderer::MirrorBuffer(VAddr add
     }
     SortRegionWrites();
     Mirror* mirror = MirrorHolding(address, size);
+    u32 from_view = t_mirror_from_view; // FEAT-SGT-079 (free19): this answer's source, for the log below
     if (mirror && mirror->dirty_any.Any() && !Ctx().stream.list) { // FEAT-SGT-079: no lock
         Begin(); // a new list makes the pending mirrors first (they can take this one in)
         mirror = MirrorHolding(address, size);
+        from_view = t_mirror_from_view;
     }
+    // FEAT-SGT-079 (free9): a released mirror (KEEPS freed its buffer; the shell stays 2 s) is not
+    // bound: free8 crashed here on its null buffer (read of 0). Read in place instead (counted,
+    // must be 0 now that KEEPS waits for the jobs in flight).
+    const auto released = [&] {
+        if (mirror->buffer) return false;
+        KeepTouchMirror(*mirror);
+        KeepReleasedBind();
+        // FEAT-SGT-079 (free19): where the released mirror came from (the first 16 of the run).
+        static std::atomic<u32> logged{0};
+        if (logged.fetch_add(1, std::memory_order_relaxed) < 16) {
+            LOG_ERROR(Render_Vulkan,
+                      "FEAT-SGT-079 free19 released mirror bound: {:#x}+{:#x} (mirror {:#x}-{:#x}, keep state {}, taken out by job {}) "
+                      "answered by {}; job {} owner {}, {}",
+                      address, size, mirror->begin, mirror->end,
+                      u32(std::atomic_ref<u8>{mirror->keep_state}.load(std::memory_order_acquire)), mirror->dropped_job,
+                      from_view ? "this recorder's mirror view (V1Holding)" : "the live index", ClearedMetaJob(),
+                      ThreadOwner(), Native::LockTime::FreeStretchNow() ? "without `mutex`" : "holding `mutex`");
+        }
+        g_mirror_miss = 2;
+        return true;
+    };
     if (mirror) {
+        if (released()) return std::nullopt;
         if (!RefreshMirror(*mirror)) {
             g_mirror_miss = 2;
             return std::nullopt;
         }
+        if (released()) return std::nullopt; // RefreshMirror may wait for `mutex`
         MirrorStamp(*mirror); // FEAT-SGT-079 (stamps1)
+        // FEAT-SGT-079 (free15): the buffer read once, after the stamp; free14 (FREE=2) read it null
+        // here after released() had seen it set (KEEPS's sweep reset it meanwhile; see Sweep's
+        // second flight mark): released then, read in place.
+        const Native::Rhi::Buffer* const buffer = mirror->buffer.get();
+        if (!buffer) {
+            released();
+            return std::nullopt;
+        }
         NATIVE_DIAGNOSTIC(++stats.mirror_binds);
         Ctx().memo_kind = MemoKind::Mirror; // OPT-003
         Ctx().memo_mirror = mirror;
-        return std::pair{vk::Buffer{Handle<VkBuffer_T>(mirror->buffer->NativeHandle())},
-                         u64{address - mirror->begin}};
+        return std::pair{vk::Buffer{Handle<VkBuffer_T>(buffer->NativeHandle())}, u64{address - mirror->begin}};
     }
     // Not mirrored: a range bound in an earlier frame too gets a mirror at the start of the next
     // list (read in place until then).
@@ -1732,6 +1821,7 @@ void NativeRenderer::RecordRegionWriteback(const std::shared_ptr<WritebackPlan>&
     if (!owner) return;
     auto& plan = *owner;
     if (plan.parts.empty()) return;
+    NoteOrder(OrderWriteback, 0); // FEAT-SGT-079 (free13)
     Stream& s = Begin();
     RetainRegionPlan(owner);
     GlobalBarrier();
@@ -1983,14 +2073,61 @@ void NativeRenderer::RefreshRegion(Region& region, VAddr address, u64 size) {
     if (t_stop_disturbed != disturbed_before && region_gone()) {
         return;
     }
+    // FEAT-SGT-079 (free29): `flush_current_any` is the whole region's too, and a picture flushed every frame keeps
+    // marks held in it (free25e's slow windows: 132 pages held at every report, ~3 uses a frame dropping some, against
+    // 1,193 "region refresh work" takes a frame). A use whose own range holds none has nothing to drop: in a free
+    // stretch it goes on without `mutex` (the test under region_dirty_mutex, as FlushCurrentUse's own).
+    const bool free29 = Native::LockTime::Free29On() && Native::LockTime::FreeStretchNow();
+    const auto held_in = [&](VAddr from, VAddr to) {
+        std::scoped_lock lock{region_dirty_mutex};
+        const auto it = flush_current_pages.lower_bound(Common::AlignDown(from, 4096));
+        return it != flush_current_pages.end() && *it < to;
+    };
     if (!region.dirty_any.Any() || size == 0) { // FEAT-SGT-079: the per-bind test, with no lock
         if (map_count && size != 0) MapReadPages(MapRegionDirty, address, address + size, MapValue); // FEAT-SGT-079
         if (size != 0 && region.flush_current_any.Any()) { // PERF-GT7-262: held marks there go
+            if (free29) { // FEAT-SGT-079 (free29)
+                if (!held_in(std::max(address, region.begin), std::min(region.end, address + size))) {
+                    Native::LockTime::Count(Native::LockTime::g_free_phase.held_free);
+                    return;
+                }
+                Native::LockTime::Count(Native::LockTime::g_free_phase.held_in_range);
+            }
             Native::LockTime::NoteFreeRead(Native::LockTime::FreeRegionWork); // FEAT-SGT-079 (free2)
             FlushCurrentUse(region, Common::AlignDown(std::max(address, region.begin), 4096),
                             std::min(region.end, address + size));
         }
         return;
+    }
+    // FEAT-SGT-079 (free28): `dirty_any` is the whole region's: while any of its pages is due (outside this use's
+    // range too) every use of the region took `mutex` here (free25e's steady FREE=3 run: from about a minute in,
+    // 1,192-1,276 a frame, three free draws in four, 16.7 -> 24-27 ms a frame, with a few region tickets a frame:
+    // nearly every take found nothing due in its range). A draw without `mutex` looks at its own range first, under the
+    // books' lock (every writer of the dirty list holds it): nothing due there, it goes on without `mutex` (the S9
+    // use is noted into its own list, as before). Pages due, held marks or a commit queue: as before.
+    const VAddr use_begin = Common::AlignDown(std::max(address, region.begin), 4096);
+    const VAddr use_end = std::min(region.end, address + size);
+    if (Native::LockTime::Free28On() && Native::LockTime::FreeStretchNow() && !Ctx().commit.queueing &&
+        (!region.flush_current_any.Any() || (free29 && !held_in(use_begin, use_end)))) { // free29: none held in range
+        bool due = false;
+        {
+            std::scoped_lock books{write_books_mutex};
+            auto& dirty = region.dirty_pages;
+            if (!region.dirty_sorted) {
+                std::ranges::sort(dirty);
+                dirty.erase(std::unique(dirty.begin(), dirty.end()), dirty.end());
+                region.dirty_sorted = true;
+            }
+            const auto first = std::lower_bound(dirty.begin(), dirty.end(), use_begin);
+            due = first != dirty.end() && *first < use_end;
+        }
+        if (!due) {
+            if (map_count) MapReadPages(MapRegionDirty, use_begin, use_end, MapValue); // FEAT-SGT-079
+            S9Use(false, use_begin, use_end); // FEAT-SGT-079 (S9): into this recorder's own list
+            Native::LockTime::Count(Native::LockTime::g_free_phase.region_free);
+            return;
+        }
+        Native::LockTime::Count(Native::LockTime::g_free_phase.region_due);
     }
     Native::LockTime::NoteFreeRead(Native::LockTime::FreeRegionWork); // FEAT-SGT-079 (free2)
     if (QueueCommit(CommitKind::RefreshRegion, &region, address, size)) {

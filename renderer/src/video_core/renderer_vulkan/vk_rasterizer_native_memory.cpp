@@ -35,7 +35,7 @@ void NativeRenderer::FillBuffer(VAddr address, u32 num_bytes, u32 value, bool is
         ++s.commands;
         return;
     }
-    const bool meta = known_meta.contains(address);
+    const bool meta = KnownMeta(address);
     if (r.FrameDumpActive()) {
         r.FrameDumpEvent(fmt::format("fill {:#x}+{:#x} = {:#x}{}", address, num_bytes, value,
                                      meta ? " (metadata clear)" : "")); // NAT-117
@@ -87,7 +87,7 @@ void NativeRenderer::FillBuffer(VAddr address, u32 num_bytes, u32 value, bool is
         }
     }
     if (meta) {
-        cleared_meta.insert(address); // a CMASK/HTILE cleared by the CP
+        NoteClearedMeta(address); // a CMASK/HTILE cleared by the CP (FEAT-SGT-079 free6: own lock)
         NATIVE_DIAGNOSTIC(++stats.meta_clears);
     }
     RecordRegionWriteback(writeback);
@@ -319,6 +319,7 @@ void NativeRenderer::OnUnmap(VAddr address, u64 size) {
     trace.Next(2);
     registry->Invalidate(address, size, Native::ImageRegistry::Stale::Unmap);
     trace.Next(3);
+    Native::LockTime::FreeGate free_gate; // FEAT-SGT-079 (free4): no draw runs without the lock past here
     mapping_waiters.fetch_add(1, std::memory_order_acq_rel); // PERF-GTS-368
     Native::LockTime::Lock lock{mutex, Native::LockTime::SiteMapping}; // FEAT-SGT-079 (LOCKTIME)
     mapping_waiters.fetch_sub(1, std::memory_order_acq_rel);
@@ -371,8 +372,15 @@ u32 NativeRenderer::DropRegionsOver(VAddr address, u64 size, u32 mirror_reason) 
                 NoteOwnedMapChange(); // PERF-GT7-133
                 Native::LockTime::NoteOrdered(Native::LockTime::OrdRegion); // FEAT-SGT-079 (ordered1)
                 if (retire) {
+                    S12Hold(&it->second); // FEAT-SGT-079 (free12): before the rebuild publishes it
                     kept.push_back(regions.extract(it++)); // FEAT-SGT-079 (S12)
                 } else {
+                    if (it->second.buffer) { // FEAT-SGT-079 (free14): the handle check's unlink
+                        Native::DeadHandles::Retiring(it->second.buffer->NativeHandle(),
+                                                      Native::DeadHandles::DeadBuffer,
+                                                      "a region dropped (DropRegionsOver, S12 not in force)",
+                                                      it->second.begin, it->second.end);
+                    }
                     it = regions.erase(it);
                 }
                 ++dropped;
@@ -418,6 +426,7 @@ u32 NativeRenderer::DropRegionsOver(VAddr address, u64 size, u32 mirror_reason) 
 void NativeRenderer::OnNewMapping(VAddr address, u64 size) {
     Native::OrderedTiming::Scope ordered_timing{Native::OrderedTiming::Mapping}; // DIAG-SGT-023
     if (!size) return;
+    Native::LockTime::FreeGate free_gate; // FEAT-SGT-079 (free4): no draw runs without the lock past here
     mapping_waiters.fetch_add(1, std::memory_order_acq_rel); // PERF-GTS-368
     Native::LockTime::Lock lock{mutex, Native::LockTime::SiteMapping}; // FEAT-SGT-079 (LOCKTIME)
     mapping_waiters.fetch_sub(1, std::memory_order_acq_rel);

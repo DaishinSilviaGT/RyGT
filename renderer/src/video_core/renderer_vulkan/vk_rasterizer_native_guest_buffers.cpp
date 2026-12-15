@@ -45,7 +45,12 @@ void NativeRenderer::NotePerFrameRange(VAddr address, u64 size) {
         }
         return;
     }
-    g_per_frame_end.store(range_end, std::memory_order_relaxed);
+    // FEAT-SGT-079 (free8): only ever raised. Two recorders (one without `mutex`) testing against
+    // the same old end and storing in turn could move it back.
+    VAddr seen = end;
+    while (seen < range_end &&
+           !g_per_frame_end.compare_exchange_weak(seen, range_end, std::memory_order_relaxed)) {
+    }
     static std::atomic<u32> logged{};
     if (logged.fetch_add(1, std::memory_order_relaxed) < 20) {
         LOG_WARNING(Render_Vulkan,
@@ -299,6 +304,7 @@ std::optional<std::pair<vk::Buffer, u64>> NativeRenderer::GuestBuffer(VAddr addr
         memo_at = &Ctx().buffer_memos[slot & (Ctx().buffer_memos.size() - 1)];
     }
     BufferMemo& memo = *memo_at;
+    bool revalidated = false; // FEAT-SGT-079 (free14): for the handle check's label
     // PERF-GT7-047 (Will Scarlett): unrelated region/mirror changes do not
     // invalidate owned-range memos. In-place reads still take the full lookup.
     if (memo.Matches(address, size, flags) && memo.generation != buffer_generation) {
@@ -315,15 +321,30 @@ std::optional<std::pair<vk::Buffer, u64>> NativeRenderer::GuestBuffer(VAddr addr
         // longer updated, and scenery dropped out every other culling run until a restart.
         // SHADGT_NATIVE_BUFFER_REVALIDATE=0 removed it. GT Sport lists no such ranges.
         const bool listed = ListedInPlace(address, size);
-        if (revalidate && !listed && (memo.RegionOf() || memo.MirrorOf()) &&
+        // FEAT-SGT-079 (free8): not in a draw without `mutex`. The writers (under `mutex`) bump
+        // buffer_generation before they note the change in buffer_log: read between the two, the
+        // log shows nothing and the memo would be taken as current at the new generation, missing
+        // the change for good (a buffer bound from a region or mirror taken out). The full lookup
+        // below goes through its marks instead.
+        if (revalidate && !listed && !Native::LockTime::FreeLock::Unlocked() && (memo.RegionOf() || memo.MirrorOf()) &&
             memo.hard_generation == buffer_hard_generation &&
             buffer_log.Seq() - memo.log_seq <= 64 &&
             buffer_log.Untouched(memo.log_seq, {&range, 1})) {
             memo.generation = buffer_generation;
             memo.log_seq = buffer_log.Seq();
+            revalidated = true; // FEAT-SGT-079 (free14)
         }
     }
     if (memo.Matches(address, size, flags)) lookup_time.Set(Native::LockTime::GuestStale); // FEAT-SGT-079 (LOCKTIME)
+    // FEAT-SGT-079 (free14): the safety net: a memo naming a buffer in the handle check's dead set
+    // is not taken (before its region or mirror is read): forgotten, the full lookup answers
+    // (counted: must be 0; the release bumps make such a memo stale first).
+    if (memo.generation == buffer_generation && memo.Matches(address, size, flags) && memo.buffer &&
+        Native::DeadHandles::IsDead(u64(VkBuffer(memo.buffer)), Native::DeadHandles::DeadBuffer)) [[unlikely]] {
+        dead_refused[RefuseMemo].fetch_add(1, std::memory_order_relaxed);
+        memo.generation = ~u64{0};
+        memo.address = 0;
+    }
     if (memo.generation == buffer_generation && memo.Matches(address, size, flags)) {
         Region* const memo_r = memo.RegionOf(); // PERF-SGT-018
         Mirror* const memo_m = memo.MirrorOf();
@@ -373,6 +394,11 @@ std::optional<std::pair<vk::Buffer, u64>> NativeRenderer::GuestBuffer(VAddr addr
                                frame);
             }
             if (order_on) Ctx().order_now.push_back(memo); // PERF-SGT-120
+            // FEAT-SGT-079 (free14): for the handle check's DEAD line
+            t_guest_path = revalidated ? (order_entry ? "GuestBuffer: the order memo, revalidated (PERF-GT7-047)"
+                                                      : "GuestBuffer: the hashed memo, revalidated (PERF-GT7-047)")
+                           : order_entry ? "GuestBuffer: the order memo (PERF-SGT-120)"
+                                         : "GuestBuffer: the hashed memo (OPT-003)";
             return std::pair{memo.buffer, memo.Offset()};
         }
     }
@@ -382,7 +408,16 @@ std::optional<std::pair<vk::Buffer, u64>> NativeRenderer::GuestBuffer(VAddr addr
     Ctx().memo_mirror = nullptr;
     g_inplace_diag_snapshot = false; // DIAG-GTS-524
     g_mirror_miss = 0;
+    // FEAT-SGT-079 (free14): a buffer released while the lookup ran may be its answer, and the
+    // generation read for the memo below is already past that release: not remembered then.
+    const u64 releases_before = release_bumped.load(std::memory_order_acquire);
     const auto result = GuestBufferLookup(address, size, write, mirror, copy_small);
+    // The generations first, then the count (a release counts before it bumps them).
+    const u64 generation_after = buffer_generation, hard_after = buffer_hard_generation;
+    const bool released_meanwhile = release_bumped.load(std::memory_order_acquire) != releases_before;
+    t_guest_path = Ctx().last_bound == Bound::Region   ? "GuestBuffer: full lookup, a region"
+                   : Ctx().last_bound == Bound::Mirror ? "GuestBuffer: full lookup, a mirror"
+                                                       : "GuestBuffer: full lookup, in place or a copy"; // FEAT-SGT-079 (free14)
     if (result && BindSplitDiagOn() && Ctx().last_bound != Bound::Mirror &&
         !(Ctx().last_bound == Bound::InPlace && g_inplace_diag_snapshot)) { // DIAG-SGT-003
         NoteBindSplit(address, size,
@@ -401,7 +436,8 @@ std::optional<std::pair<vk::Buffer, u64>> NativeRenderer::GuestBuffer(VAddr addr
     if (result && Ctx().memo_kind == MemoKind::Mirror) {
         Ctx().last_mirror = Ctx().memo_mirror; // OPT-004
     }
-    if (result && Ctx().memo_kind != MemoKind::None && result->second <= BufferMemo::OffsetMask) {
+    if (result && Ctx().memo_kind != MemoKind::None && result->second <= BufferMemo::OffsetMask &&
+        !released_meanwhile) {
         // PERF-SGT-018: a mirror's pointer only when the lookup's kind says mirror, a region's only
         // for a region, as the two separate fields held them.
         Region* const keep_region = Ctx().memo_region;
@@ -409,8 +445,8 @@ std::optional<std::pair<vk::Buffer, u64>> NativeRenderer::GuestBuffer(VAddr addr
         memo = BufferMemo{
             .address = address,
             .size = size,
-            .generation = buffer_generation,
-            .hard_generation = buffer_hard_generation,
+            .generation = generation_after, // FEAT-SGT-079 (free14): read before the release count
+            .hard_generation = hard_after,
             .log_seq = buffer_log.Seq(),
             .buffer = result->first,
             .offset_meta = BufferMemo::Pack(result->second, flags, Ctx().last_bound, keep_region,

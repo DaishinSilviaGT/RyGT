@@ -23,6 +23,7 @@ void NativeRenderer::ProbeDraw(const Targets& targets, const AmdGpu::Regs& regs)
         !targets.colors[0]->image || draw_probes.size() >= 4096) {
         return;
     }
+    Native::LockTime::FreeTakeAt(Native::LockTime::PointProbe); // FEAT-SGT-079 (free21): `mutex`'s
     const Native::ImageEntry& target = *targets.colors[0];
     const auto& desc = target.image->Desc();
     const u32 bits = target.info.num_bits;
@@ -173,6 +174,7 @@ void NativeRenderer::ProbeDraw(const Targets& targets, const AmdGpu::Regs& regs)
 
 void NativeRenderer::StripDraw(const Targets& targets) {
     if (strip_frame == frame && targets.colors[0]) {
+        Native::LockTime::FreeTakeAt(Native::LockTime::PointProbe); // FEAT-SGT-079 (free21)
         StripImage(*targets.colors[0], false);
     }
 }

@@ -44,6 +44,13 @@ struct RenderAttachment {
             bool stencil_clear;
         };
     };
+    /// FEAT-SGT-079 (free13): a fast clear the sequencer decides (native renderer, FREE=2 or 3):
+    /// the CMASK/HTILE address whose pending clear the pass begin takes when it is replayed (0:
+    /// none), and what is cleared if it is taken (colour: bit 0; depth: bit 0 depth, bit 1
+    /// stencil). The flags above are then what holds when it is not.
+    u64 clear_meta = 0;
+    u32 clear_if = 0;
+    u32 clear_reserved = 0;
 };
 static_assert(std::has_unique_object_representations_v<RenderAttachment>);
 
@@ -512,7 +519,21 @@ public:
             const vk::CommandBuffer* list = nullptr;
             u64 key = 0, need = 0, seq = 0, first = 0, last = 0;
             u64 guess = 0; ///< the submit the publishing thread expects to carry the list
+            u32 tags = 0;  ///< FEAT-SGT-079 (free15): TagHud
         };
+        static constexpr u32 TagHud = 1; ///< free15: a HUD list (runs after its owner's later jobs by design)
+        /// free15: HUD lists run with their first job below the last job run, and of them wholly
+        /// before it; kept out of the out-of-order counts and samples (counted here instead).
+        std::atomic<u64> hud_late{0}, hud_late_whole{0};
+        /// free15: request mark waits begun while an owner waited for had a list open / had none.
+        std::array<std::atomic<u64>, 2> req_wait_open{};
+        /// FEAT-SGT-079 (free16): asks made to an owner to publish its open list.
+        std::atomic<u64> publish_asks{0};
+        /// FEAT-SGT-079 (free17): per owner, how many of its jobs a lone list of another owner went
+        /// ahead on (its mark taken as \"published\"; command thread only), and lists of the owner met
+        /// afterwards holding one of those jobs (a mark that lied; must be 0).
+        std::array<u64, 2> relied{};
+        std::array<std::atomic<u64>, 2> mark_lies{};
         struct Queue {
             std::unique_ptr<Entry[]> table;
             std::atomic<u64> head{0}; ///< lists published (the owner's thread)
@@ -546,6 +567,32 @@ public:
         bool strict = false;
         static constexpr u64 FollowWaitNs = 50'000'000; ///< 50 ms
         std::atomic<u64> follow_waits{0}, follow_timeouts{0};
+        /// FEAT-SGT-079 (free4, SHADGT_RECORDER_B_FREE=2 or 3): a closed run's lone list whose other
+        /// owner's mark is short of its need takes that owner's lists published since the close (its
+        /// heads read live), or waits for them up to FollowWaitNs, then runs as before. Set before
+        /// the first run. Counted: runs extended, waits, waits that timed out.
+        bool free_runs = false;
+        std::atomic<u64> closed_extended{0}, closed_waits{0}, closed_wait_timeouts{0};
+        /// FEAT-SGT-079 (free5): lists replayed by job number and those whose first job is below the
+        /// last job already run, for FREE_ALT's phase line (taken there).
+        std::atomic<u64> phase_lists{0}, phase_back{0};
+        /// FEAT-SGT-079 (free8): phase_back by how the list was picked: both heads by key (lists
+        /// whose job ranges interleave), a lone list of an open run by the other owner's mark, a
+        /// lone list of a closed run (frozen heads, mark or a later list past the close), a lone
+        /// list after a 50 ms wait timed out, publish order (no job number, not ready or timed out).
+        std::array<std::atomic<u64>, 5> phase_back_why{};
+        std::atomic<u64> phase_back_whole{0}; ///< free8: of phase_back, wholly before the last job run
+        /// FEAT-SGT-079 (free9): the classes of list the merge cannot put in job order by key, counted
+        /// as they are published: below their owner's last key (published out of that owner's own job
+        /// order: they run at the raised key), with no job number, and holding jobs of the other owner
+        /// between their first and last job (list granularity). Taken by the phase line.
+        std::atomic<u64> phase_raised{0}, phase_unnumbered{0}, phase_spans{0};
+        /// free9: the phase's first out-of-order lists, as the sequencer saw them: owner << 8 | how
+        /// picked, first, last, key, the last job run before it and its owner << 1 | closed run.
+        static constexpr u32 BackSamples = 6;
+        std::array<std::array<std::atomic<u64>, 6>, BackSamples> back_sample{};
+        std::atomic<u32> back_samples{0};
+        u32 last_owner = 0; ///< free9: the owner of the list that set last_job (command thread)
         /// FEAT-SGT-079 (SHADGT_RECORDER_B_LATE_PUBLISH, test): up one when the second owner holds
         /// a list back and again when it is published (odd while one is held). A wait does not
         /// time out while one is held, nor on heads read before the last one was published.

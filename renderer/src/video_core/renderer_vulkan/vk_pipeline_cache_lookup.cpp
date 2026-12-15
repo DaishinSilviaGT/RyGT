@@ -1,5 +1,6 @@
 // REFACTOR-SGT-308: PipelineCache's graphics and compute pipeline lookup, moved from vk_pipeline_cache.cpp.
 #include "video_core/renderer_vulkan/vk_pipeline_cache_internal.h"
+#include "video_core/renderer_vulkan/vk_lost_book.h" // FEAT-SGT-079 (free18)
 
 namespace Vulkan {
 
@@ -340,6 +341,7 @@ const GraphicsPipeline* PipelineCache::PipelineForCurrentKey(const DrawIndirectP
         // Do not repeat new-key diagnostics (or megabytes of logs) for those polls.
         if (!pending_builds.contains(S().graphics_key)) {
             LOG_INFO(Render_Vulkan, "Compiling graphics pipeline {:#x}", pipeline_hash);
+            LostBook::NoteCompiled(pipeline_hash, false); // FEAT-SGT-079 (free18)
 #ifndef NDEBUG
             // DIAG-050: the parts of new keys of tessellated pipelines (GT Sport's race summary built
             // hundreds of keys for the same few programs).
@@ -606,6 +608,7 @@ const GraphicsPipeline* PipelineCache::PipelineForCurrentKey(const DrawIndirectP
                 auto* lock = std::exchange(t_required_lookup_lock, nullptr);
                 ++build->required_waiters;
                 SCOPE_EXIT { --build->required_waiters; };
+                Native::LockTime::WhereScope where_build{Native::LockTime::AtBuildWait, u32(pipeline_hash)}; // FEAT-SGT-079 (free19)
                 WaitOutsideLookup(*lock, unlocked_required_waits, [&] {
                     Common::GuestClock::CompilePause pause{Common::GuestClock::HoldSite::RequiredBuild};
                     Common::SetCompileCoresWide(true);
@@ -637,6 +640,7 @@ const GraphicsPipeline* PipelineCache::PipelineForCurrentKey(const DrawIndirectP
                 Common::SetCompileCoresWide(true);
             }
             SCOPE_EXIT { if (widen_compile) Common::SetCompileCoresWide(false); };
+            Native::LockTime::WhereScope where_build{Native::LockTime::AtBuildWait, u32(pipeline_hash) | 0x800000}; // FEAT-SGT-079 (free19): the lookup lock held
             if (queued_states) {
                 Common::Nvtx::Scope nvtx{"wait for pipeline build"}; // DIAG-056
                 WaitForBuild(*build, params);
@@ -769,6 +773,7 @@ const ComputePipeline* PipelineCache::GetComputePipeline(bool select_ahead) {
         const auto pipeline_hash = std::hash<ComputePipelineKey>{}(compute_key);
         if (pending == pending_computes.end()) {
             LOG_INFO(Render_Vulkan, "Compiling compute pipeline {:#x}", pipeline_hash);
+            LostBook::NoteCompiled(pipeline_hash, true); // FEAT-SGT-079 (free18)
         }
 
         ComputePipeline::SerializationSupport sdata{};

@@ -232,7 +232,10 @@ void DrawPipe::Push(Work&& work, JobKind kind, Prepare&& prepare, Work&& order) 
         // when this job starts a run (after the wait for space: the run may have ended meanwhile).
         if (queue_b.size() >= max_pending) {
             ++stats.push_waits;
+            const auto from = std::chrono::steady_clock::now(); // FEAT-SGT-079 (free4)
+            Native::LockTime::WhereScope where{Native::LockTime::AtPushWait, 1}; // FEAT-SGT-079 (free19)
             done_cv.wait(lk, [this] { return queue_b.size() < max_pending; });
+            push_wait_ns.fetch_add(u64(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - from).count()), std::memory_order_relaxed);
         }
         if (!b_open) {
             b_open = true;
@@ -253,7 +256,10 @@ void DrawPipe::Push(Work&& work, JobKind kind, Prepare&& prepare, Work&& order) 
     }
     if (queue.size() >= max_pending) {
         ++stats.push_waits;
+        const auto from = std::chrono::steady_clock::now(); // FEAT-SGT-079 (free4)
+        Native::LockTime::WhereScope where{Native::LockTime::AtPushWait, 0}; // FEAT-SGT-079 (free19)
         done_cv.wait(lk, [this] { return queue.size() < max_pending; });
+        push_wait_ns.fetch_add(u64(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - from).count()), std::memory_order_relaxed);
     }
     if (split) {
         if (b_open) {
@@ -406,6 +412,7 @@ void DrawPipe::EnableSecondQueue(SecondQueueHooks hooks) {
     std::scoped_lock lk{mutex};
     split_hooks = std::move(hooks);
     split = true;
+    first_pipe.store(this, std::memory_order_release); // FEAT-SGT-079 (free4)
     second_running.store(true, std::memory_order_release);
 }
 
@@ -443,9 +450,27 @@ void DrawPipe::WaitTurn(u32 me, u64 number) {
         for (u32 spins = 0; spins < 4096 && !turn(); ++spins) {
             _mm_pause();
         }
+        // FEAT-SGT-079 (free16): about to block for the turn: a list the sequencer asked for goes first
+        // (its owner's mark then moves; nothing else here waits on it).
+        if (!turn()) OfferPublish(me);
+        // FEAT-SGT-079 (free4): a job at level 2 or 3 whose turn is not given in 2 s goes on (counted).
+        // Not a fall-back: level 1 waits for more turns, not fewer. Level 1 waits as before.
+        // free10: with FREE_TURN too: this polling wait serves the second owner's ask for a run.
+        const bool timed = Native::LockTime::FreeLevelOf(number) >= 2;
         while (!turn()) {
             if (me == 1 && split_hooks.poll && split_hooks.poll(false)) {
                 std::this_thread::yield(); // the late-publish test's held list is due soon
+                continue;
+            }
+            if (timed) {
+                if (std::chrono::steady_clock::now() - start >= std::chrono::seconds{2}) {
+                    turn_timeouts.fetch_add(1, std::memory_order_relaxed);
+                    break;
+                }
+                // A run the second owner asked for does not wait out this owner's turn.
+                if (me == 0 && first_call_wanted.load(std::memory_order_relaxed)) RunFirstCall();
+                OfferPublish(me); // FEAT-SGT-079 (free16): an ask made while it polls for the turn
+                std::this_thread::yield();
                 continue;
             }
             auto& counter = me == 0 ? b_ended : a_left;
@@ -475,6 +500,32 @@ void DrawPipe::WaitTurn(u32 me, u64 number) {
         if (OwnerMark(other) < need) {
             split_counts.mark_short[me].fetch_add(1, std::memory_order_relaxed);
         }
+    }
+}
+
+void DrawPipe::AskPublish(u32 owner) noexcept {
+    // FEAT-SGT-079 (free16): the flag first, then the wake under the pipe's lock (a leaf here), once
+    // per ask: an owner asked already is not woken again.
+    if (owner >= publish_asked.size() || publish_asked[owner].exchange(true, std::memory_order_acq_rel)) return;
+    DrawPipe* pipe = first_pipe.load(std::memory_order_acquire);
+    if (!pipe) return;
+    std::scoped_lock lk{pipe->mutex};
+    if (pipe->recorder_waiting) pipe->work_cv.notify_all();
+    if (pipe->second_waiting) pipe->second_cv.notify_all();
+}
+
+void DrawPipe::AskFirstOwner() noexcept {
+    // FEAT-SGT-079 (free4): the flag first, then the wake under the pipe's lock (a leaf here).
+    DrawPipe* pipe = first_pipe.load(std::memory_order_acquire);
+    if (!pipe) return;
+    pipe->first_call_wanted.store(true, std::memory_order_release);
+    std::scoped_lock lk{pipe->mutex};
+    if (pipe->recorder_waiting) pipe->work_cv.notify_all();
+}
+
+void DrawPipe::RunFirstCall() {
+    if (first_call_wanted.exchange(false, std::memory_order_acq_rel) && split_hooks.first_call) {
+        split_hooks.first_call();
     }
 }
 
@@ -525,7 +576,14 @@ void DrawPipe::RunSecond() {
                 }
                 Native::LockTime::WaitScope idle_time{Native::LockTime::QueueWait}; // FEAT-SGT-079
                 second_waiting = true;
-                second_cv.wait(lk, [&] { return !queue_b.empty() || second_stop; });
+                // FEAT-SGT-079 (free16): an ask to publish wakes it (published below, outside the lock).
+                second_cv.wait(lk, [&] { return !queue_b.empty() || second_stop || PublishAsked(1); });
+                if (queue_b.empty() && !second_stop && PublishAsked(1)) {
+                    lk.unlock();
+                    OfferPublish(1);
+                    lk.lock();
+                    continue;
+                }
                 second_waiting = false;
             }
             if (queue_b.empty()) {
@@ -568,12 +626,16 @@ void DrawPipe::RunSecond() {
                 continue;
             }
             NoteAheadStart(1, number); // FEAT-SGT-079 (counted only)
-            WaitTurn(1, number);
+            // FEAT-SGT-079 (free4): a draw at level 2 or 3 does not wait for the turn.
+            // free10: and with FREE_TURN it does.
+            if (!Native::LockTime::FreeSkipsTurn(number) || !IsDrawJob(number)) WaitTurn(1, number);
             split_counts.taken[1].fetch_add(1, std::memory_order_relaxed);
             t_job_number = number;
             t_job_info = JobInfoOf(number);
-            jobs_taken.store(number, std::memory_order_relaxed);
+            t_job_owner = 1; // FEAT-SGT-079 (free17): this thread's jobs are the second owner's
+            NoteJobTaken(number); // FEAT-SGT-079 (free4): the highest, with two threads
             {
+                FlightScope flight_scope{1}; // FEAT-SGT-079 (free9)
                 Native::LockTime::JobScope job_time; // FEAT-SGT-079 (LOCKTIME)
                 Native::LockTime::MarkFreeCandidate(JobWork() == 1 || JobWork() == 2); // FEAT-SGT-079 (free1): a draw
                 work();
@@ -582,6 +644,7 @@ void DrawPipe::RunSecond() {
             NoteOwnerJobDone(1);
             t_job_number = 0;
             t_job_info = 0;
+            OfferPublish(1); // FEAT-SGT-079 (free16): asked by the sequencer: its list now
             ++ran;
             finished_jobs.fetch_add(1);
         }
@@ -596,6 +659,7 @@ void DrawPipe::Forward(Work&& work) {
     std::unique_lock lk{mutex};
     if (queue.size() >= max_pending) {
         ++stats.push_waits;
+        Native::LockTime::WhereScope where{Native::LockTime::AtPushWait, 2}; // FEAT-SGT-079 (free19)
         done_cv.wait(lk, [this] { return queue.size() < max_pending; });
     }
     queue.push_back(std::move(work));
@@ -617,6 +681,7 @@ void DrawPipe::WaitFinished(u64 jobs) {
     }
     std::unique_lock lk{stage_wait_mutex};
     stage_wait_target.store(jobs); // seq_cst: against the recorder's count and load
+    Native::LockTime::WhereScope where{Native::LockTime::AtStageWait, 1}; // FEAT-SGT-079 (free19)
     stage_wait_cv.wait(lk, [&] { return finished_jobs.load() >= jobs; });
     stage_wait_target.store(0, std::memory_order_release);
 }
@@ -738,6 +803,7 @@ void DrawPipe::RedoWindow() {
     for (auto& item : window) {
         if (!item->done.load(std::memory_order_acquire)) {
             std::unique_lock lk{stage_mutex};
+            Native::LockTime::WhereScope where{Native::LockTime::AtStageWait, 2}; // FEAT-SGT-079 (free19)
             stage_cv.wait(lk, [&] { return item->done.load(std::memory_order_acquire); });
         }
     }
@@ -781,6 +847,7 @@ void DrawPipe::RunDispatcher(std::stop_token stop) {
             while (!window.empty()) {
                 if (!window.front()->done.load(std::memory_order_acquire)) {
                     std::unique_lock lk{stage_mutex};
+                    Native::LockTime::WhereScope where{Native::LockTime::AtStageWait, 3}; // FEAT-SGT-079 (free19)
                     stage_cv.wait(lk, [&] {
                         return window.front()->done.load(std::memory_order_acquire);
                     });
@@ -843,6 +910,7 @@ void DrawPipe::Drain() {
     const auto start = std::chrono::steady_clock::now(); // PERF-SGT-025: the report's only
 #endif
     const u64 target = pushed;
+    Native::LockTime::WhereScope where{Native::LockTime::AtStageWait, 4}; // FEAT-SGT-079 (free19): a drain
     done_cv.wait(lk, [this, target] {
         return finished >= target && !recorder_callback_running && SecondEnded();
     });
@@ -932,6 +1000,7 @@ void DrawPipe::RunUrgent() {
     const u64 job_number = std::exchange(t_job_number, u64{0});
     const u64 job_info_kept = std::exchange(t_job_info, u64{0});
     const u32 job_where = std::exchange(t_job_where, u32{2});
+    Native::LockTime::WhereScope where_job{Native::LockTime::AtJob, u32(job_number & 0xffffff)}; // FEAT-SGT-079 (free19)
     if (before_work_on.load(std::memory_order_acquire)) before_work();
     for (auto& job : jobs) {
         job();
@@ -1007,6 +1076,7 @@ void DrawPipe::Run(std::stop_token stop) {
 #ifdef RYTY_GPU
         native_priority.Update(Vulkan::NativeModeRequested() && Common::NativeCpuPriorityRequested());
 #endif
+        if (first_call_wanted.load(std::memory_order_acquire)) [[unlikely]] RunFirstCall(); // FEAT-SGT-079 (free4)
         {
             RecorderParts::Running running; // DIAG-GT7-005
             RunUrgent();
@@ -1025,6 +1095,8 @@ void DrawPipe::Run(std::stop_token stop) {
                 // The hook can submit to the same scheduler as a caller that drained the pipe.
                 // If the caller got the caches first, it may release them without pushing a job.
                 if (exclusive) {
+                    // FEAT-SGT-079 (free19): the hang report: another caller holds the caches.
+                    Native::LockTime::WhereScope where_exclusive{Native::LockTime::AtQueueWait, 9};
                     recorder_waiting = true;
                     work_cv.wait(lk, [&] { return !exclusive || stop.stop_requested(); });
                     recorder_waiting = false;
@@ -1044,6 +1116,16 @@ void DrawPipe::Run(std::stop_token stop) {
                     recorder_callback_running = false;
                     done_cv.notify_all();
                 }
+            }
+            // FEAT-SGT-079 (free16): asked to publish while it has no work: as the idle hook runs (not while
+            // a caller holds the caches, flagged so a drain waits for it).
+            if (queue.empty() && !exclusive && PublishAsked(0) && !stop.stop_requested()) {
+                recorder_callback_running = true;
+                lk.unlock();
+                OfferPublish(0);
+                lk.lock();
+                recorder_callback_running = false;
+                done_cv.notify_all();
             }
             // PERF-GTS-382 (SHADGT_RECORDER_SPIN_US, default 100; 0 = sleep at once as before):
             // the recorder slept the moment it ran dry, and the next push had to wake it with
@@ -1077,7 +1159,9 @@ void DrawPipe::Run(std::stop_token stop) {
                     // FEAT-SGT-079: urgent work and an owed idle hook wait for the turn.
                     return !queue.empty() ||
                            (!urgent.empty() && !exclusive && FirstMayRunLocked(false)) ||
-                           (idle_owed && FirstMayRunLocked(false)) || stop.stop_requested();
+                           (idle_owed && FirstMayRunLocked(false)) || stop.stop_requested() ||
+                           first_call_wanted.load(std::memory_order_acquire) || // FEAT-SGT-079 (free4)
+                           (PublishAsked(0) && !exclusive); // FEAT-SGT-079 (free16)
                 });
                 recorder_waiting = false;
 #ifndef NDEBUG
@@ -1090,7 +1174,9 @@ void DrawPipe::Run(std::stop_token stop) {
 #endif
             }
             if (queue.empty()) {
-                if ((!urgent.empty() || idle_owed) && !stop.stop_requested()) {
+                if ((!urgent.empty() || idle_owed || first_call_wanted.load(std::memory_order_acquire) ||
+                     (PublishAsked(0) && !exclusive)) && // FEAT-SGT-079 (free16): published below
+                    !stop.stop_requested()) {
                     continue; // urgent work only (or the idle hook owed, FEAT-SGT-079)
                 }
                 return; // Stopped with nothing left to do.
@@ -1125,7 +1211,9 @@ void DrawPipe::Run(std::stop_token stop) {
                     // This owner ends its run (publishes its list, hands the turn over) before
                     // the second owner's run, under that run's first job's number, as before.
                     number &= NumberMask;
-                    WaitTurn(0, number);
+                    // FEAT-SGT-079 (free4): at level 2 or 3 the hand-over does not wait for the turn;
+                    // the sequencer orders the lists by job number.
+                    if (!Native::LockTime::FreeSkipsTurn(number)) WaitTurn(0, number); // free10: FREE_TURN waits
                     t_job_number = number;
                     t_job_info = JobInfoOf(number);
                     t_job_item = true;
@@ -1161,18 +1249,27 @@ void DrawPipe::Run(std::stop_token stop) {
                 }
                 batch.front().PrefetchHints();
             }
+            if (first_call_wanted.load(std::memory_order_relaxed)) [[unlikely]] RunFirstCall(); // FEAT-SGT-079 (free4)
             if (split) { // FEAT-SGT-079: after the second owner's jobs before it
                 NoteAheadStart(0, number); // FEAT-SGT-079 (counted only)
-                WaitTurn(0, number);
+                // FEAT-SGT-079 (free4): a draw at level 2 or 3 does not wait for the turn; other jobs do.
+                // free10: and with FREE_TURN it does.
+                if (!Native::LockTime::FreeSkipsTurn(number) || !IsDrawJob(number)) WaitTurn(0, number);
                 split_counts.taken[0].fetch_add(1, std::memory_order_relaxed);
                 t_job_number = number;
             } else {
                 t_job_number = ++jobs_run; // FEAT-SGT-079: its number in the queueing order
             }
-            jobs_taken.store(t_job_number, std::memory_order_relaxed);
+            if (split) {
+                NoteJobTaken(t_job_number); // FEAT-SGT-079 (free4): the highest, with two threads
+            } else {
+                jobs_taken.store(t_job_number, std::memory_order_relaxed);
+            }
             t_job_info = JobInfoOf(t_job_number);
+            t_job_owner = (t_job_info & 0xff) == 2 ? 1 : 0; // FEAT-SGT-079 (free17): a kept job is the second owner's
             if (before_work_on.load(std::memory_order_acquire)) before_work();
             {
+                FlightScope flight_scope{0}; // FEAT-SGT-079 (free9)
                 Native::LockTime::JobScope job_time; // FEAT-SGT-079 (LOCKTIME)
                 Native::LockTime::MarkFreeCandidate(JobWork() == 1 || JobWork() == 2); // FEAT-SGT-079 (free1): a draw
                 work();
@@ -1181,6 +1278,7 @@ void DrawPipe::Run(std::stop_token stop) {
             if (job_info && (t_job_info & 0xff) != 2) NoteOwnerJobDone(0); // the first owner's
             t_job_number = 0;
             t_job_info = 0;
+            OfferPublish(0); // FEAT-SGT-079 (free16): asked by the sequencer: its list now
             ++ran;
 #ifndef NDEBUG
             // PERF-088 (PERF-SGT-025: a processor-number call per job, for a report only)

@@ -193,7 +193,8 @@ public:
     /// the caches already. -DisablePerf 65 drains.
     bool CommandThreadFaultIsUrgent();
 
-    template <bool wait_done = false>
+    /// FEAT-SGT-079 (free18): frame_end: the command is a flip (it ends the frame for the frame book).
+    template <bool wait_done = false, bool frame_end = false>
     void SendCommand(auto&& func) {
         if constexpr (wait_done) {
             std::binary_semaphore sem{0};
@@ -203,6 +204,7 @@ public:
                     func();
                     sem.release();
                 });
+                command_frame_end.push(frame_end);
                 ++num_commands;
                 submit_cv.notify_one();
             }
@@ -210,6 +212,7 @@ public:
         } else {
             std::scoped_lock lk{submit_mutex};
             command_queue.emplace(std::move(func));
+            command_frame_end.push(frame_end);
             ++num_commands;
             submit_cv.notify_one();
         }
@@ -835,6 +838,7 @@ private:
     std::mutex submit_mutex;
     std::condition_variable_any submit_cv;
     std::queue<Common::UniqueFunction<void>> command_queue{};
+    std::queue<bool> command_frame_end{}; ///< FEAT-SGT-079 (free18): one per command, under submit_mutex
     std::thread::id gpu_id;
 #ifdef __linux__
     u32 gpu_tid;
