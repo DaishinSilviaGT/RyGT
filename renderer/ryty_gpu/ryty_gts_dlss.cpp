@@ -333,6 +333,16 @@ bool GtsDlssPass::Capture(u64 frame, GtsSceneImage color, GtsSceneImage sourceDe
         }
         lastScene = now;
 
+        // FIX-GT7-273: capture GT7 driving camera for FG-only mode without altering DLSS-G.
+        if (Common::IsGt7() && RytyFrameGen::Requested()) {
+            const auto next = Ryty::Camera::ReadDrivingView();
+            camera_cut = next.CutFrom(scene_camera);
+            scene_camera = next;
+        } else {
+            scene_camera = {};
+            camera_cut = false;
+        }
+
         sceneFrame = frame;
         sceneUid = resolved.image_uid;
         outputFrame = ~u64{};
@@ -444,6 +454,21 @@ bool GtsDlssPass::Capture(u64 frame, GtsSceneImage color, GtsSceneImage sourceDe
     }
     lastScene = now;
     reset |= sceneFrame == ~u64{} || frame != sceneFrame + 1;
+    // FIX-GT7-273: reset GT7 FSR temporal history after >100 ms stalls or camera cuts.
+    if (Common::IsGt7() && useFsr && frameTimeMs > 100.f) {
+        reset = true;
+    }
+    if (Common::IsGt7() && (useFsr || RytyFrameGen::Requested())) {
+        const auto next = Ryty::Camera::ReadDrivingView();
+        camera_cut = next.CutFrom(scene_camera);
+        scene_camera = next;
+        if (useFsr) {
+            reset |= camera_cut;
+        }
+    } else {
+        scene_camera = {};
+        camera_cut = false;
+    }
     sceneFrame = frame;
     sceneUid = resolved.image_uid;
     outputFrame = ~u64{};
@@ -611,7 +636,8 @@ bool GtsDlssPass::CopyFrameGenerationInputs(u64 frame, RytyFrameGen::SceneSnapsh
         .jitter_x = jitterX, .jitter_y = jitterY,
         .motion_scale_x = -float(renderSize.width) * .5f,
         .motion_scale_y = float(renderSize.height) * .5f,
-        .frame_time_ms = frameTimeMs, .sequence = frame, .valid = true};
+        .frame_time_ms = frameTimeMs, .camera = scene_camera, .camera_cut = camera_cut,
+        .sequence = frame, .valid = true};
     return true;
 }
 
@@ -689,6 +715,7 @@ void GtsDlssPass::Resolve(u64 frame, GtsSceneImage display) {
             .motion_scale_x = -float(renderSize.width) * .5f,
             .motion_scale_y = float(renderSize.height) * .5f,
             .frame_time_ms = frameTimeMs,
+            .vertical_fov = (Common::IsGt7() && useFsr) ? scene_camera.vertical : 1.f,
             .sharpness = EmulatorSettings.IsRcasEnabled()
                              ? 1.f - EmulatorSettings.GetRcasAttenuation() / 2000.f
                              : -1.f,

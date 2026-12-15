@@ -119,6 +119,8 @@ private:
     u64 sceneFrame{~u64{}}, sceneUid{}, displayUid{}, outputFrame{~u64{}};
     float jitterX{}, jitterY{}, frameTimeMs{1000.f / 60};
     float motionScaleX{}, motionScaleY{};
+    Ryty::Camera::SceneCamera scene_camera{};
+    bool camera_cut{};
     bool reset{true}, supportedDisplay{}, nativeDirty{};
     std::atomic_bool failed{};
     bool useFsr{}; // FSR-200: the scene goes to FSR instead of DLSS

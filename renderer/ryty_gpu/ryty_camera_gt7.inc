@@ -82,6 +82,18 @@ void Remember(unsigned char* state, const std::array<double, 4>& game) {
     }
     *slot = {state, game, Values(state)};
 }
+// FIX-GT7-273: pass the final driving view to temporal reconstruction and interpolation.
+std::mutex view_mutex;
+SceneCamera latest;
+std::uint64_t sample_time{};
+void PublishCamera(const unsigned char* state, View view) {
+    const auto values = Values(state);
+    const auto* rotation = reinterpret_cast<const double*>(state + RotationOffset);
+    const auto pose = SceneCamera::FromDrivingView(values.data(), rotation, values[3], int(view));
+    std::lock_guard lock(view_mutex);
+    latest = pose;
+    sample_time = Milliseconds();
+}
 using Update = std::uintptr_t(__attribute__((sysv_abi)) *)(void*, void*, unsigned char*);
 Update original{}; // the game's update, set when the hook is installed
 std::uintptr_t __attribute__((sysv_abi)) OnboardView(void* self, void* context, unsigned char* state) {
@@ -99,11 +111,15 @@ std::uintptr_t __attribute__((sysv_abi)) OnboardView(void* self, void* context, 
     PublishView(view);
     PublishNativeFov(view, Degrees(game[3]));
     const auto settings = Presets().Effective(0, view);
-    if (settings.fov == 0 && settings.height == 0 && settings.distance == 0) return result;
+    if (settings.fov == 0 && settings.height == 0 && settings.distance == 0) {
+        PublishCamera(state, view);
+        return result;
+    }
     if (settings.fov != 0) *reinterpret_cast<double*>(state + FocalOffset) = FocalLength(settings.fov);
     Offset(reinterpret_cast<double*>(state + EyeOffset), reinterpret_cast<const double*>(state + RotationOffset),
            settings.height, view == View::Bumper ? 0.f : settings.distance);
     Remember(state, game);
+    PublishCamera(state, view);
     return result;
 }
 bool InstallHooks(Validation::Inspect inspect = Validation::InspectImage, const Validation::Report& report = {}) {
