@@ -2334,6 +2334,9 @@ void NativeRenderer::FreeFrame() {
     namespace L = Native::LockTime;
     using Clock = std::chrono::steady_clock;
     if (L::FreeConfigured() < 2) return;
+    // FEAT-SGT-079 (free31): the mutex-only sites, which level 3 needs (FreeLevelOf runs level 2 until they are set),
+    // were set only by the LOCKTIME report (ReportFreeJobs); with free30's split and LOCKTIME off, never.
+    L::g_free_site_mask.store(Native::OrderedTiming::kMutexOnlySites, std::memory_order_relaxed);
     FreeCheckAllowed();
     const u64 taken = AmdGpu::DrawPipe::JobsTaken();
     L::g_free_levels_seen.fetch_or(1u << L::FreeLevelOf(taken + 1), std::memory_order_relaxed);
