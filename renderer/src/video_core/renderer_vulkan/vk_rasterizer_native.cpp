@@ -215,10 +215,21 @@ GtsSceneImage NativeRenderer::TemporalImage(const Native::ImageEntry& entry) {
 }
 static bool IsPrimaryDisplayExtent(vk::Extent2D extent);
 
+bool IsHybridHdrBackendActive();
+bool IsHybridDlssGActive();
+
 void NativeRenderer::CaptureNativeFsr(const GraphicsPipeline& pipeline, const Targets& targets,
                                      const DrawBindings& bindings) {
     const bool gt7 = Common::IsGt7();
-    if ((gt7 && !RytyUpscale::GuestOutputDlss()) || !r.temporalDlss.Enabled()) return;
+    const bool original_capture =
+        (!gt7 || RytyUpscale::GuestOutputDlss()) &&
+        r.temporalDlss.Enabled();
+
+    const bool hybrid_fg_capture =
+        gt7 && IsHybridHdrBackendActive() && (RytyFrameGen::Requested() || IsHybridDlssGActive());
+
+    if (!original_capture && !hybrid_fg_capture) return;
+
     const auto& regs = r.liverpool->DrawRegs();
     const auto* fs = pipeline.GetStages()[u32(Shader::SwStage::Fragment)];
     // GT7's 4K race captures identify this TAA draw and its four scene-sized resources.
@@ -279,10 +290,14 @@ void NativeRenderer::CaptureNativeFsr(const GraphicsPipeline& pipeline, const Ta
         break;
     }
     if (!valid) { NATIVE_DIAGNOSTIC(static u32 rejected{}; if (rejected++ < 3) LOG_INFO(Render_Vulkan, "NATIVE-FSR: capture gate 7, fs {:#x}", fs ? fs->pgm_hash : 0);); return; }
+    if (!original_capture &&
+        (!hybrid_fg_capture || r.temporalDlss.Enabled())) return;
+
     Splice();
     const auto captured_frame = g_prepared_frames.load(std::memory_order_relaxed);
     const bool captured = r.temporalDlss.Capture(captured_frame, TemporalImage(*color),
-        TemporalImage(*depth), TemporalImage(*motion), TemporalImage(*resolved), constants);
+        TemporalImage(*depth), TemporalImage(*motion), TemporalImage(*resolved),
+        constants, !original_capture);
 #if !defined(NDEBUG)
     static u32 captured_logged{};
     if (captured_logged++ < 12)
@@ -1064,16 +1079,19 @@ static bool IsPrimaryDisplayExtent(vk::Extent2D extent) {
            g_display_slots[0].extent == extent;
 }
 
+static bool HybridFgHudSplitRequested() {
+    return IsHybridHdrBackendActive() &&
+           (RytyFrameGen::Requested() || IsHybridDlssGActive());
+}
+
 bool NativeRenderer::HudSplitOn() {
-    static const bool on = [] {
+    // FIX-SGT-472
+    static const bool allowed = [] {
         const char* env = std::getenv("SHADGT_HUD_SPLIT");
-        // Merge (shadGT): GT7-UW splits GT7's HUD only; GT Sport keeps its own WIDE HUD handling.
-        // DLSS-GT7-001: the temporal prototype wants the HUD out of the picture DLSS scales (its
-        // pixels would take the scene's motion vectors); it is laid over the result as here.
-        return Common::IsGt7() && (RytyDisplayAspect() > 0.0f || Gt7TemporalRequested()) &&
-               !(env && env[0] == '0');
+        return Common::IsGt7() && !(env && env[0] == '0');
     }();
-    return on;
+    static const bool split = allowed && (RytyDisplayAspect() > 0.0f || Gt7TemporalRequested());
+    return split || (allowed && HybridFgHudSplitRequested());
 }
 
 bool NativeRenderer::HudStreamOn() {
@@ -1365,7 +1383,8 @@ void NativeRenderer::Gt7ShowMiddle(DrawBindings& b, bool hud, u64 dw, u64 dh) {
 bool NativeRenderer::HudSplitNow() const {
     // DLSS-GT7-001: not in a menu frame whose interface goes through DLSS (NoteTemporalDraw).
     return !center_wide_menu && HudSplitOn() && (RytyDisplayAspect() > 0.0f ||
-                            (temporal.frame == frame && temporal.through_frame != frame));
+                            (temporal.frame == frame && temporal.through_frame != frame) ||
+                            (HybridFgHudSplitRequested() && RytyGtsInRace()));
 }
 
 // DLSS-GT7-001: the prototype's HUD pictures are twice the display's size, and the HUD's draws

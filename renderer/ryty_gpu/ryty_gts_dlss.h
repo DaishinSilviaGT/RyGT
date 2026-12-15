@@ -59,7 +59,8 @@ public:
     }
     bool Capture(u64 frame, GtsSceneImage color, GtsSceneImage depth,
                  GtsSceneImage motion, GtsSceneImage resolved,
-                 const std::array<float, 28>& constants);
+                 const std::array<float, 28>& constants,
+                 bool fg_only = false);
     bool HasScene(u64 frame, u64 resolvedUid) const;
     bool CopyFrameGenerationInputs(u64 frame, RytyFrameGen::SceneSnapshot& snapshot,
                                    bool native_hudless = false);

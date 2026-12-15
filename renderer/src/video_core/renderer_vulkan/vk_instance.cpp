@@ -34,6 +34,7 @@
 #include "video_core/renderer_vulkan/vk_platform.h"
 #ifdef RYTY_GPU
 #include "ryty_gpu/ryty_dlss.h"
+#include "ryty_gpu/ryty_dlssg.h"
 #include "ryty_gpu/native/gpu_checkpoints.h"
 #include "ryty_gpu/ryty_xess.h"
 #endif
@@ -195,23 +196,14 @@ void HideSimulatedExtensions(std::vector<std::string>& extensions) {
 
 } // Anonymous namespace
 
-Instance::Instance(bool enable_validation, bool enable_crash_diagnostic)
-    : instance{CreateInstance(Frontend::WindowSystemType::Headless, enable_validation,
-                              enable_crash_diagnostic)},
-      physical_devices{EnumeratePhysicalDevices(instance)} {}
-
-Instance::Instance(Frontend::WindowSDL& window, s32 physical_device_index,
-                   bool enable_validation /*= false*/, bool enable_crash_diagnostic /*= false*/,
-                   const std::string& device_uuid /*= {}*/)
-    : instance{
-          CreateInstance(window.GetWindowInfo().type, enable_validation, enable_crash_diagnostic)},
-      physical_devices{EnumeratePhysicalDevices(instance)} {
-    if (enable_validation) {
-        debug_callback = CreateDebugCallback(*instance);
+// FIX-GT7-268
+vk::PhysicalDevice SelectPhysicalDevice(std::span<const vk::PhysicalDevice> physical_devices,
+                                        s32 physical_device_index, std::string_view device_uuid,
+                                        const vk::detail::DispatchLoaderDynamic& dispatch,
+                                        bool log_uuid_choice) {
+    if (physical_devices.empty()) {
+        return {};
     }
-    const std::size_t num_physical_devices = static_cast<u16>(physical_devices.size());
-    ASSERT_MSG(num_physical_devices > 0, "No physical devices found");
-    LOG_INFO(Render_Vulkan, "Found {} physical devices", num_physical_devices);
 
     // FIX-SGT-328: the launcher saves its Vulkan device choice by deviceUUID as well as by list
     // position. Windows can list the devices in another order in the game's process (each program
@@ -219,10 +211,10 @@ Instance::Instance(Frontend::WindowSDL& window, s32 physical_device_index,
     // The UUID wins when it names a device here; else gpu_id, as before.
     if (!device_uuid.empty()) {
         s32 match = -1;
-        for (std::size_t i = 0; i < num_physical_devices && match < 0; ++i) {
+        for (std::size_t i = 0; i < physical_devices.size() && match < 0; ++i) {
             const auto id = physical_devices[i]
                                 .getProperties2<vk::PhysicalDeviceProperties2,
-                                                vk::PhysicalDeviceIDProperties>()
+                                                vk::PhysicalDeviceIDProperties>(dispatch)
                                 .get<vk::PhysicalDeviceIDProperties>();
             std::string hex;
             hex.reserve(2 * VK_UUID_SIZE);
@@ -237,13 +229,13 @@ Instance::Instance(Frontend::WindowSDL& window, s32 physical_device_index,
             }
         }
         if (match >= 0) {
-            if (match != physical_device_index) {
+            if (log_uuid_choice && match != physical_device_index) {
                 LOG_INFO(Render_Vulkan,
                          "FIX-SGT-328: the chosen Vulkan device is number {} here, not {}; using it",
                          match, physical_device_index);
             }
-            physical_device_index = match;
-        } else {
+            return physical_devices[match];
+        } else if (log_uuid_choice) {
             LOG_WARNING(Render_Vulkan,
                         "FIX-SGT-328: no Vulkan device has the chosen UUID {}; using gpu_id {}",
                         device_uuid, physical_device_index);
@@ -255,8 +247,8 @@ Instance::Instance(Frontend::WindowSDL& window, s32 physical_device_index,
             std::tuple<size_t, vk::PhysicalDeviceProperties2, vk::PhysicalDeviceMemoryProperties>>
             properties2{};
         for (auto const& physical : physical_devices) {
-            properties2.emplace_back(properties2.size(), physical.getProperties2(),
-                                     physical.getMemoryProperties());
+            properties2.emplace_back(properties2.size(), physical.getProperties2(dispatch),
+                                     physical.getMemoryProperties(dispatch));
         }
         std::sort(properties2.begin(), properties2.end(), [](const auto& left, const auto& right) {
             const vk::PhysicalDeviceProperties& left_prop = std::get<1>(left).properties;
@@ -297,14 +289,33 @@ Instance::Instance(Frontend::WindowSDL& window, s32 physical_device_index,
             size_t right_mem_size = get_mem(std::get<2>(right));
             return left_mem_size > right_mem_size;
         });
-        physical_device = physical_devices[std::get<0>(properties2[0])];
-    } else {
-        ASSERT_MSG(physical_device_index < num_physical_devices,
-                   "Invalid physical device index {} provided when only {} devices exist",
-                   physical_device_index, num_physical_devices);
-
-        physical_device = physical_devices[physical_device_index];
+        return physical_devices[std::get<0>(properties2[0])];
     }
+    return static_cast<std::size_t>(physical_device_index) < physical_devices.size()
+               ? physical_devices[physical_device_index]
+               : vk::PhysicalDevice{};
+}
+
+Instance::Instance(bool enable_validation, bool enable_crash_diagnostic)
+    : instance{CreateInstance(Frontend::WindowSystemType::Headless, enable_validation,
+                              enable_crash_diagnostic)},
+      physical_devices{EnumeratePhysicalDevices(instance)} {}
+
+Instance::Instance(Frontend::WindowSDL& window, s32 physical_device_index,
+                   bool enable_validation /*= false*/, bool enable_crash_diagnostic /*= false*/,
+                   const std::string& device_uuid /*= {}*/)
+    : instance{CreateInstance(window, enable_validation, enable_crash_diagnostic,
+                              physical_device_index, device_uuid)},
+      physical_devices{EnumeratePhysicalDevices(instance)} {
+    if (enable_validation) {
+        debug_callback = CreateDebugCallback(*instance);
+    }
+    ASSERT_MSG(!physical_devices.empty(), "No physical devices found");
+    LOG_INFO(Render_Vulkan, "Found {} physical devices", physical_devices.size());
+    physical_device = SelectPhysicalDevice(physical_devices, physical_device_index, device_uuid,
+                                           VULKAN_HPP_DEFAULT_DISPATCHER, true);
+    ASSERT_MSG(physical_device, "Invalid physical device index {} provided when only {} devices exist",
+               physical_device_index, physical_devices.size());
 
     available_extensions = GetSupportedExtensions(physical_device);
     HideSimulatedExtensions(available_extensions); // AMD-300
@@ -459,6 +470,18 @@ bool Instance::CreateDevice() {
         LOG_WARNING(Render_Vulkan, "Extension {} unavailable.", extension);
         return false;
     };
+
+#ifdef _WIN32
+    if (HybridHdrAllowed()) {
+        add_extension("VK_KHR_external_memory_win32");
+        add_extension("VK_KHR_win32_keyed_mutex");
+#ifdef RYTY_GPU
+        if (RytyDlssG::HybridRequested()) {
+            add_extension("VK_KHR_external_semaphore_win32"); // FEAT-GT7-263
+        }
+#endif
+    }
+#endif
 
     // Required
     ASSERT_MSG(add_extension(VK_KHR_SWAPCHAIN_EXTENSION_NAME),
@@ -1174,6 +1197,7 @@ bool Instance::CreateDevice() {
 #endif
 
     const auto family_properties = physical_device.getQueueFamilyProperties();
+
     if (family_properties.empty()) {
         LOG_CRITICAL(Render_Vulkan, "Physical device reported no queues.");
         return false;

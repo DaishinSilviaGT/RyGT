@@ -18,6 +18,8 @@
 #include "video_core/renderer_vulkan/vk_shader_util.h"
 
 namespace Vulkan {
+bool IsHybridDlssGActive();
+
 namespace {
 // FIX-SGT-206: GT7's scene reconstructed below the output got its inputs as GT Sport's are: the
 // motion vectors as the game wrote them, and the depth without a word on its direction. GT7's
@@ -287,7 +289,76 @@ bool GtsDlssPass::fixMotion(GtsSceneImage source, float unit_x, float unit_y) {
 
 bool GtsDlssPass::Capture(u64 frame, GtsSceneImage color, GtsSceneImage sourceDepth,
                          GtsSceneImage sourceMotion, GtsSceneImage resolved,
-                         const std::array<float, 28>& constants) {
+                         const std::array<float, 28>& constants,
+                         bool fg_only) {
+    if (fg_only) {
+        // FIX-GT7-264
+        if (Enabled() || failed || scheduler.ThreadRing() || sceneFrame == frame ||
+            (!RytyFrameGen::Requested() && !IsHybridDlssGActive()))
+            return false;
+
+        const auto input = Size(color);
+        if (!input.width || !input.height) return false;
+
+        if (input != renderSize ||
+            depth.format != sourceDepth.info.pixel_format ||
+            motion.format != sourceMotion.info.pixel_format) {
+            scheduler.EndRendering();
+            runtime.FlushBarriers();
+            scheduler.Finish();
+
+            renderSize = input;
+            create(depth, sourceDepth.info.pixel_format,
+                   input, sourceDepth.aspect_mask);
+            create(motion, sourceMotion.info.pixel_format, input);
+            create(fsrDepth, vk::Format::eR32Sfloat, input);
+
+            depthCopy = std::make_unique<VideoCore::UniqueBuffer>(
+                instance.GetDevice(), instance.GetAllocator());
+
+            vk::BufferCreateInfo bufferInfo{
+                .size = vk::DeviceSize{input.width} * input.height * 4,
+                .usage = vk::BufferUsageFlagBits::eTransferSrc |
+                         vk::BufferUsageFlagBits::eTransferDst};
+
+            depthCopy->Create(bufferInfo,
+                VideoCore::MemoryType::DeviceLocal, nullptr);
+        }
+
+        const auto now = std::chrono::steady_clock::now();
+        if (lastScene.time_since_epoch().count()) {
+            frameTimeMs = std::clamp(
+                std::chrono::duration<float, std::milli>(
+                    now - lastScene).count(), 0.01f, 1000.f);
+        }
+        lastScene = now;
+
+        sceneFrame = frame;
+        sceneUid = resolved.image_uid;
+        outputFrame = ~u64{};
+        displayUid = 0;
+
+        jitterX = -constants[20] * constants[14];
+        jitterY = -constants[21] * constants[15];
+        motionScaleX = -constants[14];
+        motionScaleY = -constants[15];
+
+        if (sourceDepth.info.props.is_depth) {
+            copyInput(sourceDepth, depth);
+            copyDepthForFsr();
+        } else {
+            copyInput(sourceDepth, fsrDepth);
+        }
+
+        motionFixed = SceneMotionFixOn() &&
+            fixMotion(sourceMotion, constants[20], constants[21]);
+
+        if (!motionFixed)
+            copyInput(sourceMotion, motion);
+
+        return true;
+    }
+
     if (!Enabled() || failed || !supportedDisplay || requestedSize.width == 0 ||
         scheduler.ThreadRing() || sceneFrame == frame) return false;
     const auto input = Size(color);
@@ -458,7 +529,8 @@ bool GtsDlssPass::CopyFrameGenerationInputs(u64 frame, RytyFrameGen::SceneSnapsh
             image.Create({.imageType = vk::ImageType::e2D, .format = format,
                 .extent = {renderSize.width, renderSize.height, 1}, .mipLevels = 1,
                 .arrayLayers = 1, .samples = vk::SampleCountFlagBits::e1,
-                .usage = vk::ImageUsageFlagBits::eSampled | vk::ImageUsageFlagBits::eTransferDst});
+                .usage = vk::ImageUsageFlagBits::eSampled | vk::ImageUsageFlagBits::eTransferDst |
+                         vk::ImageUsageFlagBits::eTransferSrc}); // FEAT-GT7-263
         };
         make(snapshot.depth, vk::Format::eR32Sfloat);
         make(snapshot.motion, vk::Format::eR16G16Sfloat);

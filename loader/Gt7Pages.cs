@@ -40,7 +40,7 @@ namespace RyGT
             // which the Download button fetches from NVIDIA's GitHub; DlssDownload.cs), or a
             // self-built ryGT_dlss.dll when Streamline's DLSS plugin is absent. Settings:
             // GPU.fsr_enabled, fsr3_enabled, dlss_enabled, rcas_enabled and upscale_quality (the game
-            // gets the last as RYGT_UPSCALE_QUALITY).
+            // gets the last as SHADGT_UPSCALE_QUALITY).
             bool fsr3Installed = File.Exists(Path.Combine(root, "amd_fidelityfx_vk.dll"));
             string dlssDir = Path.Combine(root, "dlss");
             Func<string, DarkComboBox, Label, FlowLayoutPanel> comboRow = (text, combo, note) =>
@@ -129,7 +129,7 @@ namespace RyGT
 
             // Frame generation: one at a time, AMD's (any GPU, about 2x) or NVIDIA's (RTX 40 and
             // newer, Windows' hardware-accelerated GPU scheduling on; 2x-6x, the multiplier is
-            // GPU.dlssg_frames, which the game gets as RYGT_DLSSG_FRAMES). Settings:
+            // GPU.dlssg_frames, which the renderer gets as SHADGT_DLSSG_FRAMES). Settings:
             // GPU.framegen_enabled, dlssg_enabled.
             var fg = new DarkComboBox { DropDownStyle = ComboBoxStyle.DropDownList, Width = 210, FlatStyle = FlatStyle.Flat };
             fg.Items.AddRange(new object[] { "Off", "AMD FSR 3.1 (any GPU)", "NVIDIA DLSS (RTX 40+)" });
@@ -1290,10 +1290,11 @@ namespace RyGT
                         start.EnvironmentVariables["RYGT_MANIFEST_RECORD"] = "1";
                         start.EnvironmentVariables["RYGT_MANIFEST_PRETRANSLATE"] = "1";
                     }
-                    // DLSS frame multiplier from the Graphics page (generated frames, 1-5).
-                    start.EnvironmentVariables["RYGT_DLSSG_FRAMES"] = DlssgFrames(root).ToString();
-                    // Upscaling quality from the Graphics page (the size DLSS and FSR 3.1 scale to).
-                    start.EnvironmentVariables["RYGT_UPSCALE_QUALITY"] = GpuSetting(root, "upscale_quality") as string ?? "auto";
+                    // FIX-GT7-269
+                    if (!start.EnvironmentVariables.ContainsKey("SHADGT_DLSSG_FRAMES"))
+                        start.EnvironmentVariables["SHADGT_DLSSG_FRAMES"] = DlssgFrames(root).ToString();
+                    if (!start.EnvironmentVariables.ContainsKey("SHADGT_UPSCALE_QUALITY"))
+                        start.EnvironmentVariables["SHADGT_UPSCALE_QUALITY"] = GpuSetting(root, "upscale_quality") as string ?? "auto";
                     // Texture sharpness from the Graphics page (detail levels added to every sampler's bias).
                     start.EnvironmentVariables["RYGT_TEXTURE_LOD_BIAS"] = GpuSetting(root, "texture_lod_bias") as string ?? "0";
                     // FEAT-RT-032: the game language from the Display page (a PS4 language id). Never

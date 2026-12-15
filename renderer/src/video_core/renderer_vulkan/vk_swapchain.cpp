@@ -4,7 +4,9 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <bit>
 #include <chrono>
+#include <condition_variable>
 #include <cstdlib>
 #include <limits>
 #include <cstring>
@@ -18,7 +20,9 @@
 #endif
 #include <windows.h>
 #include <d3d11.h>
-#include <dxgi.h>
+#include <d3d12.h>
+#include <dxgi1_6.h>
+#include <wrl/client.h>
 #endif
 #include "common/assert.h"
 #include "common/logging/log.h"
@@ -26,13 +30,47 @@
 #include "core/emulator_settings.h"
 #ifdef RYTY_GPU
 #include "core/libraries/system/systemservice.h"
+#ifdef _WIN32
+#include "ryty_gpu/ryty_dlssg_options.h"
+#include "ryty_gpu/streamline/sl.h"
+#include "ryty_gpu/streamline/sl_dlss_g.h"
+#include "ryty_gpu/streamline/sl_reflex.h"
+#endif
 #endif
 #include "imgui/renderer/imgui_core.h"
 #include "sdl_window.h"
 #include "video_core/renderer_vulkan/vk_instance.h"
+#include "video_core/renderer_vulkan/vk_platform.h"
 #include "video_core/renderer_vulkan/vk_swapchain.h"
 
+#ifdef _WIN32
+#include <vulkan/vulkan_win32.h>
+#endif
+
 namespace Vulkan {
+
+#if defined(_WIN32) && defined(RYTY_GPU)
+namespace RytyFrameGen {
+extern std::atomic<u64> g_shown_frames;
+}
+#endif
+
+static std::atomic<bool> g_swapchain_hdr10{};
+static std::atomic<bool> g_hybrid_hdr_active{};
+#ifdef RYTY_GPU
+static std::atomic<bool> g_hybrid_dlssg_active{};
+
+bool IsHybridDlssGActive() {
+    return g_hybrid_dlssg_active.load(std::memory_order_acquire);
+}
+#endif
+
+bool IsHybridHdrBackendActive() {
+    return g_hybrid_hdr_active.load(std::memory_order_acquire);
+}
+
+#include "video_core/renderer_vulkan/vk_hybrid_dlssg.inl"
+#include "video_core/renderer_vulkan/vk_hybrid_hdr.inl"
 
 // FIX-SGT-068: a presentation provider may impose a deadline on its internal image acquisition.
 static bool RecoverSwapchainTimeout(vk::Result result, const char* operation) {
@@ -46,11 +84,6 @@ static bool RecoverSwapchainTimeout(vk::Result result, const char* operation) {
     LOG_WARNING(Render_Vulkan, "Swapchain {} timed out; recreating the swapchain", operation);
     return true;
 }
-
-static constexpr vk::SurfaceFormatKHR SURFACE_FORMAT_HDR = {
-    .format = vk::Format::eA2B10G10R10UnormPack32,
-    .colorSpace = vk::ColorSpaceKHR::eHdr10St2084EXT,
-};
 
 // FIX-SGT-292: after a GPU reset (TDR) NVIDIA's driver may never return from the present call. Seen
 // with DLSS frame generation on and RivaTuner hooked: the present thread waited forever inside it
@@ -326,15 +359,126 @@ void Swapchain::Create(u32 width_, u32 height_) {
     height = height_;
     needs_recreation = false;
 
+    const bool was_hybrid = IsHybridHDR();
+
     Destroy();
 
     if (surface_lost) {
         RecreateSurface();
     }
-    // FIX-SGT-296: the startup format was only checked against the surface at startup; pick a
-    // new one if the surface no longer lists it.
-    RefreshSurfaceFormat(false);
+    // FIX-SGT-472
+    const bool formats_known = RefreshSurfaceFormat(was_hybrid);
+    if (was_hybrid && !formats_known) {
+        supports_hdr = false;
+        needs_hdr = false;
+        g_swapchain_hdr10.store(false, std::memory_order_relaxed);
+    }
     SetSurfaceProperties();
+
+#ifdef _WIN32
+    const bool try_hybrid = formats_known && !supports_hdr && HybridHdrAllowed() &&
+                            WindowOutputsHdr10(window);
+    if (try_hybrid) {
+
+        const auto [er, extensions] =
+            instance.GetPhysicalDevice().enumerateDeviceExtensionProperties();
+
+        const auto has_extension = [&](const char* name) {
+            return er == vk::Result::eSuccess &&
+                std::ranges::any_of(extensions, [&](const auto& e) {
+                    return std::strcmp(e.extensionName.data(), name) == 0;
+                });
+        };
+
+        const bool keyed_mutex = has_extension("VK_KHR_win32_keyed_mutex");
+        bool try_dlssg = false;
+#ifdef RYTY_GPU
+        try_dlssg = !hybrid_dlssg_failed && RytyDlssG::HybridRequested() &&
+                    has_extension("VK_KHR_external_semaphore_win32");
+#endif
+        const bool compatible = has_extension("VK_KHR_external_memory_win32") &&
+                                (keyed_mutex || try_dlssg);
+
+        if (compatible) {
+            auto candidate =
+                std::make_unique<HybridHdrBackend>(instance);
+
+            const auto hwnd =
+                static_cast<HWND>(window.GetWindowInfo().render_surface);
+
+            // FIX-SGT-472
+            HybridDlssGBackend* session = nullptr;
+#ifdef RYTY_GPU
+            if (try_dlssg) {
+                if (!dlssg_session) {
+                    dlssg_session = std::make_unique<HybridDlssGBackend>(instance);
+                    hybrid_dlssg_failed = !dlssg_session->Initialize();
+                }
+                if (!hybrid_dlssg_failed && dlssg_session->CreateOutput(hwnd, extent)) {
+                    session = dlssg_session.get();
+                } else {
+                    hybrid_dlssg_failed = true;
+                    dlssg_session.reset();
+                    LOG_WARNING(Render_Vulkan, "HYBRID-DLSSG: falling back to regular HDR output");
+                }
+            }
+#endif
+            if (candidate->Create(hwnd, extent.width, extent.height, keyed_mutex, session,
+                                  present_mode) &&
+                candidate->CreateRenderImages(images)) {
+
+                hybrid_hdr = std::move(candidate);
+                g_hybrid_hdr_active.store(true, std::memory_order_release);
+
+                supports_hdr = true;
+                needs_hdr = true;
+
+                g_swapchain_hdr10.store(
+                    true, std::memory_order_relaxed);
+
+#ifdef RYTY_GPU
+                g_hybrid_dlssg_active.store(hybrid_hdr->UsesDlssG(), std::memory_order_release);
+                framegen_deferred =
+                    RytyFrameGen::Requested() &&
+                    Libraries::SystemService::IsSplashVisible();
+
+                if (RytyFrameGen::Requested() && !framegen_deferred) {
+                    framegen.CreateManual(instance, extent, SURFACE_FORMAT_HDR.format);
+                }
+#endif
+
+                frame_index = 0;
+                image_index = 0;
+
+                SetupImages();
+
+                LOG_INFO(Render_Vulkan,
+                    "HYBRID-HDR3: active, native Vulkan presentation bypassed");
+
+                return;
+            }
+#ifdef RYTY_GPU
+            if (session) {
+                hybrid_dlssg_failed = true;
+                dlssg_session.reset();
+            }
+#endif
+        }
+
+        LOG_WARNING(Render_Vulkan,
+            "HYBRID-HDR3: initialization failed, falling back to Vulkan");
+    }
+
+#ifdef RYTY_GPU
+    if (dlssg_session && !dlssg_session->Suspend()) {
+        hybrid_dlssg_failed = true;
+        dlssg_session.reset();
+    }
+#endif
+    if (try_hybrid) {
+        images.clear();
+    }
+#endif
 
     const std::array queue_family_indices = {
         instance.GetGraphicsQueueFamilyIndex(),
@@ -432,7 +576,13 @@ bool Swapchain::FrameGenStartDue() const {
 void Swapchain::Recreate(u32 width_, u32 height_) {
     LOG_DEBUG(Render_Vulkan, "Recreate the swapchain: width={} height={} HDR={}", width_, height_,
               needs_hdr);
+    const auto previous = needs_hdr ? SURFACE_FORMAT_HDR : surface_format;
+    const bool previous_hdr = needs_hdr;
     Create(width_, height_);
+    const auto current = needs_hdr ? SURFACE_FORMAT_HDR : surface_format;
+    if (previous.format != current.format || previous_hdr != needs_hdr) {
+        ImGui::Core::OnSurfaceFormatChange(current.format, needs_hdr);
+    }
 }
 
 void Swapchain::SetHDR(bool hdr) {
@@ -447,7 +597,7 @@ void Swapchain::SetHDR(bool hdr) {
     }
 
     needs_hdr = hdr;
-    Recreate(width, height);
+    Create(width, height);
     ImGui::Core::OnSurfaceFormatChange(
         needs_hdr ? SURFACE_FORMAT_HDR.format : surface_format.format, needs_hdr);
 }
@@ -466,8 +616,6 @@ void Swapchain::RecreateSurface() {
         LOG_ERROR(Render_Vulkan, "FIX-218: the new surface does not support presentation: {}",
                   vk::to_string(support_result));
     }
-    const vk::Format previous_format =
-        needs_hdr ? SURFACE_FORMAT_HDR.format : surface_format.format;
     FindPresentFormat();
     FindPresentMode();
     // FindPresentFormat() rechecked HDR10 support; the new surface may not advertise it, so the
@@ -477,14 +625,17 @@ void Swapchain::RecreateSurface() {
 #else
     needs_hdr = needs_hdr && supports_hdr;
 #endif
-    const vk::Format new_format = needs_hdr ? SURFACE_FORMAT_HDR.format : surface_format.format;
     LOG_WARNING(Render_Vulkan, "FIX-218: surface lost; created a new surface (HDR={})", needs_hdr);
-    if (new_format != previous_format) {
-        ImGui::Core::OnSurfaceFormatChange(new_format, needs_hdr);
-    }
 }
 
 bool Swapchain::AcquireNextImage() {
+#ifdef _WIN32
+    if (hybrid_hdr) {
+        image_index = frame_index;
+        return !needs_recreation;
+    }
+#endif
+
     if (needs_recreation) {
         return false;
     }
@@ -530,7 +681,103 @@ bool Swapchain::AcquireNextImage() {
     return !needs_recreation;
 }
 
+#ifdef RYTY_GPU
+// FEAT-GT7-263
+void Swapchain::PrepareFrameGeneration(vk::CommandBuffer cmdbuf,
+                                       const RytyFrameGen::SceneInputs* scene, bool fresh_frame,
+                                       vk::Rect2D picture) {
+    if (IsHybridHDR()) {
+        hybrid_generated_ready = false;
+        hybrid_dlssg_scene.reset();
+#ifdef _WIN32
+        if (hybrid_hdr->UsesDlssG()) {
+            if (fresh_frame && needs_hdr && scene && scene->valid) {
+                hybrid_dlssg_scene = *scene;
+            }
+            return;
+        }
+#endif
+        if (framegen.ManualActive()) {
+            framegen.Prepare(cmdbuf, {}, extent, needs_hdr, scene, fresh_frame, picture);
+            hybrid_generated_ready = framegen.GenerateManual(cmdbuf, images[image_index]);
+        }
+        return;
+    }
+    framegen.Prepare(cmdbuf, swapchain, extent, needs_hdr, scene, fresh_frame, picture);
+    RytyDlssG::Prepare(instance.GetDevice(), instance.GetAllocator(), cmdbuf, extent, scene);
+}
+#endif
+
+// FIX-SGT-472
+bool Swapchain::WaitForHybridPresent() {
+#ifdef _WIN32
+    u32 count = 1;
+#ifdef RYTY_GPU
+    count += hybrid_generated_ready;
+#endif
+    if (hybrid_hdr && !hybrid_hdr->WaitForSpace(count)) {
+#ifdef RYTY_GPU
+        hybrid_dlssg_failed |= hybrid_hdr->UsesDlssG();
+#endif
+        needs_recreation = true;
+        return false;
+    }
+#endif
+    return true;
+}
+
 bool Swapchain::Present(u64 anti_lag_frame) {
+#ifdef _WIN32
+    if (hybrid_hdr) {
+        const DeviceWaitWatch watched{"hybrid HDR present", false};
+
+        instance.AntiLagPresent(anti_lag_frame);
+
+#ifdef RYTY_GPU
+        if (hybrid_hdr->UsesDlssG()) {
+            const auto* scene = hybrid_dlssg_scene ? &*hybrid_dlssg_scene : nullptr;
+            const bool result = hybrid_hdr->PresentDlssG(images[image_index], scene);
+            hybrid_dlssg_scene.reset();
+            hybrid_dlssg_failed = !result;
+            needs_recreation = !result;
+            frame_index = (frame_index + 1) % image_count;
+            return result;
+        }
+
+        if (hybrid_generated_ready) {
+            hybrid_generated_ready = false;
+
+            const bool generated_presented =
+                hybrid_hdr->Present(
+                    static_cast<VkImage>(
+                        framegen.GetGeneratedImage()));
+
+            RytyFrameGen::ReportWorking(generated_presented);
+        }
+#endif
+
+#ifdef RYTY_GPU
+        const bool sl_present_started =
+            RytyDlssG::HybridPresentStart(
+                instance.GetPresentQueue());
+#endif
+
+        const bool result = hybrid_hdr->Present(
+            static_cast<VkImage>(images[image_index]));
+
+#ifdef RYTY_GPU
+        if (sl_present_started) {
+            RytyDlssG::HybridPresentEnd();
+        }
+#endif
+
+        frame_index = (frame_index + 1) % image_count;
+        needs_recreation = !result;
+
+        return result;
+    }
+#endif
+
     const vk::PresentInfoKHR present_info = {
         .waitSemaphoreCount = 1,
         .pWaitSemaphores = &present_ready[image_index],
@@ -578,7 +825,7 @@ bool Swapchain::Present(u64 anti_lag_frame) {
 
 // FIX-SGT-134: whether the output can be HDR10 (the display offers it and the launcher's HDR box
 // is ticked), for the splash precompile's start gate, decided before the presenter is published.
-static std::atomic<bool> g_swapchain_hdr10{};
+
 
 bool SwapchainOffersHdr10() {
     return g_swapchain_hdr10.load(std::memory_order_relaxed);
@@ -616,7 +863,7 @@ void Swapchain::LogCreateFailure(const vk::SwapchainCreateInfoKHR& info) {
               vk::to_string(modes_result), mode_list, vk::to_string(formats_result), format_list);
 }
 
-void Swapchain::RefreshSurfaceFormat(bool force) {
+bool Swapchain::RefreshSurfaceFormat(bool force) {
     // FIX-SGT-296: keep the current format while the surface still lists it; otherwise pick a
     // new one as RecreateSurface() does.
     const auto current = needs_hdr ? SURFACE_FORMAT_HDR : surface_format;
@@ -625,26 +872,28 @@ void Swapchain::RefreshSurfaceFormat(bool force) {
     if (formats_result != vk::Result::eSuccess || formats.empty()) {
         LOG_WARNING(Render_Vulkan, "FIX-SGT-296: surface format query failed: {}",
                     vk::to_string(formats_result));
-        return;
+        return false;
     }
     const bool listed = formats[0].format == vk::Format::eUndefined ||
                         std::ranges::find(formats, current) != formats.end();
-    if (listed && !force) {
-        return;
+    const bool hdr_available = EmulatorSettings.IsHdrAllowed() &&
+                               std::ranges::find(formats, SURFACE_FORMAT_HDR) != formats.end();
+    if (listed && !force && hdr_available == supports_hdr) {
+        return true;
     }
-    FindPresentFormat();
+    SelectPresentFormat(formats);
 #ifdef RYTY_GPU
     needs_hdr = supports_hdr;
 #else
     needs_hdr = needs_hdr && supports_hdr;
 #endif
     const auto next = needs_hdr ? SURFACE_FORMAT_HDR : surface_format;
-    LOG_WARNING(Render_Vulkan, "FIX-SGT-296: surface format {} {} -> {} {} (HDR={})",
-                vk::to_string(current.format), vk::to_string(current.colorSpace),
-                vk::to_string(next.format), vk::to_string(next.colorSpace), needs_hdr);
-    if (next.format != current.format) {
-        ImGui::Core::OnSurfaceFormatChange(next.format, needs_hdr);
+    if (!force && next != current) {
+        LOG_WARNING(Render_Vulkan, "FIX-SGT-296: surface format {} {} -> {} {} (HDR={})",
+                    vk::to_string(current.format), vk::to_string(current.colorSpace),
+                    vk::to_string(next.format), vk::to_string(next.colorSpace), needs_hdr);
     }
+    return true;
 }
 
 void Swapchain::FindPresentFormat() {
@@ -653,6 +902,10 @@ void Swapchain::FindPresentFormat() {
     ASSERT_MSG(formats_result == vk::Result::eSuccess, "Failed to query surface formats: {}",
                vk::to_string(formats_result));
 
+    SelectPresentFormat(formats);
+}
+
+void Swapchain::SelectPresentFormat(std::span<const vk::SurfaceFormatKHR> formats) {
     // Check if the device supports HDR formats. Here we care of Rec.2020 PQ only as it is expected
     // game output. Other variants as e.g. linear Rec.2020 will require additional color space
     // rotation
@@ -760,12 +1013,39 @@ void Swapchain::Destroy() {
                     vk::to_string(wait_result));
     }
 
+#ifdef RYTY_GPU
+    hybrid_generated_ready = false;
+    hybrid_dlssg_scene.reset();
+    g_hybrid_dlssg_active.store(false, std::memory_order_release);
+#endif
+
     for (auto& image_view : images_view) {
         device.destroyImageView(image_view);
     }
     images_view.clear();
 
+#ifdef _WIN32
+    if (hybrid_hdr) {
+        g_hybrid_hdr_active.store(false, std::memory_order_release);
 #ifdef RYTY_GPU
+        if (hybrid_hdr->UsesDlssG()) {
+            hybrid_dlssg_failed |= !dlssg_session->ReleaseOutput();
+            if (hybrid_dlssg_failed) {
+                dlssg_session.reset();
+            }
+        }
+#endif
+        hybrid_hdr.reset();
+        images.clear();
+    }
+#endif
+
+
+#ifdef RYTY_GPU
+    if (framegen.ManualActive()) {
+        framegen.Destroy();
+    }
+
     if (framegen.Active()) {
         framegen.Destroy(); // also destroys its swapchain
         swapchain = nullptr;
@@ -814,6 +1094,8 @@ void Swapchain::RefreshSemaphores() {
 
 void Swapchain::SetupImages() {
     vk::Device device = instance.GetDevice();
+
+    if (!IsHybridHDR()) {
 #ifdef RYTY_GPU
     if (framegen.Active()) {
         const auto images_result = framegen.GetImages(device, swapchain, images);
@@ -827,6 +1109,8 @@ void Swapchain::SetupImages() {
                    vk::to_string(images_result));
         images = std::move(imgs);
     }
+    }
+
     image_count = static_cast<u32>(images.size());
     images_view.resize(image_count);
     for (u32 i = 0; i < image_count; ++i) {

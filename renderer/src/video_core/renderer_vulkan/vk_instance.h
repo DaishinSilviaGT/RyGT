@@ -130,6 +130,10 @@ public:
         return index < framegen_queues.size() ? framegen_queues[index] : vk::Queue{};
     }
 
+    vk::Queue GetHybridFrameGenQueue() const {
+        return GetFrameGenQueue(0);
+    }
+
     TracyVkCtx GetProfilerContext() const {
         return profiler_context;
     }
