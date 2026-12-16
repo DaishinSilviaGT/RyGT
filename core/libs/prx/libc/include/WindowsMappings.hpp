@@ -123,6 +123,30 @@ public:
         reset(reinterpret_cast<std::uintptr_t>(address), bytes);
     }
 
+    // PERF-RT-160 (RYGT_MAPPING_SECTION_CACHE=0 off): a section its owner keeps open until it calls
+    // ForgetSection is duplicated once, here, and each map of it shares that copy. Without it each
+    // map duplicated the section (a wineserver call, 13-23 µs under Wine) and the view's release
+    // closed it: GT7 maps 240-840 pages of 64 KB in one track-streaming stutter.
+    void RememberSection(HANDLE source) {
+        if (!remember_sections || !source) return;
+        Lock lock(*this);
+        if (remembered_sections.count(source)) return;
+        HANDLE duplicate = nullptr;
+        if (!DuplicateHandle(GetCurrentProcess(), source, GetCurrentProcess(), &duplicate, 0, FALSE, DUPLICATE_SAME_ACCESS)) return; // maps duplicate it as before
+        try {
+            remembered_sections.emplace(source, std::make_shared<Section>(duplicate));
+        } catch (...) {
+            CloseHandle(duplicate);
+        }
+    }
+
+    // Before the owner closes the section (its handle value may then name another object). Views
+    // of it keep the copy until they go.
+    void ForgetSection(HANDLE source) {
+        Lock lock(*this);
+        remembered_sections.erase(source);
+    }
+
     void Map(void* address, std::size_t bytes, HANDLE section, std::uint64_t offset, DWORD protection) {
         MappingDiagnostics::Scope diagnostic(mapping_diagnostic, 1, reinterpret_cast<std::uintptr_t>(address), bytes);
         Lock lock(*this);
@@ -464,6 +488,8 @@ private:
         reuse_view_bounds = bounds && bounds[0] == '1';
         const char* carve = std::getenv("RYGT_PLACEHOLDER_CACHE");
         placeholder_cache = !(carve && carve[0] == '0'); // PERF-GT7-095: on unless set to 0
+        const char* sections = std::getenv("RYGT_MAPPING_SECTION_CACHE");
+        remember_sections = !(sections && sections[0] == '0'); // PERF-RT-160: on unless set to 0
         const auto module = GetModuleHandleW(L"KernelBase.dll");
         if (!module) fail("load Windows memory API");
         allocate = reinterpret_cast<AllocateFunction>(GetProcAddress(module, "VirtualAlloc2"));
@@ -790,6 +816,7 @@ private:
     }
 
     std::shared_ptr<Section> KeepSection(HANDLE source) {
+        if (const auto remembered = remembered_sections.find(source); remembered != remembered_sections.end()) return remembered->second; // PERF-RT-160
         if (reuse_section_handles && source == recent_source) {
             auto owned = recent_section.lock();
             if (owned && sameSection(source, owned->handle)) return owned;
@@ -893,6 +920,8 @@ private:
     bool reuse_view_bounds = false;
     HANDLE recent_source = nullptr;
     std::weak_ptr<Section> recent_section;
+    bool remember_sections = true;
+    std::map<HANDLE, std::shared_ptr<Section>> remembered_sections; // PERF-RT-160: by the owner's handle
     std::map<std::uintptr_t, std::uintptr_t> reservations;
     std::set<std::uintptr_t> guards;
     std::size_t viewChunk = ViewChunkFromEnvironment(); // FIX-GT7-105

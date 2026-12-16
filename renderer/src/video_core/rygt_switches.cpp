@@ -344,6 +344,7 @@ RYGT_SWITCH_EXPORT const char* const RyGT_SwitchDescriptions[] = {
     "RYGTSW1|SHADGT_DEDUP_DOWNLOAD_PAGES|flag|Memory & VRAM|on|0 = off|Remembers recently marked image-download pages to reduce pending region list growth.",
     "RYGTSW1|SHADGT_READ_CLEAN_SOURCES|flag|Memory & VRAM|on|0 = off|Reads a texture's source-dirty flag before claiming a pending refresh.",
     "RYGTSW1|RYGT_BATCH_MAP_MERGE|flag|Memory & VRAM|off|1 = on|Maps a run of the renderer's fixed batch maps as one direct-memory map (PERF-GTS-268); off because it caused 30-80 ms recorder stalls in races. Runtime (libkernel).",
+    "RYGTSW1|RYGT_MAPPING_SECTION_CACHE|flag|Memory & VRAM|on|0 = off|Maps of a direct-memory block share one copy of its handle instead of copying it for each 64 KB page (PERF-RT-160). Runtime (libc).",
     "RYGTSW1|SHADGT_LISTED_ONE_VIEW|flag|Memory & VRAM|on|0 = off|Imports each listed in-place range (GT7's culling memory) as one view even when the game mapped it in 2 MB pieces, so its buffers are bound in place (FIX-SGT-005).",
     "RYGTSW1|SHADGT_PIPELINE_IDLE_S|int|Memory & VRAM|120|seconds, 1 or more; 5 = as before|Under video memory pressure, pipelines unused for this long are freed. Too short and things that leave the view lose theirs and pop back in (FIX-GTS-523).",
     "RYGTSW1|SHADGT_PIPELINE_IDLE_RAM_S|int|Memory & VRAM|10|seconds, 1 or more; 120 = as before|When RAM or commit (RAM plus page file) runs low, pipelines unused for this long are freed, so the game doesn't page or run out of memory (FIX-SGT-275).",

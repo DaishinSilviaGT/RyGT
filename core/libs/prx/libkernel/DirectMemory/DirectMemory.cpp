@@ -270,10 +270,12 @@ public:
         const auto size = static_cast<std::uint64_t>(bytes);
         if (DmabufBacking::AllocateAt(phys, bytes, dmabuf) || DmabufBacking::Allocate(bytes, dmabuf)) {
             section = dmabuf.section;
-            return;
+        } else {
+            section = CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_EXECUTE_READWRITE, static_cast<DWORD>(size >> 32), static_cast<DWORD>(size), nullptr);
+            if (!section) throw std::system_error(static_cast<int>(GetLastError()), std::system_category(), "create direct memory backing");
         }
-        section = CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_EXECUTE_READWRITE, static_cast<DWORD>(size >> 32), static_cast<DWORD>(size), nullptr);
-        if (!section) throw std::system_error(static_cast<int>(GetLastError()), std::system_category(), "create direct memory backing");
+        // PERF-RT-160: libc's maps of it share one copy of the handle until the destructor.
+        GuestArena::GuestArenaRememberSection_nid_postfix(section);
 #else
         file = memfd_create("direct memory", MFD_CLOEXEC);
         if (file < 0) throw std::system_error(errno, std::generic_category(), "create direct memory backing");
@@ -289,6 +291,8 @@ public:
 
     ~PhysicalBacking() {
 #ifdef _WIN32
+        // PERF-RT-160: a pool's section stays open (and remembered) for the other blocks in it.
+        if (!dmabuf.pooled) GuestArena::GuestArenaForgetSection_nid_postfix(section);
         if (dmabuf.section) { DmabufBacking::Free(dmabuf); return; }
         CloseHandle(section);
 #else
