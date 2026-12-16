@@ -24,6 +24,8 @@
 #include "video_core/renderer_vulkan/speculative_key.h"
 #include "shader_recompiler/direct_learning.h"
 #include "shader_recompiler/lane_read_policy.h"
+#include "common/perf_monitor.h"
+#include "ryty_gpu/native/poll_stride.h"
 // SPDX-FileCopyrightText: Copyright 2024-2026 shadPS4 Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
@@ -139,16 +141,26 @@ inline bool WalkerMemoEnabled() {
 #ifdef SHADGT_DIAGNOSTICS
 // FIX-SGT-094 (diagnostics builds): the draws whose pipeline lookup found no key, and the time
 // those lookups took on their thread, given in the walker storage's 5 s summary. Lookups hold the
-// lookup lock (PERF-047), one at a time.
+// lookup lock (PERF-047), one at a time. PERF-SGT-366: timed with the TSC, every lookup starts the
+// timer and a clock read there left the module for Wine (1.3 % of the command thread in a GT7
+// replay); the summary converts the ticks with the clock's time since the last summary.
 struct NullDraws {
     u64 count{};
-    std::chrono::steady_clock::duration time{};
+    u64 ticks{};
     std::chrono::steady_clock::time_point since{std::chrono::steady_clock::now()};
+    u64 since_ticks{Common::PhaseTimer::ReadTsc()};
+
+    /// The lookups' time in milliseconds.
+    double LookupMs(std::chrono::steady_clock::time_point now) const {
+        const double ms = std::chrono::duration<double, std::milli>(now - since).count();
+        const u64 elapsed = Common::PhaseTimer::ReadTsc() - since_ticks;
+        return ms > 0 && elapsed > 0 ? double(ticks) * ms / double(elapsed) : 0.0;
+    }
 };
 inline NullDraws g_null_draws;
-inline void NoteNullDraw(std::chrono::steady_clock::time_point lookup_start) {
+inline void NoteNullDraw(u64 lookup_start) {
     ++g_null_draws.count;
-    g_null_draws.time += std::chrono::steady_clock::now() - lookup_start;
+    g_null_draws.ticks += Common::PhaseTimer::ReadTsc() - lookup_start;
 }
 #endif
 
@@ -167,6 +179,10 @@ inline void NoteSearch(Shader::HwStage hw_stage, SearchCount what) {
                          : hw_stage == Shader::HwStage::Compute ? 2 : 1;
     g_search_counts[group][what].fetch_add(1, std::memory_order_relaxed);
     if (what != SearchCalls) return;
+    // PERF-SGT-366: one search in a stride looks at the clock for the 5 s line (PERF-SGT-337); a
+    // read at each one left the module for Wine, 3 % of the command thread in a GT7 replay.
+    static thread_local Native::PollStride poll{Native::DefaultClockPollDraws};
+    if (!poll.Due()) return;
     const long long now = std::chrono::duration_cast<std::chrono::seconds>(
         std::chrono::steady_clock::now().time_since_epoch()).count();
     long long last = g_search_report.load(std::memory_order_relaxed);

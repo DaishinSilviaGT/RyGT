@@ -104,6 +104,14 @@ class PipelineLayout;
 namespace Vulkan {
 class OneOffObserver;
 
+#ifdef SHADGT_DIAGNOSTICS
+// DIAG-208 (SHADGT_DIAG_SEQ): checked by SeqTraced before the range is read (PERF-SGT-368).
+inline constinit Common::DiagSwitch g_seq_trace{[] {
+    const char* env = Common::DiagEnv("SHADGT_DIAG_SEQ");
+    return env && *env;
+}};
+#endif
+
 template <class Buffer> class AsyncMirrorBuffer;
 
 class Rasterizer;
@@ -1459,7 +1467,18 @@ private:
     void WatchBind(const Native::ImageEntry& entry, const AmdGpu::Image& tsharp, bool storage,
                    bool memo, u64 program);
     /// DIAG-208 (diagnosis): whether the work on this picture is logged in this frame.
-    bool SeqTraced(const Native::ImageEntry* entry) const;
+    /// PERF-SGT-368: while SHADGT_DIAG_SEQ is unset, a load and a branch where it is asked (a
+    /// call and a thread-safe static before: 0.7 % of the recorder thread in a GT7 replay, asked
+    /// for each colour target of each draw).
+    bool SeqTraced(const Native::ImageEntry* entry) const {
+#ifdef SHADGT_DIAGNOSTICS
+        return g_seq_trace.On() && SeqTracedIn(entry);
+#else
+        return false; // SeqTracedIn's range is empty: Common::DiagEnv reads no switch in Release
+#endif
+    }
+    /// DIAG-208: the picture is in SHADGT_DIAG_SEQ's range, in a logged frame.
+    bool SeqTracedIn(const Native::ImageEntry* entry) const;
     void SeqBind(const Native::ImageEntry& entry, const AmdGpu::Image& tsharp, bool storage,
                  u64 program);
     struct Probe {

@@ -71,7 +71,7 @@ const GraphicsPipeline* PipelineCache::GetGraphicsPipeline(const DrawIndirectPar
     // draws after it are read and their shaders queued too, and the key is made again, waiting
     // for the workers' results (the slowest one, not their sum).
 #ifdef SHADGT_DIAGNOSTICS
-    const auto lookup_start = std::chrono::steady_clock::now(); // FIX-SGT-094 (NoteNullDraw)
+    const u64 lookup_start = Common::PhaseTimer::ReadTsc(); // FIX-SGT-094 (NoteNullDraw)
 #endif
     defer_misses = AsyncTranslation();
     deferred_miss = false;

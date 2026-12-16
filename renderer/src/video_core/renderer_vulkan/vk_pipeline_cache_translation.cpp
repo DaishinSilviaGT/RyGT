@@ -169,11 +169,11 @@ bool PipelineCache::WalkerTranslationAllowed(u64 pgm_hash, HwStage hw_stage) {
         std::string null_draws;
 #ifdef SHADGT_DIAGNOSTICS
         auto& n = g_null_draws;
+        const double lookup_ms = n.LookupMs(now);
         null_draws = fmt::format(
             "; {} draws found no pipeline in {:.1f} s, their lookups {:.1f} ms in all ({:.1f} us each)",
-            n.count, std::chrono::duration<double>(now - n.since).count(),
-            std::chrono::duration<double, std::milli>(n.time).count(),
-            n.count ? std::chrono::duration<double, std::micro>(n.time).count() / double(n.count) : 0.0);
+            n.count, std::chrono::duration<double>(now - n.since).count(), lookup_ms,
+            n.count ? lookup_ms * 1000.0 / double(n.count) : 0.0);
         n = {};
 #endif
         LOG_WARNING(Render_Vulkan,

@@ -93,7 +93,7 @@ void NativeRenderer::WatchBind(const Native::ImageEntry& entry, const AmdGpu::Im
 #endif
 }
 
-bool NativeRenderer::SeqTraced(const Native::ImageEntry* entry) const {
+bool NativeRenderer::SeqTracedIn(const Native::ImageEntry* entry) const {
     // DIAG-208 (diagnosis, SHADGT_DIAG_SEQ=<hex lo>-<hex hi>[,<every>[,<count>]]): in <count>
     // frames of every <every> (4 of 600 if not given), each bind, draw, dispatch, rewrite and
     // copy-in of the pictures starting in that range, with the mips and layers it covers.

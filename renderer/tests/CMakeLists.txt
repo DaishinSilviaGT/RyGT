@@ -1155,3 +1155,10 @@ target_include_directories(shadgt_poll_stride_test PRIVATE ${CMAKE_SOURCE_DIR})
 target_compile_features(shadgt_poll_stride_test PRIVATE cxx_std_20)
 target_link_libraries(shadgt_poll_stride_test PRIVATE GTest::gtest_main)
 gtest_discover_tests(shadgt_poll_stride_test)
+
+# PERF-SGT-367: a diagnostic switch is read at its first check, then checked with a load.
+add_executable(shadgt_diag_switch_test diag_switch_test.cpp)
+target_include_directories(shadgt_diag_switch_test PRIVATE ${CMAKE_SOURCE_DIR}/src)
+target_compile_features(shadgt_diag_switch_test PRIVATE cxx_std_20)
+target_link_libraries(shadgt_diag_switch_test PRIVATE GTest::gtest_main)
+gtest_discover_tests(shadgt_diag_switch_test)

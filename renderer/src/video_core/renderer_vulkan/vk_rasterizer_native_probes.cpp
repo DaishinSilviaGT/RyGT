@@ -634,9 +634,9 @@ std::vector<StaleFlat> g_stale_flats;
 
 void NativeRenderer::NoteStaleFlats(const Shader::Info& stage) {
     // DIAG-237 (diagnosis, SHADGT_DIAG_STALE_FLATS=1): at the end of the frame, whether guest memory
-    // still holds what hull shaders' flattened constants were copied from when recorded.
-    static const bool on = Common::DiagEnv("SHADGT_DIAG_STALE_FLATS") != nullptr;
-    if (!on || stage.sw_stage != Shader::SwStage::TessellationControl || g_stale_flats.size() >= 64) {
+    // still holds what hull shaders' flattened constants were copied from when recorded. Called
+    // only while the switch is on (g_note_stale_flats, diagnostics builds).
+    if (stage.sw_stage != Shader::SwStage::TessellationControl || g_stale_flats.size() >= 64) {
         return;
     }
     const auto& src = stage.flattened_ud_src;

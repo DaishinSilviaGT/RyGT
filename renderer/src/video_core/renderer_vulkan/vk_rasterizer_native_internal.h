@@ -213,16 +213,41 @@ namespace Vulkan {
 
 
 #ifdef SHADGT_DIAGNOSTICS
+// DIAG-237 (SHADGT_DIAG_STALE_FLATS): checked where each flattened constant buffer is bound,
+// before NoteStaleFlats is called (PERF-SGT-367: the call cost 0.6 % of the recorder thread in a
+// GT7 replay with the switch unset).
+inline constinit Common::DiagSwitch g_note_stale_flats{[] {
+    return Common::DiagEnv("SHADGT_DIAG_STALE_FLATS") != nullptr;
+}};
+
 // PERF-SGT-257 (diagnostics builds only): binds of slots translated without the direct path that
 // the page table would have read in place, by how they were bound: 0 one imported view, 1 a span
 // alias, 2 neither (left to GuestBuffer, which may copy). A line every 10 s while any happen.
 inline void NoteNoDirectBind(Shader::SwStage stage, u32 how, u64 size) {
     static std::atomic<u64> counts[3]{}, bytes[3]{}, fragment{}, vertex_copied{};
     static std::atomic<s64> last_ms{};
-    counts[how].fetch_add(1, std::memory_order_relaxed);
-    bytes[how].fetch_add(size, std::memory_order_relaxed);
-    fragment.fetch_add(stage == Shader::SwStage::Fragment, std::memory_order_relaxed);
-    vertex_copied.fetch_add(stage == Shader::SwStage::Vertex && how == 2, std::memory_order_relaxed);
+    // PERF-SGT-369: counted on the thread, and added to the shared counts with the stride's poll:
+    // four locked adds a note were 0.5 % of the recorder thread in a GT7 replay. A thread's last
+    // notes (fewer than the stride) reach the line after the next.
+    struct Local {
+        u64 counts[3]{}, bytes[3]{}, fragment{}, vertex_copied{};
+    };
+    static thread_local Local local;
+    ++local.counts[how];
+    local.bytes[how] += size;
+    local.fragment += stage == Shader::SwStage::Fragment;
+    local.vertex_copied += stage == Shader::SwStage::Vertex && how == 2;
+    // PERF-SGT-366: one note in a stride looks at the clock for the 10 s line (PERF-SGT-337).
+    static thread_local Native::PollStride poll{Native::DefaultClockPollDraws};
+    if (!poll.Due()) {
+        return;
+    }
+    for (u32 i = 0; i < 3; ++i) {
+        counts[i].fetch_add(std::exchange(local.counts[i], 0), std::memory_order_relaxed);
+        bytes[i].fetch_add(std::exchange(local.bytes[i], 0), std::memory_order_relaxed);
+    }
+    fragment.fetch_add(std::exchange(local.fragment, 0), std::memory_order_relaxed);
+    vertex_copied.fetch_add(std::exchange(local.vertex_copied, 0), std::memory_order_relaxed);
     const s64 now = std::chrono::duration_cast<std::chrono::milliseconds>(
                         std::chrono::steady_clock::now().time_since_epoch())
                         .count();
