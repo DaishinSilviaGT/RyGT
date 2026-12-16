@@ -1985,7 +1985,12 @@ void InstallGt7ShapePump(u8* base) {
                  reinterpret_cast<void*>(&Gt7ShapePumpHook), "PERF-GT7-260 (shape loaders' pump)");
 }
 
+std::atomic<bool> g_gt7_race_session_entered{false}; // FIX-GT7-274
+
 void NoteGt7Race(bool race, const char* why) {
+    if (!race) {
+        g_gt7_race_session_entered.store(false, std::memory_order_release);
+    }
     if (g_in_race.exchange(race) == race) {
         return;
     }
@@ -2042,6 +2047,9 @@ void PS4_SYSV_ABI Gt7OrgRaceHook(void* self) {
         const bool running = open && (t.requested != 0 || t.started != 0) && t.type != 3 && !paused;
         NoteRaceTrace("GT7", t, running);
         NoteRaceRunning(running, "GT7");
+        if (open && (t.phase != 3 || t.ready != 0)) {
+            g_gt7_race_session_entered.store(true, std::memory_order_release); // FIX-GT7-274
+        }
         NoteGt7RenderWait(open && t.phase == 0 && t.ready == 0); // PERF-GT7-260
     }
     g_gt7_org_race(self);
@@ -5122,6 +5130,16 @@ bool TrackRequested() {
     }
     if (!Vulkan::RytyGtsInRace()) {
         return WideMenusOn();
+    }
+    // FIX-GT7-274: org_race's gate opens while the Race Difficulty Selection menu is still
+    // fading out (~3 s before GT7 opens a track session). Switching to the reduced track
+    // layout before a session starts clears RytyGt7NativeDlssMenu() mid-menu, allowing
+    // scale_guest_display to zoom the still-visible menu until it fades to black.
+    // Hold the menu layout until a session opens (phase != 3 or scene ready), latched
+    // until org_race's gate closes so pre-race -> race and Retry stay on the track layout.
+    if (!WideMenusOn() && Vulkan::RytyRaceStartSignal() &&
+        !g_gt7_race_session_entered.load(std::memory_order_acquire)) {
+        return false;
     }
     if (!dlss_layout && !native_dlaa && InterfaceLayoutOn() && Vulkan::RytyRaceStartSignal()) {
         if (!Vulkan::RytyRaceRunning()) {
