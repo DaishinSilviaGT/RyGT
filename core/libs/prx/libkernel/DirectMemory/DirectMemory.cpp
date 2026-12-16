@@ -1087,7 +1087,11 @@ long long SteadyNs() {
 void CarryOutPending(PendingUnmap& entry) {
     {
         // Adjacent pieces as one range (see DoMunmap).
-        std::lock_guard lock(g_directLock);
+        // PERF-RT-159: without g_directLock. The direct mappings went with the guest-visible unmap,
+        // libc's views and the arena have locks of their own, and a map or protection over a pending
+        // range waits on g_unmapWork (FlushPendingUnmaps). Held for the whole entry, it stopped GT7's
+        // streaming maps (DoMapDirectRun takes it twice per run) up to 9 ms at a time: 39 ms of a
+        // 153 ms race stutter.
         std::uintptr_t begin = 0;
         std::uintptr_t end = 0;
         for (const auto& [piece, bytes] : entry.pieces) {
