@@ -1,5 +1,6 @@
 #include "common/game_title.h"
 #include "ryty_gpu/ryty_camera.h"
+#include "ryty_gpu/ryty_scene_camera.h"
 #include "ryty_gpu/ryty_camera_validation.h"
 #include "ryty_gpu/ryty_taller_view.h"
 #include <windows.h>
@@ -525,6 +526,14 @@ bool InstallCameraHooks(Validation::Inspect inspect = Validation::InspectImage, 
     return InstallPatches(Validation::GtSport, patches, inspect, report);
 }
 #include "ryty_gpu/ryty_camera_gt7.inc"
+}
+// FIX-GT7-273: reject stale driving camera samples older than 100 ms.
+SceneCamera ReadDrivingView() {
+    std::lock_guard lock(Gt7::view_mutex);
+    const auto now = Milliseconds();
+    if (Gt7::sample_time == 0 || now < Gt7::sample_time || now - Gt7::sample_time > 100)
+        return {};
+    return Gt7::latest;
 }
 Store& Presets() {
     static Store store(GamePath().parent_path() / L"user" / L"camera_presets.json",
