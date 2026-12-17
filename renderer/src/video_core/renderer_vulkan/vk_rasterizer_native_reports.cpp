@@ -113,8 +113,9 @@ void NativeRenderer::VerifyMirrors() {
         }
     }
     if (changed != 0) {
+        ++buffer_hard_generation; // PERF-GT7-047 // FEAT-SGT-079 (free45): the hard generation first
+        std::atomic_thread_fence(std::memory_order_release);
         ++buffer_generation; // OPT-003: memos see the dirty pages
-        ++buffer_hard_generation; // PERF-GT7-047
     }
 #endif
 }

@@ -752,6 +752,7 @@ void PipelineCache::AdoptPrewarmed() {
             continue;
         }
         it.value() = std::move(build->pipeline);
+        ++graphics_epoch; // FEAT-SGT-079 (free44)
         pipeline_last_use[it->second.get()] = now;
         prewarm_unclaimed.insert_or_assign(build->key, PrewarmUnclaimed{build->sdata, prewarm_adopted++});
         prewarm_settle_dirty = true;

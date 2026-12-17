@@ -717,7 +717,7 @@ bool NativeRenderer::QueueCommit(CommitKind kind, void* target, VAddr address, u
     }
     if (!c.armed) {
         c.armed = true;
-        c.buffer_generation = buffer_generation;
+        c.buffer_generation = buffer_generation + UnmarkedReleases(); // FEAT-SGT-079 (free47)
         c.hard_generation = buffer_hard_generation;
         c.registry_generation = registry->Generation();
         c.unmap_generation = unmap_generation.load(std::memory_order_relaxed);
@@ -757,7 +757,7 @@ void NativeRenderer::BindStagesCommitted(std::span<const Shader::Info* const> st
     // The check: nothing was made or dropped since the first queued op (the pointers queued are
     // live and the work's order against what was made is today's).
     const auto changed = [&] {
-        return c.buffer_generation != buffer_generation ||
+        return c.buffer_generation != buffer_generation + UnmarkedReleases() || // free47
                c.hard_generation != buffer_hard_generation ||
                c.registry_generation != registry->Generation() ||
                c.unmap_generation != unmap_generation.load(std::memory_order_relaxed);

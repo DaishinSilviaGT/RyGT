@@ -45,6 +45,10 @@ void PipelineCache::ReleaseCompletedPipelineOwners(std::vector<std::shared_ptr<c
 }
 std::shared_ptr<const void> PipelineCache::KeepAlive(const GraphicsPipeline* pipeline) const {
     if (!pipeline) return {};
+    // FEAT-SGT-079 (free44): the selection memo's pipeline, held with its owner (no second find).
+    if (t_select_memo && t_memo.pipeline.get() == pipeline && t_memo.epoch == graphics_epoch) {
+        return t_memo.pipeline;
+    }
     const auto it = graphics_pipelines.find(pipeline->GetGraphicsKey());
     ASSERT(it != graphics_pipelines.end() && it->second.get() == pipeline);
     return it->second;
@@ -213,6 +217,7 @@ void PipelineCache::TrimUnusedPipelines() {
             }
             retired.emplace_back(std::move(it.value()));
             cache.erase(it);
+            ++graphics_epoch; // FEAT-SGT-079 (free44): either map (compute's too: harmless)
         }
     };
     if (under_pressure) {
@@ -446,6 +451,7 @@ void PipelineCache::RetireUnclaimedPrewarm(std::vector<std::shared_ptr<const voi
         pipeline_last_use.erase(it->second.get());
         retired.emplace_back(std::move(it.value()));
         graphics_pipelines.erase(it);
+        ++graphics_epoch; // FEAT-SGT-079 (free44)
         prewarm_unclaimed.erase(key);
         NoteReleased(key); // FIX-GTS-498
         ++taken;

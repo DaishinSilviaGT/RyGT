@@ -439,6 +439,20 @@ private:
     u32 chunk_tag_size = 0;
     u64 chunk_tag_key = 0;   ///< command thread: the pass of the last job queued
     u32 chunk_tag_index = 0; ///< command thread: that job's place in its pass
+    /// FEAT-SGT-079 (free41, SHADGT_RECORDER_B_EVEN=1 or 2, with _TAG=2 or 3; 0 or unset: today's alternation):
+    /// each chunk of a pass goes to the owner with the least cost dealt this frame (1: from the pass's second
+    /// chunk, the first stays the first owner's as today; 2: from its first). A pass's first draw and every
+    /// other job stay the first owner's and are charged to it. Cost: fixed class weights (hundredths of a
+    /// draw on the first owner), SHADGT_RECORDER_B_EVEN_WEIGHTS=draw first owner,draw other owner,dispatch,other
+    /// job (default 100,115,130,35). Command thread only.
+    static constexpr u32 EvenOwners = 2; ///< owners dealt to (the tag carries one owner bit today)
+    u32 even_deal = 0;
+    std::array<u32, 4> even_weights{100, 115, 130, 35};
+    std::array<u64, EvenOwners> even_account{};
+    u64 even_frame = ~u64{0};
+    u64 even_frames = 0; ///< flips queued (the GC thread's own count)
+    u64 even_pushed = 0; ///< jobs queued at the last draw/dispatch (the ones between are other jobs)
+    u32 even_owner = 0;  ///< the current chunk's owner
     /// FEAT-SGT-079 (SHADGT_RECORDER_B_NUMBERS=1, count only): the command thread notes each draw
     /// job's tag under the number it queues the job with; the recorder looks its own count of
     /// the jobs up there. They agree when the recorder's count is the command thread's number.

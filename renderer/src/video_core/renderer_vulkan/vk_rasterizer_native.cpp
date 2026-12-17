@@ -150,7 +150,7 @@ u64 NativeRenderer::ReuseGeneration() const {
     // FIX-GTS-503: a dropped sampler's handle may come back for another sampler (no caller in
     // the merged renderer; the binding commands' generation carries the same count).
     return registry->Generation() + unmap_generation.load(std::memory_order_relaxed) +
-           buffer_generation + SamplersDropped();
+           buffer_generation + UnmarkedReleases() + SamplersDropped(); // FEAT-SGT-079 (free47)
 }
 
 std::pair<vk::Buffer, u64> NativeRenderer::UploadBytes(u32 slot, const void* data, u32 size,

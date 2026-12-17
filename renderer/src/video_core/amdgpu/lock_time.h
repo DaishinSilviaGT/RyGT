@@ -459,6 +459,99 @@ extern "C" char __ImageBase; ///< the module's base (the linker's), to print it 
 inline std::atomic<std::uint64_t> g_frames{0};
 /// Set by the renderer: a handle for the calling thread the report can read CPU time with.
 inline std::atomic<std::uint64_t (*)()> g_thread_handle{nullptr};
+/// FEAT-SGT-079 (free41, SHADGT_RECORDER_B_LOCKTIME=1 only): the game-command (GC) thread's time, written by
+/// that thread alone (relaxed stores), read by the 10 s report: its own line. Ticks are Ticks(). The waits:
+/// [GcGame] for the game's submits (the loop's top), [GcDrain] for the recorders to run dry (SyncRecorder:
+/// waits, flips, faults), [GcFlip] for a flip's VO label, [GcPush + owner] for space in an owner's queue
+/// (Push). `making`: inside RecordDraw (a draw or dispatch job made and dealt; its push wait taken out).
+/// `starved[owner][k]`: a job pushed while that owner's recorder waited for work: the time since the GC
+/// thread's previous push to that owner, split by what filled it (k: decoding and making other jobs, a queue
+/// full, a drain, a flip, the game).
+enum GcWait : std::uint8_t { GcGame, GcDrain, GcFlip, GcPush, GcWaits = GcPush + 4 };
+inline constexpr std::uint32_t kGcOwners = 4; ///< owners the queues are counted for (today 2)
+struct alignas(64) GcTime {
+    std::array<std::atomic<std::uint64_t>, GcWaits> wait{};
+    std::atomic<std::uint64_t> making{0}, makes{0}, jobs{0}, handle{0};
+    std::atomic<std::uint64_t> selecting{0}, selects{0}; ///< free42: of making, the pipeline selections ahead
+    /// free42: the game's threads in the GNM driver's WaitGpuIdle (the next submit after a SubmitDone that found
+    /// the recorders not done: held until the GpuIdle job, behind the whole frame, has run). Written under the
+    /// driver's submit lock.
+    std::atomic<std::uint64_t> game_blocked{0}, game_blocks{0}, game_idle_calls{0};
+    std::array<std::array<std::atomic<std::uint64_t>, 5>, kGcOwners> starved{};
+    std::array<std::atomic<std::uint64_t>, kGcOwners> starved_jobs{};
+    std::array<std::atomic<std::uint64_t>, kGcOwners> starved_other{}; ///< jobs pushed to other owners in those gaps
+    /// free44 (SHADGT_GC_SELECT_MEMO=1): selections whose key was the memo's (hits) and those that went
+    /// through the map (misses).
+    std::atomic<std::uint64_t> memo_hits{0}, memo_misses{0};
+};
+inline GcTime g_gc{};
+/// FEAT-SGT-079 (free44, timed only): a recorder's turn waits by the kind of the job it waited for (the
+/// command thread's job books: 0 unknown, 1 and 2 draws, 3 a dispatch, 4 a label write, 5 a copy, 6 another
+/// record, 7 a safe record, 8 a command from another thread), per recorder slot (0 the first owner).
+inline constexpr std::uint32_t kTurnKinds = 9;
+struct alignas(64) TurnByKind {
+    std::array<std::atomic<std::uint64_t>, kTurnKinds> ticks{}, waits{};
+};
+inline std::array<TurnByKind, 2> g_turn_kind{}; ///< free45: a recorder's own lines
+inline thread_local bool t_gc_thread = false; ///< set by the GC thread on itself (timed only)
+inline void GcAdd(std::atomic<std::uint64_t>& c, std::uint64_t v) { // single writer: no locked add
+    c.store(c.load(std::memory_order_relaxed) + v, std::memory_order_relaxed);
+}
+/// Times a GC-thread wait (nothing when not timed or not the GC thread).
+class GcWaitScope {
+public:
+    explicit GcWaitScope(std::uint32_t which) {
+        if (!t_gc_thread) return;
+        at = which;
+        from = Ticks();
+    }
+    ~GcWaitScope() {
+        if (from) GcAdd(g_gc.wait[at], Ticks() - from);
+    }
+    GcWaitScope(const GcWaitScope&) = delete;
+    GcWaitScope& operator=(const GcWaitScope&) = delete;
+
+private:
+    std::uint64_t from = 0;
+    std::uint32_t at = 0;
+};
+inline std::uint64_t GcWaitSum() {
+    std::uint64_t sum = 0;
+    for (const auto& c : g_gc.wait) sum += c.load(std::memory_order_relaxed);
+    return sum;
+}
+/// A job pushed to `owner`'s queue (GC thread, timed only; called before any wait for space): counted, and
+/// when that owner's recorder was looking for work (its spin or sleep), the time since the GC thread's previous
+/// push to THAT owner is split into starved (and the jobs pushed to other owners meanwhile are counted).
+inline void GcNotePush(std::uint32_t owner, bool recorder_idle) {
+    if (owner >= kGcOwners) return;
+    static thread_local std::array<std::uint64_t, kGcOwners> last{};
+    static thread_local std::array<std::uint64_t, kGcOwners> pushes_seen{};
+    static thread_local std::array<std::array<std::uint64_t, GcWaits>, kGcOwners> seen{};
+    static thread_local std::uint64_t pushes = 0;
+    const std::uint64_t now = Ticks();
+    std::array<std::uint64_t, GcWaits> cur{};
+    for (std::uint32_t k = 0; k < GcWaits; ++k) cur[k] = g_gc.wait[k].load(std::memory_order_relaxed);
+    GcAdd(g_gc.jobs, 1);
+    ++pushes;
+    if (recorder_idle && last[owner] != 0) {
+        const auto& was = seen[owner];
+        std::array<std::uint64_t, 5> part{};
+        for (std::uint32_t q = 0; q < 4; ++q) part[1] += cur[GcPush + q] - was[GcPush + q];
+        part[2] = cur[GcDrain] - was[GcDrain];
+        part[3] = cur[GcFlip] - was[GcFlip];
+        part[4] = cur[GcGame] - was[GcGame];
+        const std::uint64_t gap = now - last[owner];
+        const std::uint64_t waited = part[1] + part[2] + part[3] + part[4];
+        part[0] = gap > waited ? gap - waited : 0;
+        for (std::uint32_t k = 0; k < 5; ++k) GcAdd(g_gc.starved[owner][k], part[k]);
+        GcAdd(g_gc.starved_jobs[owner], 1);
+        GcAdd(g_gc.starved_other[owner], pushes - 1 - pushes_seen[owner]);
+    }
+    seen[owner] = cur;
+    last[owner] = now;
+    pushes_seen[owner] = pushes;
+}
 
 struct ThreadState {
     Slot* slot = nullptr;

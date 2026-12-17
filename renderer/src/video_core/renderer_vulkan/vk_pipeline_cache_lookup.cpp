@@ -294,7 +294,40 @@ Shader::Info& PipelineCache::MatchInfo(const Shader::Info& cached) {
     return *copy.info;
 }
 
+thread_local PipelineCache::SelectMemo PipelineCache::t_memo{}; // FEAT-SGT-079 (free44)
+
 const GraphicsPipeline* PipelineCache::PipelineForCurrentKey(const DrawIndirectParams params) {
+    // FEAT-SGT-079 (free44, SHADGT_GC_SELECT_MEMO=1): the selection's last key. Only on the selecting
+    // thread, for its own registers, and not while an adopted pipeline waits for its first draw (that
+    // draw stores it again, below).
+    if (!t_select_memo || regs_override || t_lookup_only || !prewarm_unclaimed.empty()) {
+        return PipelineForKeyFull(params);
+    }
+    auto& memo = t_memo;
+    if (memo.pipeline && memo.epoch == graphics_epoch && memo.key == S().graphics_key) {
+        if (memo.stamped != retention_now) { // the retention's clock moved: this use is written down
+            pipeline_last_use[memo.pipeline.get()] = retention_now;
+            memo.stamped = retention_now;
+        }
+        if (Native::LockTime::t_gc_thread) Native::LockTime::GcAdd(Native::LockTime::g_gc.memo_hits, 1);
+        return memo.pipeline.get();
+    }
+    if (Native::LockTime::t_gc_thread) Native::LockTime::GcAdd(Native::LockTime::g_gc.memo_misses, 1);
+    const GraphicsPipeline* pipeline = PipelineForKeyFull(params);
+    memo.pipeline.reset();
+    if (pipeline) {
+        if (const auto it = graphics_pipelines.find(S().graphics_key);
+            it != graphics_pipelines.end() && it->second.get() == pipeline) {
+            memo.key = S().graphics_key;
+            memo.pipeline = it->second;
+            memo.epoch = graphics_epoch;
+            memo.stamped = retention_now;
+        }
+    }
+    return pipeline;
+}
+
+const GraphicsPipeline* PipelineCache::PipelineForKeyFull(const DrawIndirectParams params) {
 #ifndef NDEBUG
     if (!regs_override) if (auto* trace = KeyTrace()) trace->Actual(S().graphics_key);
 #endif
@@ -471,6 +504,7 @@ const GraphicsPipeline* PipelineCache::PipelineForCurrentKey(const DrawIndirectP
                 stored->pipeline->SetStageInfos(S().infos);
                 sdata = stored->sdata;
                 it.value() = std::move(stored->pipeline);
+                ++graphics_epoch; // FEAT-SGT-079 (free44)
 #ifndef NDEBUG
                 ++(stored->async ? async_stats.installed : prewarm_stats.hits);
 #endif
@@ -487,6 +521,7 @@ const GraphicsPipeline* PipelineCache::PipelineForCurrentKey(const DrawIndirectP
                 !MenusWait()) {
                 // PERF-076: still building; this draw is skipped, the next ones look again.
                 graphics_pipelines.erase(it);
+                ++graphics_epoch; // FEAT-SGT-079 (free44)
 #ifndef NDEBUG
                 ++async_stats.skipped_draws;
 #endif
@@ -566,6 +601,7 @@ const GraphicsPipeline* PipelineCache::PipelineForCurrentKey(const DrawIndirectP
             build->async = true;
             pending_builds[S().graphics_key] = build;
             graphics_pipelines.erase(it);
+            ++graphics_epoch; // FEAT-SGT-079 (free44)
 #ifndef NDEBUG
             ++async_stats.deferred;
 #endif
@@ -605,6 +641,7 @@ const GraphicsPipeline* PipelineCache::PipelineForCurrentKey(const DrawIndirectP
                 // install the result or rehash the maps. Recompute the key on return.
                 pending_builds[S().graphics_key] = build;
                 graphics_pipelines.erase(it);
+                ++graphics_epoch; // FEAT-SGT-079 (free44)
                 auto* lock = std::exchange(t_required_lookup_lock, nullptr);
                 ++build->required_waiters;
                 SCOPE_EXIT { --build->required_waiters; };
@@ -682,6 +719,7 @@ const GraphicsPipeline* PipelineCache::PipelineForCurrentKey(const DrawIndirectP
             build->pipeline->SetStageInfos(S().infos);
             sdata = build->sdata;
             it.value() = std::move(build->pipeline);
+            ++graphics_epoch; // FEAT-SGT-079 (free44)
         }
 
         if (!S().key_uses_legacy) { // D10: old translations are not in this store

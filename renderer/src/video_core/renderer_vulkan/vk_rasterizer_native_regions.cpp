@@ -369,8 +369,9 @@ NativeRenderer::Region* NativeRenderer::MakeRegion(VAddr address, u64 size, bool
     olds.reserve(merged.size() + kept.size());
     for (auto& old : merged) olds.push_back(&old);
     for (auto& node : kept) olds.push_back(&node.mapped()); // FEAT-SGT-079 (S12)
-    ++buffer_generation; // OPT-003: regions are taken in or made
     buffer_log.Note(begin, end); // OPT-010
+    std::atomic_thread_fence(std::memory_order_release); // FEAT-SGT-079 (free45): the log before the generation
+    ++buffer_generation; // OPT-003: regions are taken in or made
     // DIAG-SGT-013: a region that covers part of a listed in-place range, and what asked for it.
     static std::atomic<u32> listed_regions_logged{0};
     if (listed_regions_logged.load(std::memory_order_relaxed) < 24 &&
@@ -783,8 +784,9 @@ void NativeRenderer::SortRegionWrites() {
                         MapRangeCleared(MapMirrorDirty, dropped.begin, dropped.end);
                     }
                     NATIVE_DIAGNOSTIC(++stats.mirrors_dropped);
-                    ++buffer_generation; // OPT-003
                     buffer_log.Note(dropped.begin, dropped.end, true); // OPT-010
+                    std::atomic_thread_fence(std::memory_order_release); // FEAT-SGT-079 (free45): the log before the generation
+                    ++buffer_generation; // OPT-003
                     retired_watch_ranges.emplace_back(dropped.begin, dropped.end);
                     std::unique_lock map_lock{buffer_map_mutex};
                     NoteOwnedMapChange(); // PERF-GT7-133
@@ -2025,8 +2027,9 @@ void NativeRenderer::MakePendingMirrors() {
                     ChunkGateChange(it->second.begin, it->second.end); // FEAT-SGT-079
                     if (map_count) map_made.push_back({MapMirrorEvicted, it->second.begin, it->second.end, false});
                     NATIVE_DIAGNOSTIC(++stats.mirrors_evicted);
-                    ++buffer_generation;
                     buffer_log.Note(it->second.begin, it->second.end, true);
+                    std::atomic_thread_fence(std::memory_order_release); // FEAT-SGT-079 (free45): the log before the generation
+                    ++buffer_generation;
                     retired_watch_ranges.emplace_back(it->second.begin, it->second.end);
                     NoteOwnedMapChange(); // PERF-GT7-133
                     it = MirrorErase(it); // FEAT-SGT-079 (KEEPS): kept
@@ -2120,6 +2123,9 @@ void NativeRenderer::MakePendingMirrors() {
         if(observation==MirrorWorker::Observation::Reused)NATIVE_DIAGNOSTIC(++stats.mirror_cross_address_reuses);
         if(mirror_diag)NoteMirrorDiagnostic(MirrorPromotionSuccess,~u64{0},~u64{0},begin,end,unmap_generation.load());
         promotion_trace.Next(3);
+        // FEAT-SGT-079 (free45): noted here, before the generation (it was noted after the mirrors below went).
+        buffer_log.Note(begin, end, true); // OPT-010 (PERF-GTS-405: with the mirrors it took in)
+        std::atomic_thread_fence(std::memory_order_release); // FEAT-SGT-079 (free45): the log before the generation
         ++buffer_generation; // Only actual map changes invalidate prepared draws.
         ChunkGateChange(begin, end); // FEAT-SGT-079: a mirror takes over the range
         {
@@ -2132,7 +2138,6 @@ void NativeRenderer::MakePendingMirrors() {
             }
             RebuildMirrorIndex(); // PERF-SGT-046
         }
-        buffer_log.Note(begin, end, true); // OPT-010 (PERF-GTS-405: with the mirrors it took in)
         // Copy commands were recorded under the source-view guard above;
         // allocation and bounded import warming happened on the worker.
         // CPU writes to it from now on are copied in before its next use.
@@ -2197,8 +2202,9 @@ void NativeRenderer::DropMirrors(VAddr address, u64 size, u32 diagnostic_reason)
             NoteMapChange(MapMirrorDropped, it->second.begin, it->second.end);
             MapRangeCleared(MapMirrorDirty, it->second.begin, it->second.end);
         }
-        ++buffer_generation; // OPT-003
         buffer_log.Note(it->second.begin, it->second.end, true); // OPT-010
+        std::atomic_thread_fence(std::memory_order_release); // FEAT-SGT-079 (free45): the log before the generation
+        ++buffer_generation; // OPT-003
         retired_watch_ranges.emplace_back(it->second.begin, it->second.end);
         std::unique_lock map_lock{buffer_map_mutex};
         NoteOwnedMapChange(); // PERF-GT7-133

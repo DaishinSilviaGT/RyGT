@@ -1633,13 +1633,20 @@ void NativeRenderer::HandlesCheckStart(NativeRenderer* renderer) {
     const bool bumps = bumps_env && *bumps_env ? bumps_env[0] == '1' : level == 2 || level == 3;
     if (bumps) {
         g_handles_owner.store(renderer, std::memory_order_release);
-        Native::DeadHandles::g_release.store(+[] {
+        Native::DeadHandles::g_release.store(+[](std::uint64_t handle) {
             NativeRenderer* const r = g_handles_owner.load(std::memory_order_acquire);
             if (!r) return;
             // The count, then the hard generation, then the generation: a reader between the two
             // bumps sees the generation unmoved, or (after both) a hard generation that stops a
             // revalidation; never a moved generation with the hard one as it was.
-            release_bumped.fetch_add(1, std::memory_order_acq_rel);
+            // free47: sequentially consistent, against GuestBuffer's mark (it marks, then reads this count).
+            release_bumped.fetch_add(1, std::memory_order_seq_cst);
+            // FEAT-SGT-079 (free47, SHADGT_RECORDER_B_MEMO_MARKED=1): a buffer no GuestBuffer memo answered with
+            // moves only the count every other memo over buffers adds (UnmarkedReleases).
+            if (MemoMarkedOn() && !TakeMemoMark(handle)) {
+                unmarked_releases.fetch_add(1, std::memory_order_acq_rel);
+                return;
+            }
             if (g_v1_generations.load(std::memory_order_relaxed)) {
                 V1GenBumpNoJob(r->buffer_hard_generation.value, 1);
                 V1GenBumpNoJob(r->buffer_generation.value, 0);
@@ -1651,6 +1658,11 @@ void NativeRenderer::HandlesCheckStart(NativeRenderer* renderer) {
         Native::DeadHandles::release_bumps.store(true, std::memory_order_release);
         LOG_WARNING(Render_Vulkan, "FEAT-SGT-079 free14: SHADGT_RECORDER_B_RELEASE_BUMPS on (level {}): a buffer "
                                    "released is a change with no job for every buffer memo", level);
+        if (MemoMarkedOn()) {
+            LOG_WARNING(Render_Vulkan, "FEAT-SGT-079 free47: SHADGT_RECORDER_B_MEMO_MARKED on: only buffers a GuestBuffer "
+                                       "memo answered with move the buffer generations when released; the others "
+                                       "move the other memos' count");
+        }
     }
     // FEAT-SGT-079 (free15, SHADGT_RECORDER_B_LOST_BOOK; on at a configured FREE of 2 or 3, =0 off):
     // the last submits' summaries, printed after a lost device (vk_lost_book.h).

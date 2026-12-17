@@ -139,8 +139,9 @@ void NativeRenderer::DropDuePerFrameRegions() {
         dropped += DropRegionsOver(from, to - from); // the region and the mirrors over it
     }
     s15_scan_drops = false;
+    ++buffer_hard_generation; // PERF-GT7-047 // FEAT-SGT-079 (free45): the hard generation first
+    std::atomic_thread_fence(std::memory_order_release);
     ++buffer_generation;      // OPT-003
-    ++buffer_hard_generation; // PERF-GT7-047
     LOG_WARNING(Render_Vulkan,
                 "FIX-GT7-122: {} regions in GT7's per-frame memory {:#x}-{:#x} dropped ({} with "
                 "the mirrors over them; one at {:#x}-{:#x}); {} times so far",
@@ -421,6 +422,10 @@ std::optional<std::pair<vk::Buffer, u64>> NativeRenderer::GuestBuffer(VAddr addr
     // generation read for the memo below is already past that release: not remembered then.
     const u64 releases_before = release_bumped.load(std::memory_order_acquire);
     const auto result = GuestBufferLookup(address, size, write, mirror, copy_small);
+    // FEAT-SGT-079 (free47, SHADGT_RECORDER_B_MEMO_MARKED=1): an answer that may be remembered is marked
+    // before the generations and the release count are read: a release of it either finds the mark and
+    // moves the generations, or counted itself before the count is read here (not remembered then).
+    if (result && Ctx().memo_kind != MemoKind::None) MarkMemoAnswer(u64(VkBuffer(result->first)));
     // The generations first, then the count (a release counts before it bumps them).
     const u64 generation_after = buffer_generation, hard_after = buffer_hard_generation;
     const bool released_meanwhile = release_bumped.load(std::memory_order_acquire) != releases_before;

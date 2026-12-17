@@ -227,6 +227,10 @@ void DrawPipe::Push(Work&& work, JobKind kind, Prepare&& prepare, Work&& order) 
     pushed_jobs.store(pushed, std::memory_order_release);
             NoteJobInfo(pushed, push_kind);
     ++stats.pushed;
+    if (Native::LockTime::t_gc_thread) [[unlikely]] { // FEAT-SGT-079 (free41): the GC thread's line
+        const bool to_b = split && push_kind == 2;
+        Native::LockTime::GcNotePush(to_b ? 1u : 0u, gc_idle[to_b ? 1 : 0].load(std::memory_order_relaxed));
+    }
     if (split && push_kind == 2) {
         // The second owner's job, into its own queue. The first owner's leave item goes first
         // when this job starts a run (after the wait for space: the run may have ended meanwhile).
@@ -234,6 +238,7 @@ void DrawPipe::Push(Work&& work, JobKind kind, Prepare&& prepare, Work&& order) 
             ++stats.push_waits;
             const auto from = std::chrono::steady_clock::now(); // FEAT-SGT-079 (free4)
             Native::LockTime::WhereScope where{Native::LockTime::AtPushWait, 1}; // FEAT-SGT-079 (free19)
+            Native::LockTime::GcWaitScope gc_wait{Native::LockTime::GcPush + 1}; // FEAT-SGT-079 (free41)
             done_cv.wait(lk, [this] { return queue_b.size() < max_pending; });
             push_wait_ns.fetch_add(u64(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - from).count()), std::memory_order_relaxed);
         }
@@ -258,6 +263,7 @@ void DrawPipe::Push(Work&& work, JobKind kind, Prepare&& prepare, Work&& order) 
         ++stats.push_waits;
         const auto from = std::chrono::steady_clock::now(); // FEAT-SGT-079 (free4)
         Native::LockTime::WhereScope where{Native::LockTime::AtPushWait, 0}; // FEAT-SGT-079 (free19)
+        Native::LockTime::GcWaitScope gc_wait{Native::LockTime::GcPush + 0}; // FEAT-SGT-079 (free41)
         done_cv.wait(lk, [this] { return queue.size() < max_pending; });
         push_wait_ns.fetch_add(u64(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - from).count()), std::memory_order_relaxed);
     }
@@ -438,6 +444,19 @@ DrawPipe::SplitStats DrawPipe::TakeSplitStats() {
 
 void DrawPipe::WaitTurn(u32 me, u64 number) {
     Native::LockTime::WaitScope turn_time{Native::LockTime::Turn}; // FEAT-SGT-079 (LOCKTIME)
+    // FEAT-SGT-079 (free44): the turn's time by the kind of job waited for (timed only).
+    struct KindTime {
+        u32 me;
+        u64 number;
+        u64 from = Native::LockTime::Timed() ? Native::LockTime::Ticks() : 0;
+        ~KindTime() {
+            if (!from || me > 1) return;
+            const u64 kind = std::min<u64>(JobInfoOf(number) & 0xff, Native::LockTime::kTurnKinds - 1);
+            auto& t = Native::LockTime::g_turn_kind[me];
+            t.ticks[kind].fetch_add(Native::LockTime::Ticks() - from, std::memory_order_relaxed);
+            t.waits[kind].fetch_add(1, std::memory_order_relaxed);
+        }
+    } kind_time{me, number};
     // FEAT-SGT-079 (SHADGT_RECORDER_B_QUEUE): in turn. The other owner has ended every run before
     // this item (its end or leave item was queued before this one), then its mark covers its
     // jobs before this one. Outside every lock: a short spin, then a wait on the counter.
@@ -560,6 +579,7 @@ void DrawPipe::RunSecond() {
                     lk.lock();
                     continue;
                 }
+                if (Native::LockTime::Timed()) gc_idle[1].store(true, std::memory_order_relaxed); // FEAT-SGT-079 (free41)
                 if (!spun && spin_us != 0) {
                     Native::LockTime::WaitScope idle_time{Native::LockTime::QueueWait}; // FEAT-SGT-079
                     spun = true;
@@ -592,6 +612,7 @@ void DrawPipe::RunSecond() {
             if (queue_b.size() >= max_pending) {
                 done_cv.notify_all(); // the command thread may wait for space
             }
+            if (Native::LockTime::Timed()) gc_idle[1].store(false, std::memory_order_relaxed); // FEAT-SGT-079 (free41)
             batch.swap(queue_b);
             numbers.swap(queue_b_numbers);
             has_work_b.store(false, std::memory_order_release);
@@ -1136,6 +1157,7 @@ void DrawPipe::Run(std::stop_token stop) {
                 const char* env = std::getenv("SHADGT_RECORDER_SPIN_US");
                 return env && *env ? std::strtoull(env, nullptr, 10) : u64{100};
             }();
+            if (queue.empty() && Native::LockTime::Timed()) gc_idle[0].store(true, std::memory_order_relaxed); // FEAT-SGT-079 (free41)
             if (queue.empty() && spin_us != 0 && !stop.stop_requested()) {
                 Native::LockTime::WaitScope idle_time{Native::LockTime::QueueWait}; // FEAT-SGT-079
                 lk.unlock();
@@ -1182,6 +1204,7 @@ void DrawPipe::Run(std::stop_token stop) {
                 return; // Stopped with nothing left to do.
             }
             // Take what is queued now; new work keeps queueing behind it meanwhile.
+            if (Native::LockTime::Timed()) gc_idle[0].store(false, std::memory_order_relaxed); // FEAT-SGT-079 (free41)
             batch.swap(queue);
             batch_numbers.swap(queue_numbers); // FEAT-SGT-079 (empty unless the second queue is on)
             has_work.store(false, std::memory_order_release); // PERF-GTS-382 (under the lock)

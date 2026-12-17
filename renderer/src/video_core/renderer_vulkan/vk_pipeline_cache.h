@@ -250,6 +250,21 @@ public:
     /// The pipeline of the key RefreshGraphicsKey made (built if needed).
     const GraphicsPipeline* PipelineForCurrentKey(const DrawIndirectParams params);
 
+    /// FEAT-SGT-079 (free44, SHADGT_GC_SELECT_MEMO=1; off by default): the game-command thread's
+    /// selection keeps the last key it found a pipeline for, with that pipeline's owner. A draw
+    /// whose key (built as before, stages and all) is the same takes it without the map's lookups
+    /// (the find, its last-use write, KeepAlive's second find). Good while graphics_epoch has not
+    /// moved: it moves at every erase from the map and every pipeline put in a slot.
+    static bool SelectMemoOn() {
+        static const bool on = [] {
+            const char* env = std::getenv("SHADGT_GC_SELECT_MEMO");
+            return env && env[0] == '1';
+        }();
+        return on;
+    }
+    /// free44: set by the selection ahead on its thread while it looks up (the memo is that thread's).
+    static inline thread_local bool t_select_memo = false;
+
     /// PERF-047: with pipelines selected on the command thread, both GPU threads look pipelines
     /// up; every GetGraphicsPipeline/GetComputePipeline call holds this lock, and so does any
     /// read of the infos below or copy of a cached info.
@@ -567,6 +582,18 @@ private:
     } race_report;
     void ReportRaceMissing(std::chrono::steady_clock::time_point now);
     tsl::robin_map<GraphicsPipelineKey, std::shared_ptr<GraphicsPipeline>> graphics_pipelines;
+    /// FEAT-SGT-079 (free44): moved at every erase from graphics_pipelines and every pipeline put in
+    /// a slot (under the exclusive lookup lock); the selection memo is good while it stands still.
+    u64 graphics_epoch = 0;
+    /// free44: the selection memo (its thread's own; t_select_memo).
+    struct SelectMemo {
+        GraphicsPipelineKey key{};
+        std::shared_ptr<GraphicsPipeline> pipeline;
+        u64 epoch = ~u64{0};
+        std::chrono::steady_clock::time_point stamped{};
+    };
+    static thread_local SelectMemo t_memo; // defined in vk_pipeline_cache_lookup.cpp
+    const GraphicsPipeline* PipelineForKeyFull(const DrawIndirectParams params);
     /// PERF-SGT-026: written for every draw's pipeline.
     tsl::robin_map<const Pipeline*, std::chrono::steady_clock::time_point, Common::PointerHash>
         pipeline_last_use;

@@ -3065,7 +3065,7 @@ private:
     } chunk_tag_check;
     bool retires_held = false;
     std::array<u64, 4> ChunkGateGenerations() const {
-        return {u64(buffer_generation), u64(buffer_hard_generation),
+        return {u64(buffer_generation) + UnmarkedReleases(), u64(buffer_hard_generation), // free47
                 unmap_generation.load(std::memory_order_acquire), registry->Generation()};
     }
     bool ChunkGateMine() {
@@ -4305,6 +4305,68 @@ private:
     enum DeadRefuse : u32 { RefuseMemo, RefusePrepared, RefuseBindMemo, RefuseSkipped, RefuseKinds };
     static inline std::array<std::atomic<u64>, RefuseKinds> dead_refused{};
     static inline std::atomic<u64> release_bumped{0};
+    /// FEAT-SGT-079 (free47, SHADGT_RECORDER_B_MEMO_MARKED=1, with free14's release bumps; off: every release
+    /// bumps as before): only a buffer some GuestBuffer memo answered with moves the buffer generations when
+    /// released. GuestBuffer marks its answer's handle (65536 hashed slots holding the handle) before it reads
+    /// the generations and the release count for the memo; the release takes the mark and bumps as before.
+    /// A release met no mark (none was set, or the release count's check stops the memo being kept) adds to
+    /// unmarked_releases instead, which every other memo over buffers (the bind and route memos, the binding
+    /// commands, the commit and chunk gates, TurnStop) adds to the buffer generation it reads. A slot two
+    /// handles met is crowded for the run: every release over it bumps.
+    static constexpr u64 MarkCrowded = ~u64{0};
+    static inline std::array<std::atomic<u64>, 65536> memo_marks{};
+    static inline std::atomic<u64> unmarked_releases{0};
+    /// free47 (LOCKTIME line, timed only): releases with a mark, without one, over a crowded slot; slots crowded.
+    static inline std::array<std::atomic<u64>, 4> memo_mark_counts{};
+public:
+    static void MemoMarkReport(double per, std::string_view level_tag); ///< free47: ReportLockTime's line
+    static bool MemoMarkedOn() {
+        static const bool on = [] {
+            const char* env = std::getenv("SHADGT_RECORDER_B_MEMO_MARKED");
+            return env && env[0] == '1';
+        }();
+        return on;
+    }
+    static std::atomic<u64>& MemoMarkSlot(u64 handle) {
+        return memo_marks[size_t((handle * 0x9E3779B97F4A7C15ull) >> 48)];
+    }
+private:
+    /// free47: GuestBuffer, before the generations and the release count it keeps a memo with.
+    static void MarkMemoAnswer(u64 handle) {
+        if (!MemoMarkedOn() || handle == 0) return;
+        auto& slot = MemoMarkSlot(handle);
+        u64 seen = slot.load(std::memory_order_seq_cst);
+        while (seen != handle && seen != MarkCrowded) {
+            const u64 want = seen == 0 ? handle : MarkCrowded;
+            if (slot.compare_exchange_weak(seen, want, std::memory_order_seq_cst)) {
+                if (want == MarkCrowded && Native::LockTime::Timed()) memo_mark_counts[3].fetch_add(1, std::memory_order_relaxed);
+                break;
+            }
+        }
+        // The mark before the release count read next (a release counts before it looks for the mark).
+        std::atomic_thread_fence(std::memory_order_seq_cst);
+    }
+    /// free47: the release hook, after the release count: whether the buffer generations move.
+    static bool TakeMemoMark(u64 handle) {
+        auto& slot = MemoMarkSlot(handle);
+        u64 seen = slot.load(std::memory_order_seq_cst);
+        const bool timed = Native::LockTime::Timed();
+        if (seen == MarkCrowded) {
+            if (timed) memo_mark_counts[2].fetch_add(1, std::memory_order_relaxed);
+            return true;
+        }
+        if (seen == handle) {
+            slot.compare_exchange_strong(seen, 0, std::memory_order_seq_cst); // a crowding meanwhile stays
+            if (timed) memo_mark_counts[0].fetch_add(1, std::memory_order_relaxed);
+            return true;
+        }
+        if (timed) memo_mark_counts[1].fetch_add(1, std::memory_order_relaxed);
+        return false;
+    }
+    /// free47: added to buffer_generation by every reader but GuestBuffer's memo (0 with the switch off).
+    static u64 UnmarkedReleases() {
+        return unmarked_releases.load(std::memory_order_acquire);
+    }
     static inline std::atomic<u64> v1_shown_apart{0}; ///< free14: rebuilds that left a later job's bumps out
     /// free14: whether a vertex stream or the index buffer is in the dead set (false untracked).
     static bool VerticesDead(const VertexIndexState& v) {

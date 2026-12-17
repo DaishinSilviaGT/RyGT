@@ -1539,7 +1539,7 @@ NativeRenderer::TurnStop::TurnStop(NativeRenderer& renderer, u32 site)
     me = StopIndex(); // free9
     n.stop_requests.fetch_add(1, std::memory_order_relaxed);
     n.stop_site_requests[site & 7].fetch_add(1, std::memory_order_relaxed);
-    seen_generation = n.buffer_generation;
+    seen_generation = n.buffer_generation + UnmarkedReleases(); // FEAT-SGT-079 (free47)
     seen_hard_generation = n.buffer_hard_generation;
     seen_unmap_generation = n.unmap_generation.load();
     const u32 mine = me + 1;
@@ -1631,7 +1631,7 @@ NativeRenderer::TurnStop::~TurnStop() {
 }
 
 bool NativeRenderer::TurnStop::Changed() const {
-    return disturbed && (u64(n.buffer_generation) != seen_generation ||
+    return disturbed && (u64(n.buffer_generation) + UnmarkedReleases() != seen_generation || // free47
                          u64(n.buffer_hard_generation) != seen_hard_generation ||
                          n.unmap_generation.load() != seen_unmap_generation);
 }
@@ -1691,7 +1691,28 @@ void NativeRenderer::RecorderBDeal(bool dispatch, const AmdGpu::Regs& regs) {
     RecordContext* want = &main_record_context;
     // Not with parallel recording (its lists are taken to be the command thread's ring's) nor
     // with snapshot leases (kept per context, released for the current one only).
-    if (RecorderBOn() && !ParallelRecordingRequested() && !SnapshotLease::Requested()) {
+    // FEAT-SGT-079 (free45, SHADGT_RECORDER_B_DEAL_LEAN=1; off by default): when the deal follows the command
+    // thread's tag (_TAG=2 or 3) and the work has one, uncounted (LOCKTIME off), the owner is the tag's alone:
+    // the register hash and this renderer's deal state (b_deal, chunk_tag_check.last_tag, written by every
+    // recorder at every work, one line between their cores) are left alone. Untagged works keep the rule
+    // (its count then from the last tagged-and-counted work: the rule is a fall-back there).
+    static const bool deal_lean = [] {
+        const char* env = std::getenv("SHADGT_RECORDER_B_DEAL_LEAN");
+        const char* tag_env = std::getenv("SHADGT_RECORDER_B_TAG");
+        return env && env[0] == '1' && tag_env && (tag_env[0] == '2' || tag_env[0] == '3');
+    }();
+    std::optional<bool> lean_second;
+    if (deal_lean && RecorderBChunk() != 0 && !Native::LockTime::Timed()) {
+        if (const u32 tag = AmdGpu::Liverpool::ChunkTag(); tag != 0) lean_second = (tag & 2) != 0;
+    }
+    if (lean_second && RecorderBOn() && !ParallelRecordingRequested() && !SnapshotLease::Requested()) {
+        if (*lean_second) {
+            if (!b_record_context) {
+                MakeSecondContext();
+            }
+            want = b_record_context.get();
+        }
+    } else if (RecorderBOn() && !ParallelRecordingRequested() && !SnapshotLease::Requested()) {
         u64 key = 1;
         if (!dispatch) {
             key = XXH3_64bits(&regs.color_buffers, sizeof(regs.color_buffers));
@@ -1736,7 +1757,12 @@ void NativeRenderer::RecorderBDeal(bool dispatch, const AmdGpu::Regs& regs) {
                     ++t.compared;
                     t.kind += ((tag & 4) != 0) != dispatch;
                     t.place += (tag >> 8) != std::min<u32>(u32(d.index), 0xffffff);
-                    t.owner += ((tag & 2) != 0) != second;
+                    // FEAT-SGT-079 (free41): with the even deal the owner is no longer the alternation's.
+                    static const bool even = [] {
+                        const char* env = std::getenv("SHADGT_RECORDER_B_EVEN");
+                        return env && (env[0] == '1' || env[0] == '2') && tag_mode >= 2;
+                    }();
+                    if (!even) t.owner += ((tag & 2) != 0) != second;
                 }
                 if (tag_mode >= 2) second = (tag & 2) != 0;
             }

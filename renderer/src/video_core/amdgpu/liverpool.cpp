@@ -491,6 +491,25 @@ void Liverpool::StartDrawPipe() {
                         chunk_tag_mode == 3 ? "; the second owner's draws are recorded on a second thread, in turn"
                         : chunk_tag_mode == 2 ? "; the recorder follows the tag" : "; compared only");
         }
+        // FEAT-SGT-079 (free41): the even deal, opt-in (the recorder follows the tag at _TAG=2 or 3 only).
+        if (const char* even = std::getenv("SHADGT_RECORDER_B_EVEN");
+            chunk_tag_mode >= 2 && even && (even[0] == '1' || even[0] == '2')) {
+            even_deal = u32(even[0] - '0');
+            if (const char* w = std::getenv("SHADGT_RECORDER_B_EVEN_WEIGHTS"); w && *w) {
+                char* end = nullptr;
+                for (u32 k = 0; k < even_weights.size() && *w; ++k) {
+                    const unsigned long v = std::strtoul(w, &end, 10);
+                    if (end == w) break;
+                    even_weights[k] = u32(std::min<unsigned long>(v, 100000));
+                    w = *end == ',' ? end + 1 : end;
+                }
+            }
+            LOG_WARNING(Render, "FEAT-SGT-079 (SHADGT_RECORDER_B_EVEN={}): each chunk goes to the owner with the "
+                                "least cost dealt this frame, from a pass's {} chunk; weights (hundredths) draw "
+                                "on the first owner {}, on another {}, dispatch {}, other job {}",
+                        even_deal, even_deal == 1 ? "second" : "first", even_weights[0], even_weights[1],
+                        even_weights[2], even_weights[3]);
+        }
     }
     if (const char* env = std::getenv("SHADGT_RECORDER_B_NUMBERS"); env && (env[0] == '1' || env[0] == '2') && chunk_tag_mode) {
         job_tags = std::make_unique<std::atomic<u32>[]>(JobTagsSize);
@@ -1132,6 +1151,22 @@ void Liverpool::RecordDraw(Common::UniqueFunction<void>&& draw, bool compute, bo
 #endif
         return;
     }
+    // FEAT-SGT-079 (free41, LOCKTIME=1): the GC thread's time making and dealing this job, its waits taken out.
+    struct MakingTime {
+        u64 from = 0, waits = 0;
+        MakingTime() {
+            if (!Native::LockTime::t_gc_thread) return;
+            waits = Native::LockTime::GcWaitSum();
+            from = Native::LockTime::Ticks();
+        }
+        ~MakingTime() {
+            if (!from) return;
+            const u64 spent = Native::LockTime::Ticks() - from;
+            const u64 waited = Native::LockTime::GcWaitSum() - waits;
+            Native::LockTime::GcAdd(Native::LockTime::g_gc.making, spent > waited ? spent - waited : 0);
+            Native::LockTime::GcAdd(Native::LockTime::g_gc.makes, 1);
+        }
+    } making_time;
     const u64 ahead_sequence = read_ahead_states && !compute ? read_ahead_states->NextDrawSequence() : 0;
     u32 chunk_tag = 0; // FEAT-SGT-079
     if (chunk_tag_mode) {
@@ -1146,8 +1181,34 @@ void Liverpool::RecordDraw(Common::UniqueFunction<void>&& draw, bool compute, bo
         } else {
             ++chunk_tag_index;
         }
-        const bool second = !compute && chunk_tag_index != 0 &&
-                            ((chunk_tag_index - 1) / chunk_tag_size) % 2 == 1;
+        bool second = !compute && chunk_tag_index != 0 &&
+                      ((chunk_tag_index - 1) / chunk_tag_size) % 2 == 1;
+        if (even_deal != 0) { // FEAT-SGT-079 (free41): the even deal; same chunks, a chunk's owner by cost
+            const u64 frames = even_frames; // the flips queued so far (the frame book's count needs it on)
+            const u64 pushed = draw_pipe->PushedJobs();
+            if (frames != even_frame) {
+                even_frame = frames;
+                even_account = {};
+            } else if (pushed > even_pushed) { // the other jobs queued since the last one: the first owner's
+                even_account[0] += (pushed - even_pushed) * even_weights[3];
+            }
+            even_pushed = pushed + 1; // this job
+            if (compute || chunk_tag_index == 0) {
+                even_owner = 0;
+            } else if ((chunk_tag_index - 1) % chunk_tag_size == 0) { // a chunk starts
+                const u32 chunk = (chunk_tag_index - 1) / chunk_tag_size;
+                u32 pick = 0;
+                if (even_deal == 2 || chunk != 0) {
+                    for (u32 o = 1; o < EvenOwners; ++o) {
+                        if (even_account[o] < even_account[pick]) pick = o;
+                    }
+                }
+                even_owner = pick;
+            }
+            even_account[compute ? 0 : even_owner] +=
+                compute ? even_weights[2] : even_weights[even_owner == 0 ? 0 : 1];
+            second = even_owner != 0; // the tag's owner bit (owner 1 of two today)
+        }
         chunk_tag = 1 | (second ? 2 : 0) | (compute ? 4 : 0) | (std::min<u32>(chunk_tag_index, 0xffffff) << 8);
     }
     // PERF-056: the delta vectors go back and forth between the threads with their capacity.
@@ -1200,6 +1261,7 @@ void Liverpool::RecordDraw(Common::UniqueFunction<void>&& draw, bool compute, bo
     }
     decode_draw_packet = nullptr;
 #endif
+    const u64 select_from = Native::LockTime::t_gc_thread ? Native::LockTime::Ticks() : 0; // free42: LOCKTIME
     if (direct_draw && rasterizer->SelectsPipelinesAhead() && !prepared_draw) {
         selected = compute ? rasterizer->SelectComputePipelineAhead()
                            : rasterizer->SelectPipelineAhead();
@@ -1231,6 +1293,10 @@ void Liverpool::RecordDraw(Common::UniqueFunction<void>&& draw, bool compute, bo
         Native::ShadowCheckPipeline(selected ? selected->pipeline : nullptr, selected != nullptr);
     }
 #endif
+    if (select_from) { // FEAT-SGT-079 (free42, LOCKTIME=1): the selection's share of the GC thread's making
+        Native::LockTime::GcAdd(Native::LockTime::g_gc.selecting, Native::LockTime::Ticks() - select_from);
+        if (selected) Native::LockTime::GcAdd(Native::LockTime::g_gc.selects, 1);
+    }
     // PERF-SGT-299: the pipeline selected ahead is built; read-ahead would only find it again.
     const bool built_ahead = selected && !selected->is_compute && selected->pipeline != nullptr;
     // PERF-062: the upload epoch this draw is decoded in; its pages are hashed now, on this
@@ -1679,6 +1745,7 @@ void Liverpool::SyncRecorder(std::string_view reason) {
 #ifndef NDEBUG
     const auto start = std::chrono::steady_clock::now();
 #endif
+    Native::LockTime::GcWaitScope gc_wait{Native::LockTime::GcDrain}; // FEAT-SGT-079 (free41): the GC thread's only
     draw_pipe->Drain();
 #ifndef NDEBUG
     auto& entry = sync_reasons[reason];
@@ -1966,6 +2033,7 @@ bool Liverpool::IsGpuThreadTid(u32 tid) const {
 
 void Liverpool::OnGpuThreadFault() {
     if (Pipelined() && std::this_thread::get_id() == gpu_id) {
+        Native::LockTime::GcWaitScope gc_wait{Native::LockTime::GcDrain}; // FEAT-SGT-079 (free41)
         draw_pipe->Drain();
     }
 }
@@ -2052,6 +2120,7 @@ void Liverpool::ProcessCommands() {
             if (draw_pipe) {
                 DrawPipe::SetPushWork(8); // FEAT-SGT-079
                 if (frame_end) DrawPipe::SetPushFrameEnd(); // FEAT-SGT-079 (free18): a flip
+                even_frames += frame_end; // FEAT-SGT-079 (free41): the even deal's frame
                 draw_pipe->Push(std::move(callback));
             } else {
                 callback();
@@ -2077,8 +2146,17 @@ void Liverpool::Process(std::stop_token stoken) {
     gpu_tid = gettid();
 #endif
     [[maybe_unused]] bool boosted = false;
+    Native::LockTime::t_gc_thread = Native::LockTime::Timed(); // FEAT-SGT-079 (free41)
 
     while (!stoken.stop_requested()) {
+        if (Native::LockTime::t_gc_thread) [[unlikely]] { // FEAT-SGT-079 (free41): the report's CPU read
+            auto& gc = Native::LockTime::g_gc;
+            if (gc.handle.load(std::memory_order_relaxed) == 0) {
+                if (auto* get = Native::LockTime::g_thread_handle.load(std::memory_order_relaxed)) {
+                    gc.handle.store(get(), std::memory_order_relaxed);
+                }
+            }
+        }
 #ifdef RYTY_GPU
         native_priority.Update(Vulkan::NativeModeRequested() && Common::NativeCpuPriorityRequested());
 #endif
@@ -2088,6 +2166,7 @@ void Liverpool::Process(std::stop_token stoken) {
         Common::UpdateCoreOwner(0, true); // PERF-GT7-048
         {
             Native::LockTime::WhereScope where_wait{Native::LockTime::AtGcWait}; // FEAT-SGT-079 (free20)
+            Native::LockTime::GcWaitScope gc_wait{Native::LockTime::GcGame}; // FEAT-SGT-079 (free41)
             std::unique_lock lk{submit_mutex};
             const auto has_work = [this] { return num_commands || num_tasks || submit_done; };
             // PERF-098: while the splash screen shows, or stored pipelines remain, the idle
@@ -2657,6 +2736,7 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<c
                     // There is no evidence that GPU CP drives flip events by parsing
                     // special NOP packets. For convenience lets assume that it does.
                     DrawPipe::SetPushFrameEnd(); // FEAT-SGT-079 (free18): an EOP flip ends the frame
+                    ++even_frames;               // FEAT-SGT-079 (free41): the even deal's frame
                     RecordSafe(
                         [] { Platform::IrqC::Instance()->Signal(Platform::InterruptId::GfxFlip); });
                     break;
@@ -3712,6 +3792,7 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<c
                 const bool waited = !wait_reg_mem->Test(regs.reg_array);
                 if (vo_port->IsVoLabel(wait_addr) &&
                     num_tasks == mapped_queues[GfxQueueId].submits.size()) {
+                    Native::LockTime::GcWaitScope gc_wait{Native::LockTime::GcFlip}; // FEAT-SGT-079 (free41)
                     vo_port->WaitVoLabel([&] { return wait_reg_mem->Test(regs.reg_array); },
                                          report_wait);
                     if (waited) {

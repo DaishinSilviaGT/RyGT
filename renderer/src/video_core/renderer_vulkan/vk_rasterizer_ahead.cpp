@@ -154,6 +154,13 @@ Rasterizer::SelectedPipelinePtr Rasterizer::SelectPipelineAhead(
     }
     Common::PhaseTimer timer{Common::Phase::SelectAhead};
     const SelectingAhead selecting_ahead; // FIX-SGT-115
+    // FEAT-SGT-079 (free44, SHADGT_GC_SELECT_MEMO=1): this thread's last key and its pipeline (PipelineCache).
+    struct SelectMemoScope {
+        const bool before = std::exchange(PipelineCache::t_select_memo, PipelineCache::SelectMemoOn());
+        ~SelectMemoScope() {
+            PipelineCache::t_select_memo = before;
+        }
+    } const select_memo;
     auto snapshot = selected_recycler.Take(); // PERF-056, PERF-GT7-125
     if (!snapshot) {
         snapshot = std::make_unique<SelectedPipeline>();

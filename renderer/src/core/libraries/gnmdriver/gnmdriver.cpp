@@ -21,6 +21,7 @@
 #include "core/memory.h"
 #include "core/platform.h"
 #include "video_core/amdgpu/liverpool.h"
+#include "video_core/amdgpu/lock_time.h" // FEAT-SGT-079 (free42)
 #include "video_core/amdgpu/pm4_cmds.h"
 #include "video_core/renderer_vulkan/vk_presenter.h"
 #ifdef RYTY_GPU
@@ -96,6 +97,19 @@ static void ResetSubmissionLock(Platform::InterruptId irq) {
 static void WaitGpuIdle() {
     HLE_TRACE;
     std::unique_lock lock{m_wait_idle};
+    // FEAT-SGT-079 (free42, LOCKTIME=1): how long the game is held here, for the GC thread's line. Callers hold
+    // m_submit_lock: one writer at a time.
+    if (Native::LockTime::Timed()) [[unlikely]] {
+        auto& gc = Native::LockTime::g_gc;
+        Native::LockTime::GcAdd(gc.game_idle_calls, 1);
+        if (submission_lock != 0) {
+            const std::uint64_t from = Native::LockTime::Ticks();
+            cv_lock.wait(lock, [] { return submission_lock == 0; });
+            Native::LockTime::GcAdd(gc.game_blocked, Native::LockTime::Ticks() - from);
+            Native::LockTime::GcAdd(gc.game_blocks, 1);
+            return;
+        }
+    }
     cv_lock.wait(lock, [] { return submission_lock == 0; });
 }
 

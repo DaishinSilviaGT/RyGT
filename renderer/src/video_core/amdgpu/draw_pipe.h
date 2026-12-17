@@ -19,6 +19,15 @@
 
 namespace AmdGpu {
 
+/// FEAT-SGT-079 (free45): an atomic on a cache line of its own. Arrays indexed by recorder or owner, written by
+/// each recorder at every job, had their elements on one line: each job's write took the line from the other
+/// recorder's core (false sharing). Same use as std::atomic.
+template <typename T>
+struct alignas(64) LineAtomic : std::atomic<T> {
+    LineAtomic() noexcept : std::atomic<T>{T{}} {}
+    using std::atomic<T>::operator=;
+};
+
 /// DIAG-GT7-005 (SHADGT_NATIVE_AB=1 or SHADGT_DIAG_RECORDER_PARTS=1): the recorder thread's time
 /// while it runs jobs, by part. Each part counts its own time only (a draw inside a draw job is
 /// the draw's); the time waiting for jobs is not counted.
@@ -685,7 +694,7 @@ private:
     static inline std::unique_ptr<std::atomic<u64>[]> job_info;
     static inline std::unique_ptr<std::atomic<u64>[]> job_before;
     static inline std::unique_ptr<std::atomic<u64>[]> job_ahead; // FEAT-SGT-079
-    static inline std::array<std::atomic<u64>, 2> jobs_done{};
+    static inline std::array<LineAtomic<u64>, 2> jobs_done{}; // free45: a line each
     // FEAT-SGT-079 (SHADGT_RECORDER_B_MAP): the recorder thread's sample at its last run's start.
     static inline thread_local u64 t_ahead_run = ~u64{0};
     static inline thread_local std::array<u64, std::tuple_size_v<decltype(jobs_done)>> t_ahead_done{};
@@ -705,9 +714,9 @@ private:
     static inline std::atomic<u64> jobs_taken{0};
     static inline std::atomic<u64> flight_next{0}; ///< FEAT-SGT-079 (free9)
     /// free9: by recorder thread (one per slot; slots past the last share it).
-    static inline std::array<std::atomic<u64>, 8> flight{};
+    static inline std::array<LineAtomic<u64>, 8> flight{}; // free45: a line each
     /// free11: the job each slot's FlightScope is in (0 between jobs).
-    static inline std::array<std::atomic<u64>, 8> flight_job{};
+    static inline std::array<LineAtomic<u64>, 8> flight_job{}; // free45: a line each
     /// FEAT-SGT-079 (free4): with two recorder threads, jobs_taken is the highest job taken (KEEPS'
     /// stamp), not the last store of either thread.
     static void NoteJobTaken(u64 number) noexcept {
@@ -720,8 +729,8 @@ private:
     static inline std::atomic<DrawPipe*> first_pipe{nullptr}; // FEAT-SGT-079 (free4): the pipe with a second queue
     std::atomic<bool> first_call_wanted{false};              // FEAT-SGT-079 (free4)
     void RunFirstCall();
-    static inline std::array<std::atomic<bool>, 2> owner_open{};
-    static inline std::array<std::atomic<u64>, 2> owner_mark{};
+    static inline std::array<LineAtomic<bool>, 2> owner_open{}; // free45: a line each
+    static inline std::array<LineAtomic<u64>, 2> owner_mark{}; // free45: a line each
     // FEAT-SGT-079 (free16): one per owner the job books count.
     static inline std::array<std::atomic<bool>, std::tuple_size_v<decltype(jobs_done)>> publish_asked{};
     // FEAT-SGT-079 (free17): the mark book (BookHold).
@@ -806,6 +815,9 @@ private:
     std::deque<u64> queue_b_numbers; // under mutex
     std::condition_variable_any second_cv;
     bool second_waiting{};  // under mutex
+    /// FEAT-SGT-079 (free41, LOCKTIME=1 only): an owner's recorder looking for work (its spin and its sleep),
+    /// for the GC thread's line (a push while it was set fed a waiting recorder).
+    std::array<std::atomic<bool>, 2> gc_idle{};
     bool second_stop{};     // under mutex
     bool b_open{};          // under mutex: the second owner's run is queued and not ended
     u64 b_ends_queued{};    // under mutex
@@ -838,7 +850,7 @@ private:
         return !split || (!b_open && b_ended.load(std::memory_order_acquire) >= b_ends_queued);
     }
     struct SplitCounts {
-        std::array<std::atomic<u64>, 2> taken{}, waits{}, wait_us{}, wait_max_us{}, mark_short{};
+        std::array<LineAtomic<u64>, 2> taken{}, waits{}, wait_us{}, wait_max_us{}, mark_short{}; // free45: a line each
         std::atomic<u64> leaves{}, gc_ends{}, self_ends{}, catch_ups{}, idle_deferred{}, urgent_deferred{};
     } split_counts;
     std::jthread recorder;

@@ -3060,6 +3060,99 @@ static void ReportLockTime() {
                 ms(behind(L::KindOther, L::KindRecorder)), slots,
                 L::g_slots_refused.load(std::memory_order_relaxed), ticks_per_ns, read_ns, op_ns,
                 counting_ms_total, level_tag);
+    { // FEAT-SGT-079 (free41): the game-command thread's line (lock_time.h GcTime)
+        constexpr u32 G = L::GcWaits + 4 + 5 * L::kGcOwners + 2 * L::kGcOwners + 5;
+        constexpr u32 kGc42 = G - 5; // free42: selecting, selects, game blocked, blocks, idle calls
+        static std::array<u64, G> gc_seen{};
+        std::array<u64, G> cur{};
+        u32 at = 0;
+        for (const auto& c : L::g_gc.wait) cur[at++] = c.load(std::memory_order_relaxed);
+        cur[at++] = L::g_gc.making.load(std::memory_order_relaxed);
+        cur[at++] = L::g_gc.makes.load(std::memory_order_relaxed);
+        cur[at++] = L::g_gc.jobs.load(std::memory_order_relaxed);
+        cur[at++] = cpu_100ns(L::g_gc.handle.load(std::memory_order_relaxed));
+        for (const auto& row : L::g_gc.starved) for (const auto& c : row) cur[at++] = c.load(std::memory_order_relaxed);
+        for (const auto& c : L::g_gc.starved_jobs) cur[at++] = c.load(std::memory_order_relaxed);
+        for (const auto& c : L::g_gc.starved_other) cur[at++] = c.load(std::memory_order_relaxed);
+        cur[at++] = L::g_gc.selecting.load(std::memory_order_relaxed);
+        cur[at++] = L::g_gc.selects.load(std::memory_order_relaxed);
+        cur[at++] = L::g_gc.game_blocked.load(std::memory_order_relaxed);
+        cur[at++] = L::g_gc.game_blocks.load(std::memory_order_relaxed);
+        cur[at++] = L::g_gc.game_idle_calls.load(std::memory_order_relaxed);
+        std::array<u64, G> d{};
+        for (u32 k = 0; k < G; ++k) d[k] = cur[k] - gc_seen[k];
+        constexpr u32 kGcCpu = L::GcWaits + 3;
+        if (gc_seen[kGcCpu] == 0 || cur[kGcCpu] < gc_seen[kGcCpu]) d[kGcCpu] = 0; // no CPU read before
+        // From the first window with jobs pushed (free41 skipped the first one).
+        const bool report = d[L::GcWaits + 2] != 0;
+        gc_seen = cur;
+        if (report) {
+            const u64 window_ticks = now_ticks - since_ticks;
+            u64 waits = 0;
+            for (u32 k = 0; k < L::GcWaits; ++k) waits += d[k];
+            const u64 busy = window_ticks > waits ? window_ticks - waits : 0;
+            const u64 making = d[L::GcWaits];
+            const u32 st = L::GcWaits + 4;
+            std::string starved;
+            for (u32 o = 0; o < 2; ++o) { // the owners with a queue today
+                const auto part = [&](u32 k) { return ms(d[st + o * 5 + k]); };
+                starved += fmt::format("{}owner {}: {:.1f} jobs, {:.3f} ms = decoding and other owners' jobs {:.3f} "
+                                       "({:.1f} of them) + a queue full {:.3f} + drains {:.3f} + flip {:.3f} + the game {:.3f}",
+                                       o ? "; " : "", o, double(d[st + 5 * L::kGcOwners + o]) / per,
+                                       part(0) + part(1) + part(2) + part(3) + part(4), part(0),
+                                       double(d[st + 6 * L::kGcOwners + o]) / per, part(1), part(2),
+                                       part(3), part(4));
+            }
+            LOG_WARNING(Render_Vulkan,
+                        "FEAT-SGT-079 lock time, GC thread (ms a frame): working {:.3f} = making and dealing "
+                        "draw/dispatch jobs {:.3f} ({:.1f} made; of it pipeline selection {:.3f}, {:.1f} selected) + decoding and "
+                        "other jobs {:.3f}; waiting for "
+                        "queue space: owner 0 {:.3f}, owner 1 {:.3f}; waiting for the recorders to run dry "
+                        "(drains) {:.3f}; for a flip's VO label {:.3f}; for the game's submits {:.3f} | jobs "
+                        "pushed {:.1f} | the game held in the driver's WaitGpuIdle (until the GpuIdle job after the frame's work) "
+                        "{:.3f} in {:.1f} holds of {:.1f} calls | pushed while the owner's recorder looked for work (its spin or sleep; the "
+                        "time since the previous push to that owner, against its queue wait): {} | CPU {:.3f} of wall {:.3f} (label waits spin inside working){}",
+                        ms(busy), ms(making), double(d[L::GcWaits + 1]) / per, ms(d[kGc42]),
+                        double(d[kGc42 + 1]) / per, ms(busy > making ? busy - making : 0),
+                        ms(d[L::GcPush + 0]), ms(d[L::GcPush + 1]), ms(d[L::GcDrain]), ms(d[L::GcFlip]),
+                        ms(d[L::GcGame]), double(d[L::GcWaits + 2]) / per, ms(d[kGc42 + 2]),
+                        double(d[kGc42 + 3]) / per, double(d[kGc42 + 4]) / per, starved,
+                        double(d[kGcCpu]) / 1e4 / per, wall_ns / 1e6 / per, level_tag);
+        }
+    }
+    { // FEAT-SGT-079 (free44): the selection memo, and the turn's waits by the kind of job waited for
+        constexpr u32 K = L::kTurnKinds;
+        constexpr u32 T = 2 + 4 * K;
+        static std::array<u64, T> seen{};
+        std::array<u64, T> cur{};
+        cur[0] = L::g_gc.memo_hits.load(std::memory_order_relaxed);
+        cur[1] = L::g_gc.memo_misses.load(std::memory_order_relaxed);
+        for (u32 r = 0; r < 2; ++r) {
+            for (u32 k = 0; k < K; ++k) {
+                cur[2 + r * K + k] = L::g_turn_kind[r].ticks[k].load(std::memory_order_relaxed);
+                cur[2 + 2 * K + r * K + k] = L::g_turn_kind[r].waits[k].load(std::memory_order_relaxed);
+            }
+        }
+        std::array<u64, T> d{};
+        for (u32 k = 0; k < T; ++k) d[k] = cur[k] - seen[k];
+        seen = cur;
+        static constexpr std::array<const char*, K> names{"unknown", "draw A", "draw B", "dispatch", "label",
+                                                          "copy", "record", "safe record", "other thread"};
+        std::string kinds;
+        for (u32 r = 0; r < 2; ++r) {
+            kinds += fmt::format("{}recorder {}:", r ? "; " : "", r ? "B" : "A");
+            for (u32 k = 0; k < K; ++k) {
+                const u64 n = d[2 + 2 * K + r * K + k];
+                if (n == 0) continue;
+                kinds += fmt::format(" {} {:.3f} ({:.1f})", names[k], ms(d[2 + r * K + k]), double(n) / per);
+            }
+        }
+        LOG_WARNING(Render_Vulkan,
+                    "FEAT-SGT-079 free44 (ms a frame): selection memo (SHADGT_GC_SELECT_MEMO={}) hits {:.1f}, "
+                    "misses {:.1f} | turn waits by the kind of job waited for (ms, count): {}{}",
+                    PipelineCache::SelectMemoOn() ? 1 : 0, double(d[0]) / per, double(d[1]) / per, kinds, level_tag);
+        NativeRenderer::MemoMarkReport(per, level_tag); // FEAT-SGT-079 (free47)
+    }
     since = now;
     since_ticks = now_ticks;
     since_frames = frames_now;
@@ -3067,6 +3160,25 @@ static void ReportLockTime() {
     since_wait_overlap = wait_overlap;
 }
 
+// FEAT-SGT-079 (free47): the LOCKTIME line of SHADGT_RECORDER_B_MEMO_MARKED (ReportLockTime's window).
+void NativeRenderer::MemoMarkReport(double per, std::string_view level_tag) {
+    if (!MemoMarkedOn()) {
+        return;
+    }
+    const auto take = [](std::atomic<u64>& c) { return c.exchange(0, std::memory_order_relaxed); };
+    const u64 marked = take(memo_mark_counts[0]), unmarked = take(memo_mark_counts[1]),
+              crowded = take(memo_mark_counts[2]), crowded_slots = take(memo_mark_counts[3]);
+    LOG_WARNING(Render_Vulkan,
+                "FEAT-SGT-079 free47 (a frame; SHADGT_RECORDER_B_MEMO_MARKED=1): buffers released with a "
+                "GuestBuffer memo's mark {:.1f}, without one {:.1f}, over a crowded slot {:.1f} (slots crowded "
+                "in 10 s {}) | free14 dead answers refused since their own line last read them (must be 0): "
+                "GuestBuffer memo {}, prepared {}, bind memo {}, skipped {}{}",
+                double(marked) / per, double(unmarked) / per, double(crowded) / per, crowded_slots,
+                dead_refused[RefuseMemo].load(std::memory_order_relaxed),
+                dead_refused[RefusePrepared].load(std::memory_order_relaxed),
+                dead_refused[RefuseBindMemo].load(std::memory_order_relaxed),
+                dead_refused[RefuseSkipped].load(std::memory_order_relaxed), level_tag);
+}
 // FEAT-SGT-079 (BUFMEMO, SHADGT_BUFFER_MEMO_ROUTE; the route memo is in BindBuffers).
 int BufferRouteMode();
 extern std::atomic<bool> g_buffer_route_arm;

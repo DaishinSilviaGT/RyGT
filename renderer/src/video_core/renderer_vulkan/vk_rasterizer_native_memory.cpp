@@ -331,8 +331,9 @@ void NativeRenderer::OnUnmap(VAddr address, u64 size) {
                                     VideoCore::PageManager::GetNextPageAddr(address + size - 1));
     }
     DropRegionsOver(address, size, MirrorUnmapDrop);
+    ++buffer_hard_generation;   // PERF-GT7-047: invalidates even disjoint memos // FEAT-SGT-079 (free45): the hard generation first
+    std::atomic_thread_fence(std::memory_order_release);
     ++buffer_generation;        // OPT-003
-    ++buffer_hard_generation;   // PERF-GT7-047: invalidates even disjoint memos
     ++unmap_generation;         // OPT-002
 }
 
@@ -493,8 +494,9 @@ void NativeRenderer::OnNewMapping(VAddr address, u64 size) {
         MapPagesSet(MapRegionDirty, std::move(map_remapped));
     }
     DropMirrors(address, size, MirrorUnmapDrop);
+    ++buffer_hard_generation; // FEAT-SGT-079 (free45): the hard generation first
+    std::atomic_thread_fence(std::memory_order_release);
     ++buffer_generation;
-    ++buffer_hard_generation;
     ++unmap_generation;
     registry->InvalidateNewMapping(address, size);
 }

@@ -60,7 +60,8 @@ inline std::atomic<std::uint64_t> destroy_serial{0};
 /// the renderer's hook bumps its buffer generations with no job (seen by every job) before the
 /// buffer is destroyed. Off (one recorder): nothing.
 inline std::atomic<bool> release_bumps{false};
-using ReleaseFn = void (*)();
+/// FEAT-SGT-079 (free46): with the released buffer's handle (free47's memo marks look it up).
+using ReleaseFn = void (*)(std::uint64_t);
 inline std::atomic<ReleaseFn> g_release{nullptr};
 
 /// FEAT-SGT-079 (free13, SHADGT_RECORDER_B_FREE_HANDLES): the buffers and image views destroyed
@@ -108,7 +109,7 @@ void Note(Handle handle) {
     const auto release = [value] {
         if constexpr (KindOf<Handle>() == DeadBuffer) {
             if (value != 0 && release_bumps.load(std::memory_order_relaxed)) {
-                if (const auto fn = g_release.load(std::memory_order_acquire)) fn();
+                if (const auto fn = g_release.load(std::memory_order_acquire)) fn(value);
             }
         }
     };

@@ -757,7 +757,7 @@ void NativeRenderer::BindBuffers(const Shader::Info& stage, const AmdGpu::Regs& 
             // FEAT-SGT-079 (free14): mixed, not summed: a generation read as of a job may be
             // lower than one read before (a later job's bump left out), and a sum then met an
             // older one after the view epoch moved (a view unmapped) by as much.
-            const u64 memo_epoch = u64(buffer_generation) * 0x9E3779B97F4A7C15ull ^
+            const u64 memo_epoch = (u64(buffer_generation) + UnmarkedReleases()) * 0x9E3779B97F4A7C15ull ^ // free47
                                    unmap_generation.load(std::memory_order_acquire) * 0xC2B2AE3D27D4EB4Full ^
                                    VideoCore::DirectMemory::ImportedViewEpoch();
             const u64 memo_cut = PerFrameEnd();
@@ -859,7 +859,7 @@ void NativeRenderer::BindBuffers(const Shader::Info& stage, const AmdGpu::Regs& 
                 if (Native::LockTime::Timed()) { // FEAT-SGT-079 (LOCKTIME): what moved, and why entries go stale
                     namespace L = Native::LockTime;
                     static thread_local std::array<u64, 4> moved_seen{};
-                    const std::array<u64, 4> now{u64(buffer_generation),
+                    const std::array<u64, 4> now{u64(buffer_generation) + UnmarkedReleases(), // free47
                                                  unmap_generation.load(std::memory_order_relaxed),
                                                  VideoCore::DirectMemory::ImportedViewEpoch(), memo_cut};
                     for (u32 k = 0; k < 4; ++k) {
@@ -2787,7 +2787,7 @@ NativeRenderer::DrawBindings& NativeRenderer::NextBindings() {
 NativeRenderer::BindInputs NativeRenderer::TakeBindInputs(Stream& s, const DrawBindings& b) {
     BindInputs inputs;
     inputs.generation = registry->Generation() + unmap_generation.load(std::memory_order_acquire) +
-                        buffer_generation +
+                        buffer_generation + UnmarkedReleases() + // FEAT-SGT-079 (free47)
                         SamplersDropped(); // FIX-GTS-503
     inputs.pipeline_epoch = s.pipelines.InvalidationEpoch();
     inputs.invalidate = std::exchange(s.binding_commands_stale, false);
