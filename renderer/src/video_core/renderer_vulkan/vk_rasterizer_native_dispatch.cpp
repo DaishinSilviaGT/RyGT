@@ -1037,7 +1037,17 @@ void NativeRenderer::DispatchDirect() {
             });
         }
         ProbeDispatch(pipeline->GetStage(Shader::SwStage::Compute), b, false); // DIAG-175
+        // DIAG-SGT-473: the GPU's own record of starting and finishing this dispatch.
+        const u32 gpu_marker =
+            GpuMarkers::On()
+                ? GpuMarkers::Begin(s.cmd, GpuMarkers::Kind::Dispatch, frame, 0,
+                                    pipeline->GetStages(),
+                                    u64(cs_program.dim_x & 0x1fffff) |
+                                        u64(cs_program.dim_y & 0x1fffff) << 21 |
+                                        u64(cs_program.dim_z & 0x1fffff) << 42)
+                : 0;
         cmdbuf.dispatch(cs_program.dim_x, cs_program.dim_y, cs_program.dim_z);
+        if (gpu_marker) GpuMarkers::End(s.cmd, gpu_marker);
         if (pipeline->GetStage(Shader::SwStage::Compute).pgm_hash == GridLastProgram) {
             GridScratch(nullptr, 0, 0); // PERF-SGT-284: the pass is done
         }
@@ -1188,7 +1198,13 @@ void NativeRenderer::DispatchIndirect(VAddr address, u32 offset, u32 size) {
         } else r.FrameDumpEvent(fmt::format("scene-indirect-snapshot id={} skipped=allocation",SceneTrace::Id()));
     }else if(SceneTrace::Id())r.FrameDumpEvent(fmt::format("scene-indirect-snapshot id={} skipped=capacity",SceneTrace::Id()));
     SceneTrace::GpuBegin(s.cmd);
+    // DIAG-SGT-473: the GPU's own record of starting and finishing this dispatch.
+    const u32 gpu_marker =
+        GpuMarkers::On() ? GpuMarkers::Begin(s.cmd, GpuMarkers::Kind::DispatchIndirect, frame, 0,
+                                             pipeline->GetStages(), 0)
+                         : 0;
     cmdbuf.dispatchIndirect(args->first, args->second);
+    if (gpu_marker) GpuMarkers::End(s.cmd, gpu_marker);
     if (GpuSegment* seg = GpuSeg()) { // DIAG-GT7-001 (groups unknown here)
         ++seg->dispatches;
     }

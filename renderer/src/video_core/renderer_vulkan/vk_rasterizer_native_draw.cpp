@@ -2655,7 +2655,8 @@ void NativeRenderer::RecordDraw(bool is_indexed, u32 index_offset, const Indirec
         }
         const bool prohibited_clear=any_clear;
         const bool fast_race=RytyGtsInRace(),fast_patch=EmulatorSettings.IsPatchShaders();
-        const bool fast_trace=r.FrameDumpActive() || SceneTrace::Id() || Native::GpuCheckpoints::Requested();
+        const bool fast_trace=r.FrameDumpActive() || SceneTrace::Id() || Native::GpuCheckpoints::Requested() ||
+            GpuMarkers::On(); // DIAG-SGT-473: marked draws take the serial path
         const bool inline_safe=bool(parallel->active) && pipeline->LdsEmulation()==0 && fast_race && !fast_trace && !prohibited_clear && !has_feedback &&
             !scale_composition && !native_fsr_composition;
 #if !defined(NDEBUG)
@@ -2908,7 +2909,7 @@ void NativeRenderer::RecordDraw(bool is_indexed, u32 index_offset, const Indirec
         if(!b.buffers.empty())NATIVE_DIAGNOSTIC(++parallel->buffer_rejected);
         if(sampled_alias)NATIVE_DIAGNOSTIC(++parallel->alias_rejected);
         const bool cheap_eligible=native_attachment && !sampled_alias && !EmulatorSettings.IsPatchShaders() && RytyGtsInRace() &&
-            !r.FrameDumpActive() && !SceneTrace::Id() && !Native::GpuCheckpoints::Requested() &&
+            !r.FrameDumpActive() && !SceneTrace::Id() && !Native::GpuCheckpoints::Requested() && !GpuMarkers::On() &&
             !quad_list && !quad_triangles && (extended || !is_indexed) && !scale_composition && !native_fsr_composition &&
             (extended || targets.state.num_color_attachments==1) && !prohibited_clear &&
             (extended || (!db.has_depth && !db.has_stencil)) && !has_feedback && vertex_safe && index_safe &&
@@ -3499,7 +3500,7 @@ void NativeRenderer::RecordDraw(bool is_indexed, u32 index_offset, const Indirec
         if(ParallelGateDiagEnabled()) {
             u64 mask=0;const auto fail=[&](u32 bit,bool bad){if(bad)mask|=u64{1}<<bit;};
             fail(0,!RytyGtsInRace());fail(1,EmulatorSettings.IsPatchShaders());
-            fail(2,r.FrameDumpActive() || SceneTrace::Id() || Native::GpuCheckpoints::Requested());
+            fail(2,r.FrameDumpActive() || SceneTrace::Id() || Native::GpuCheckpoints::Requested() || GpuMarkers::On());
             fail(3,!native_attachment);fail(4,sampled_alias || has_feedback);
             fail(5,!extended && targets.state.num_color_attachments!=1);fail(6,prohibited_clear);
             fail(7,!extended && (db.has_depth || db.has_stencil));fail(8,quad_list || quad_triangles || (!extended && is_indexed));
@@ -3698,7 +3699,7 @@ void NativeRenderer::RecordDraw(bool is_indexed, u32 index_offset, const Indirec
         TessLdsSafeShape(regs.num_instances.NumInstances(), quad_triangles, lds_readonly_stages && lds_owned_buffers,
                          !b.stored.empty() || !b.gpu_writes.empty() || b.writes_buffers,
                          regs.reg_array[0xa30e] == ~0u && regs.reg_array[0xa30f] == ~0u) && !has_feedback &&
-        !r.FrameDumpActive() && !SceneTrace::Id() && !Native::GpuCheckpoints::Requested() &&
+        !r.FrameDumpActive() && !SceneTrace::Id() && !Native::GpuCheckpoints::Requested() && !GpuMarkers::On() &&
         !scale_composition && !native_fsr_composition &&
         b.push.quad_sample_mask[0] == ~0u && b.push.quad_sample_mask[1] == ~0u;
     const bool lds_batch_candidate = lds_proposed_size && LdsBatchOn() && lds_safe_draw &&
@@ -4130,6 +4131,14 @@ void NativeRenderer::RecordDraw(bool is_indexed, u32 index_offset, const Indirec
                 Native::GpuCheckpoints::Record(static_cast<VkCommandBuffer>(cmd), 1, captured_frame,
                                                vs_hash, fs_hash, count);
             });
+        }
+        // DIAG-SGT-473: the GPU's own record of starting and finishing this draw.
+        u32 gpu_marker = 0;
+        if (GpuMarkers::On()) {
+            const auto& key = pipeline->GetGraphicsKey();
+            gpu_marker = GpuMarkers::Begin(s.cmd, GpuMarkers::Kind::Draw, frame,
+                                           XXH3_64bits(&key, sizeof(key)), pipeline->GetStages(),
+                                           u64(regs.num_indices) | u64(instances) << 32);
         }
         // DIAG-243: the draws recorded last, for the report of a lost device.
         if (r.instance.NotesDrawsForFault()) {
@@ -4643,6 +4652,7 @@ void NativeRenderer::RecordDraw(bool is_indexed, u32 index_offset, const Indirec
             temporal.hud_batch_open = true;
             ++temporal.batched_draws;
         }
+        if (gpu_marker) GpuMarkers::End(s.cmd, gpu_marker); // DIAG-SGT-473
         SceneTrace::GpuEnd(s.cmd);
         }
     }

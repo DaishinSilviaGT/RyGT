@@ -23,6 +23,7 @@
 #include "core/libraries/kernel/process.h"
 #include "imgui/renderer/imgui_core.h"
 #include "sdl_window.h"
+#include "video_core/renderer_vulkan/gpu_markers.h"
 #include "video_core/renderer_vulkan/gpu_memory_placement.h"
 #include "video_core/renderer_vulkan/liverpool_to_vk.h"
 #include "video_core/renderer_vulkan/native_mode.h"
@@ -1110,6 +1111,25 @@ bool Instance::CreateDevice() {
         LOG_WARNING(Render_Vulkan, "DIAG-243: VK_EXT_device_fault {}",
                     device_fault ? "enabled" : "not available");
     }
+    // DIAG-SGT-473: SHADGT_GPU_MARKERS=1: markers around each draw and dispatch (gpu_markers.h).
+    // On AMD the device-coherent memory feature lets the GPU write them past its caches, so a hung
+    // GPU's last writes are not left in them.
+    bool gpu_markers = false, gpu_markers_coherent = false;
+    if (GpuMarkers::Requested()) {
+        gpu_markers = add_extension(VK_AMD_BUFFER_MARKER_EXTENSION_NAME);
+        if (gpu_markers) {
+            const auto coherent_chain =
+                physical_device.getFeatures2<vk::PhysicalDeviceFeatures2,
+                                             vk::PhysicalDeviceCoherentMemoryFeaturesAMD>();
+            gpu_markers_coherent =
+                coherent_chain.get<vk::PhysicalDeviceCoherentMemoryFeaturesAMD>()
+                    .deviceCoherentMemory &&
+                add_extension(VK_AMD_DEVICE_COHERENT_MEMORY_EXTENSION_NAME);
+        }
+        LOG_WARNING(Render_Vulkan, "DIAG-SGT-473: VK_AMD_buffer_marker {}{}",
+                    gpu_markers ? "enabled" : "not available: GPU markers stay off",
+                    gpu_markers_coherent ? ", with device-coherent memory" : "");
+    }
     if (shader_clock) {
         shader_clock_features = feature_chain.get<vk::PhysicalDeviceShaderClockFeaturesKHR>();
         LOG_INFO(Render_Vulkan, "- shaderSubgroupClock: {}",
@@ -1535,6 +1555,15 @@ bool Instance::CreateDevice() {
         coverage_reduction_features.pNext = const_cast<void*>(create_info.pNext);
         create_info.pNext = &coverage_reduction_features;
     }
+    // DIAG-SGT-473: the GPU markers' memory, written past the GPU's caches (AMD).
+    vk::PhysicalDeviceCoherentMemoryFeaturesAMD coherent_memory_features{
+        .deviceCoherentMemory = true,
+    };
+    if (gpu_markers_coherent) {
+        auto& create_info = device_chain.get<vk::DeviceCreateInfo>();
+        coherent_memory_features.pNext = const_cast<void*>(create_info.pNext);
+        create_info.pNext = &coherent_memory_features;
+    }
     auto [device_result, dev] = physical_device.createDeviceUnique(device_chain.get());
     if (device_result != vk::Result::eSuccess) {
         // ryGT: on some NVIDIA driver and setup combinations the driver rejects the device once
@@ -1572,6 +1601,9 @@ bool Instance::CreateDevice() {
     }
 
     VULKAN_HPP_DEFAULT_DISPATCHER.init(*device);
+    if (gpu_markers) {
+        GpuMarkers::Setup(*this, gpu_markers_coherent); // DIAG-SGT-473
+    }
 
     // NEO-GT7-016: the sample counts the driver takes TRUNCATE for. A pipeline whose counts are
     // not listed keeps MERGE (vk_graphics_pipeline.cpp logs it).
@@ -2083,6 +2115,7 @@ void Instance::LogDeviceFault() const {
 #ifdef RYTY_GPU
     Native::GpuCheckpoints::Log(static_cast<VkQueue>(graphics_queue));
 #endif
+    GpuMarkers::Report(true); // DIAG-SGT-473: before the driver is asked anything
     const auto get_fault =
         device_fault ? reinterpret_cast<PFN_vkGetDeviceFaultInfoEXT>(
                            VULKAN_HPP_DEFAULT_DISPATCHER.vkGetDeviceProcAddr(
