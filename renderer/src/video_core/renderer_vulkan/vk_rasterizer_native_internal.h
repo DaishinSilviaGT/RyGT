@@ -183,6 +183,7 @@ vk::ImageViewType ConvertImageViewType(AmdGpu::ImageType type);
 }
 
 #include "video_core/renderer_vulkan/scene_capture_trace.h"
+#include "video_core/renderer_vulkan/gpu_markers.h" // DIAG-SGT-473
 #include "video_core/renderer_vulkan/trace_mip_layout.h"
 #include "video_core/renderer_vulkan/trace_residency.h"
 #include "video_core/renderer_vulkan/resident_prt_view.h"

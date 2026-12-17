@@ -931,6 +931,7 @@ bool NativeRenderer::ContinueSmallParallelPass(const RenderState& target,u32 rea
     // Trace state can change during preflight; an open scope would suppress
     // SceneTrace::Prepare at the common serial tail.
     if(!RytyGtsInRace() || r.FrameDumpActive() || SceneTrace::Id() || Native::GpuCheckpoints::Requested() ||
+       GpuMarkers::On() || // DIAG-SGT-473
        !Native::Parallel::ValidatePass(pass))return false;
     sidecar->descriptor_updates.Flush(r.instance.GetDevice(),PendingDescriptorUpdates::EndPass);
     sidecar->FinishSerialEligibleRun();

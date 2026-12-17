@@ -39,6 +39,7 @@
 #endif
 #include "imgui/renderer/imgui_core.h"
 #include "sdl_window.h"
+#include "video_core/renderer_vulkan/gpu_markers.h"
 #include "video_core/renderer_vulkan/vk_instance.h"
 #include "video_core/renderer_vulkan/vk_platform.h"
 #include "video_core/renderer_vulkan/vk_swapchain.h"
@@ -231,6 +232,7 @@ bool os_check = false;
                     gpu_ticks = 0;
                 }
                 ++gpu_ticks;
+                GpuMarkers::Tick(); // DIAG-SGT-473
                 const auto [since, call] = OldestWatchedCall(false);
                 if (since == 0 || (now - since) < 5'000'000'000) {
                     continue;
@@ -271,6 +273,11 @@ bool os_check = false;
                                 "FIX-SGT-292: the {} has not returned for {} s; Windows "
                                 "reports 0x{:08x};{}",
                                 call, seconds, static_cast<u32>(os_reason), vulkan);
+                }
+                if (ticks == 1) {
+                    // DIAG-SGT-473: what the GPU is running at the first warning, while the stall
+                    // may still end on its own (AMD's profiling mode, RyGT #289).
+                    GpuMarkers::Report(false);
                 }
                 if (lost || work_lost) {
                     const char* what = lost ? call : gpu_wait.name;
