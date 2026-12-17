@@ -113,6 +113,15 @@ void NativeRenderer::ResolveVertexBuffers(const GraphicsPipeline& pipeline,
         v.offsets.push_back(found ? found->second : 0);
         v.sizes.push_back(found ? size : 0);
         v.strides.push_back(guest.GetStride() > r.instance.GetImageLimits().maxVertexInputBindingStride ? 0u : guest.GetStride()); // FIX-GTS-430
+        if (GpuMarkers::On()) { // DIAG-SGT-474
+            GpuMarkers::NoteRange('v', base, found ? size : sharp_size, guest.GetStride(), u8(index),
+                                  !found     ? 4
+                                  : via_near ? 3
+                                             : u8(Ctx().last_bound),
+                                  index < v.input_bindings.size() &&
+                                      v.input_bindings[index].inputRate ==
+                                          vk::VertexInputRate::eInstance);
+        }
 #ifndef NDEBUG
         if (GeometryTrace::current) {
             GeometryTrace::Record("vertex_resolved", GeometryTrace::current,
@@ -435,6 +444,17 @@ bool NativeRenderer::ResolveIndices(const AmdGpu::Regs& regs, bool is_indexed, u
     const u32 index_size = is_index16 ? sizeof(u16) : sizeof(u32);
     v.index_type = is_index16 ? vk::IndexType::eUint16 : vk::IndexType::eUint32;
     v.index_count = regs.num_indices;
+    if (GpuMarkers::On()) { // DIAG-SGT-474: the guest's indices (quads: before they are expanded)
+        auto& in = GpuMarkers::Inputs();
+        in.index_size = is_indexed ? u8(index_size) : 0;
+        in.quads = quad_triangles;
+        if (is_indexed) {
+            const VAddr address =
+                regs.index_base_address.Address<VAddr>() + u64(index_offset) * index_size;
+            GpuMarkers::NoteRange('i', address, u64(regs.num_indices) * index_size, 0, 0,
+                                  quad_triangles ? 5 : 4); // 4 until GuestBuffer finds it
+        }
+    }
     if (quad_triangles) {
         const auto& corners =
             regs.polygon_control.provoking_vtx_last == AmdGpu::ProvokingVtxLast::Last
@@ -494,6 +514,15 @@ bool NativeRenderer::ResolveIndices(const AmdGpu::Regs& regs, bool is_indexed, u
     }
     if (InPlaceSampled()) {
         in_place.Note(BoundKind(1), address, u64(regs.num_indices) * index_size); // NAT-142
+    }
+    if (GpuMarkers::On()) { // DIAG-SGT-474: how the indices noted above were found
+        auto& in = GpuMarkers::Inputs();
+        for (u32 i = in.count; i-- > 0;) {
+            if (in.ranges[i].kind == 'i') {
+                in.ranges[i].bound = u8(Ctx().last_bound);
+                break;
+            }
+        }
     }
     v.index_buffer = found->first;
     v.index_offset = found->second;
