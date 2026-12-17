@@ -205,6 +205,11 @@ public:
     /// FEAT-SGT-079 (free30): the highest job that took `sources_dirty` (0: none). A reader of an earlier job finds
     /// the flag clear for that later job's copy, not its own: it looks as of its job (NativeRenderer::RefreshSources).
     std::atomic<u64> sources_clear_job{0};
+    /// FEAT-SGT-079 (free33): set once a source is linked (never cleared): a bind of this texture is stamped.
+    std::atomic<bool> has_sources{false};
+    /// FEAT-SGT-079 (free33): the highest job that bound this texture (0: none). A source written by an earlier
+    /// job after that bind was recorded copies itself in at its own job (the reader found nothing to copy then).
+    std::atomic<u64> sources_read_job{0};
     /// FEAT-SGT-079 (free30): the picture's writes by version (job << 16 | n), so a reader sees them as of its
     /// job: the latest 64, sorted by version; what older ones left is in the base (per mip * layers + layer once
     /// a write of part of it is dropped; base_all before that). Made at the first write with free30 on; under
@@ -286,6 +291,8 @@ public:
     std::atomic<u64> sampled_frame{0};
     std::atomic<bool> kept{false};
     std::atomic<bool> reused{false};
+    /// FEAT-SGT-079 (free39): the job that retired it (0: none known, or for every job: an unmap).
+    std::atomic<u64> reused_job{0};
     std::atomic<u64> foreign_clock{0};
     /// FEAT-SGT-079 (S5): its number in the command thread's books (0: none yet), and the
     /// uploads recorded for it so far.
@@ -697,8 +704,11 @@ public:
     /// NAT-129: `exact` when the size is what was written (a fill, a CP copy); a storage buffer's
     /// size is only what the shader may write (GT Sport binds its whole scratch pool), so such a
     /// write uploads a target again only when the buffer is about the target's size.
+    /// FEAT-SGT-079 (free32): with `at_job`, a render target a fill set to be cleared (and one a fill covers
+    /// whole though a later job already wrote it) is handed back there, for the filling job to record now.
     void GpuWrote(VAddr address, u64 size, const std::array<u32, 2>* pattern, bool exact,
-                  u64 clock, u64 frame = 0, bool guest_authoritative = false);
+                  u64 clock, u64 frame = 0, bool guest_authoritative = false,
+                  std::vector<ImageEntry*>* at_job = nullptr);
     /// FIX-GT7-036: what wrote over these bytes ends the fills remembered there.
     void ForgetFills(VAddr address, u64 size);
     /// FIX-GT7-130: whether a fill remembered since (nothing wrote there after it) covers
@@ -746,6 +756,26 @@ public:
     std::atomic<u64> upload_frame_now{0};
     /// FEAT-SGT-079 (free8): memory writes older than a picture's last write, left out (GpuWrote).
     std::atomic<u64> older_writes_skipped{0};
+    /// FEAT-SGT-079 (free32): fills an earlier job made, found older than the target's last write, handed back
+    /// to be recorded at their own job instead of left out (counted).
+    std::atomic<u64> older_fills_at_job{0};
+    /// FEAT-SGT-079 (free37): of them, partial fills from a target's start.
+    std::atomic<u64> older_partial_fills_at_job{0};
+    /// FEAT-SGT-079 (free39): lookups by a lower job that found a picture a later job had retired (kept for them).
+    std::atomic<u64> retired_later_found{0};
+    /// FEAT-SGT-079 (free35): older_writes_skipped by kind: [0] fills, [1] copies, [2] storage writes, over a texture of
+    /// memory; [3]-[5] the same over a drawn target.
+    std::array<std::atomic<u64>, 6> older_skipped_kind{};
+    /// FEAT-SGT-079 (free36): [0] partial (part of the picture's memory), [1] whole, [2] over a reused picture.
+    std::array<std::atomic<u64>, 3> older_skipped_shape{};
+    /// Called with SHADGT_RECORDER_B_LOCKTIME=1 only (counting).
+    void NoteOlderSkipped(const ImageEntry& entry, bool fill, bool copy, u64 address, u64 size) {
+        older_skipped_kind[(fill ? 0 : copy ? 1 : 2) + (entry.from_cpu ? 0 : 3)].fetch_add(1, std::memory_order_relaxed);
+        const bool whole = address <= entry.info.guest_address &&
+                           address + size >= entry.info.guest_address + entry.info.guest_size;
+        older_skipped_shape[whole ? 1 : 0].fetch_add(1, std::memory_order_relaxed); // FEAT-SGT-079 (free36)
+        if (entry.reused.load(std::memory_order_relaxed)) older_skipped_shape[2].fetch_add(1, std::memory_order_relaxed);
+    }
     void QueueUploadForUse(ImageEntry& entry) {
         if (s7_hooks.use) [[unlikely]] s7_hooks.use(entry); // FEAT-SGT-079 (S7): a use
         if (entry.from_cpu && UploadDue(entry)) {
@@ -860,7 +890,10 @@ private:
     void LinkTarget(ImageEntry& target);
     void MarkStale(ImageEntry& entry, Stale why);
     /// FIX-157: something else wrote a kept picture's memory.
-    void MarkReused(ImageEntry& entry);
+    /// FEAT-SGT-079 (free39): `for_all` (an unmap) retires it for every job; otherwise for the current job and later.
+    void MarkReused(ImageEntry& entry, bool for_all = false);
+    /// FEAT-SGT-079 (free39): retired for the current job (Free39ReusedOn: not when a later job retired it).
+    bool Retired(const ImageEntry& entry);
     /// FIX-157: GPU work wrote part of a picture's memory other than into the picture.
     void ForeignWrite(ImageEntry& entry, u64 size, bool exact, u64 clock);
 

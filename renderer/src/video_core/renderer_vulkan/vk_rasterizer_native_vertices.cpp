@@ -96,7 +96,8 @@ void NativeRenderer::ResolveVertexBuffers(const GraphicsPipeline& pipeline,
         bool via_near = false; // DIAG-170
         if (near_on && near_allowed && !sampled && base != 0 && sharp_size > 0 &&
             near_generation == buffer_generation && base >= near->begin &&
-            base + sharp_size <= near->end && !near->dirty_any.Any()) { // FEAT-SGT-079: no lock
+            base + sharp_size <= near->end && !near->dirty_any.Any() && // FEAT-SGT-079: no lock
+            !MirrorFilledLater(*near)) { // FEAT-SGT-079 (free34): GuestBuffer below reads it in place
             via_near = true;
             size = sharp_size;
             found = std::pair{vk::Buffer{Handle<VkBuffer_T>(near->buffer->NativeHandle())},

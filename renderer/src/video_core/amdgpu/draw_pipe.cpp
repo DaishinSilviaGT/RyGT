@@ -629,7 +629,7 @@ void DrawPipe::RunSecond() {
             // FEAT-SGT-079 (free4): a draw at level 2 or 3 does not wait for the turn.
             // free10: and with FREE_TURN it does.
             if (!Native::LockTime::FreeSkipsTurn(number) || !IsDrawJob(number)) WaitTurn(1, number);
-            split_counts.taken[1].fetch_add(1, std::memory_order_relaxed);
+            if (Native::LockTime::Timed()) split_counts.taken[1].fetch_add(1, std::memory_order_relaxed); // FEAT-SGT-079 (free32): the 10 s line's count
             t_job_number = number;
             t_job_info = JobInfoOf(number);
             t_job_owner = 1; // FEAT-SGT-079 (free17): this thread's jobs are the second owner's
@@ -1255,7 +1255,7 @@ void DrawPipe::Run(std::stop_token stop) {
                 // FEAT-SGT-079 (free4): a draw at level 2 or 3 does not wait for the turn; other jobs do.
                 // free10: and with FREE_TURN it does.
                 if (!Native::LockTime::FreeSkipsTurn(number) || !IsDrawJob(number)) WaitTurn(0, number);
-                split_counts.taken[0].fetch_add(1, std::memory_order_relaxed);
+                if (Native::LockTime::Timed()) split_counts.taken[0].fetch_add(1, std::memory_order_relaxed); // FEAT-SGT-079 (free32): the 10 s line's count
                 t_job_number = number;
             } else {
                 t_job_number = ++jobs_run; // FEAT-SGT-079: its number in the queueing order

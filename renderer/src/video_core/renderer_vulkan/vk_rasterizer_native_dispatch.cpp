@@ -89,6 +89,14 @@ static std::optional<u64> SameTexelKey(const Shader::Info& cs,
 
 void NativeRenderer::GpuWrote(VAddr address, u64 size, const std::array<u32, 2>* pattern,
                               bool exact) {
+    // FEAT-SGT-079 (free32, Free32On): with the turn skipped, the pending clear a fill leaves on a render target was
+    // taken by whichever job used the picture next in arrival order, and a fill arriving after a later job's draw was
+    // left out (free8): GT7's event-menu track maps showed another tile's map or none, its mirrors flickered. The
+    // filling job records the clears itself, in its own list (its place in job order). It holds `mutex` for them
+    // from here (a draw in its stretch without it takes it; a non-draw job holds it already).
+    const bool at_job = Native::LockTime::Free32On() && pattern;
+    if (at_job) Native::LockTime::FreeTake(Native::LockTime::FreeRewriteWork);
+    std::vector<Native::ImageEntry*> fills_now;
     const u64 clock = NextWriteVersion(1); // NAT-148: when the memory was rewritten
     // A private region can contain GPU-only bytes that a CPU partial write must merge.
     // Remember only a complete directly imported range with no overlapping region.
@@ -116,21 +124,42 @@ void NativeRenderer::GpuWrote(VAddr address, u64 size, const std::array<u32, 2>*
             fill_watched_ranges.emplace_back(VideoCore::PageManager::GetPageAddr(address),
                 VideoCore::PageManager::GetNextPageAddr(address + size - 1));
         }
-        registry->GpuWrote(address, size, pattern, exact, clock, frame, guest_authoritative);
+        registry->GpuWrote(address, size, pattern, exact, clock, frame, guest_authoritative,
+                           at_job ? &fills_now : nullptr);
     }
+    // FEAT-SGT-079 (free32): the filling job's own clears, with no registry or leaf lock held.
+    const auto record_fills = [&] {
+        for (Native::ImageEntry* entry : fills_now) {
+            ApplyRewrite(*entry);
+            // An older fill ApplyRewrite left pending (a queued commit, a volume fill tried again) would be
+            // applied by the next user in arrival order, over the later job's write: left out, as free8 did.
+            if (entry->rewrite == Native::ImageEntry::Rewrite::Clear && entry->rewrite_clock == clock &&
+                clock < entry->write_version.load(std::memory_order_relaxed)) {
+                entry->rewrite = Native::ImageEntry::Rewrite::None;
+                Native::NoteState(entry, Native::StateRewrite); // FEAT-SGT-079 (views2)
+            }
+        }
+    };
     // A fill of a stencil plane: depth images whose stencil is there clear it at next use.
-    std::scoped_lock stencil_lock{stencil_owners_mutex}; // FEAT-SGT-079
+    std::unique_lock stencil_lock{stencil_owners_mutex}; // FEAT-SGT-079
     Native::LockTime::LeafHold leaf_hold_122{Native::LockTime::LeafStencilOwners}; // FEAT-SGT-079 (free26)
     const auto it = stencil_owners.find(address);
     if (it == stencil_owners.end() || !pattern) {
+        stencil_lock.unlock();
+        leaf_hold_122.Leave();
+        record_fills();
         return;
     }
     const u32 lo = (*pattern)[0];
     const bool uniform = (*pattern)[0] == (*pattern)[1] && lo == (lo & 0xffu) * 0x01010101u;
     if (!uniform) {
+        stencil_lock.unlock();
+        leaf_hold_122.Leave();
+        record_fills();
         return;
     }
     for (auto* entry : it->second) {
+        if (at_job && std::ranges::find(fills_now, entry) == fills_now.end()) fills_now.push_back(entry); // free32
         entry->stencil_clear_pending = true;
         NoteOrder(OrderClearPending, entry->info.guest_address); // FEAT-SGT-079 (free13)
         Native::NoteState(entry, Native::StateStencil); // FEAT-SGT-079 (views2)
@@ -138,6 +167,9 @@ void NativeRenderer::GpuWrote(VAddr address, u64 size, const std::array<u32, 2>*
         entry->stencil_clear_value = static_cast<u8>(lo);
         entry->rewrite_clock = std::max(entry->rewrite_clock, clock);
     }
+    stencil_lock.unlock();
+    leaf_hold_122.Leave();
+    record_fills();
 }
 
 const Native::Rhi::Buffer* NativeRenderer::PatternBuffer(u32 lo, u32 hi, u64 bytes) {
@@ -620,7 +652,7 @@ bool NativeRenderer::MetaClearDispatch(const Shader::Info& cs) {
     for (const auto& desc : cs.buffers) {
         const VAddr address = desc.GetSharp(cs).base_address;
         if (!desc.IsSpecial() && desc.is_written && KnownMeta(address)) {
-            NoteClearedMeta(address); // FEAT-SGT-079 (free6): under its own lock
+            NoteClearedMeta(address, true); // FEAT-SGT-079 (free6): under its own lock (free39: from a dispatch)
             cleared = true;
             if (r.FrameDumpActive()) {
                 r.FrameDumpEvent(fmt::format("dispatch: metadata clear {:#x}", address));
@@ -683,7 +715,9 @@ void NativeRenderer::DispatchDirect() {
             reinterpret_cast<std::uintptr_t>(pipeline), 0);
 #endif
     const auto& regs = r.liverpool->DrawRegs();
-    MetaClearDispatch(pipeline->GetStage(Shader::SwStage::Compute));
+    // FEAT-SGT-079 (free39): with Free39On the clear is noted after Begin() below, so a list (and its ring) is open.
+    const bool free39 = Native::LockTime::Free39On();
+    if (!free39) MetaClearDispatch(pipeline->GetStage(Shader::SwStage::Compute));
     if (r.FrameDumpActive()) {
         r.FrameDumpDispatch(pipeline->GetStage(Shader::SwStage::Compute), cs_program,
                             false); // NAT-118
@@ -691,6 +725,7 @@ void NativeRenderer::DispatchDirect() {
     UiHires::DrawMapping().scale = 0.f;
     SyncUiReads(pipeline->GetStages());
     Stream& s = Begin();
+    if (free39) MetaClearDispatch(pipeline->GetStage(Shader::SwStage::Compute));
     const u64 work_before = s.resource_recording_serial;
     DrawBindings& b = NextBindings();
     std::optional<Native::OrderedTiming::Scope> bind_phase; // DIAG-SGT-023
@@ -1273,6 +1308,12 @@ void NativeRenderer::ResolveDraw(const AmdGpu::Regs& regs) {
     if (!src || !dst) {
         return;
     }
+    // FEAT-SGT-079 (free33): the resolve's write copies into the textures a later job already bound, at its end.
+    struct PushScope {
+        NativeRenderer* r;
+        explicit PushScope(NativeRenderer* renderer) : r{renderer} { OpenPushSources(); }
+        ~PushScope() { r->PushSources(); }
+    } push_scope{this};
     // GT7-UW: a resolve of a picture drawn with depth this frame (a race's minimaps are drawn
     // with MSAA and resolved before the HUD shows them) passes that on to its result.
     if (HudSplitOn()) {

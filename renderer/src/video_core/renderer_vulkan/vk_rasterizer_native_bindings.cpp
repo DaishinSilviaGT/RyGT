@@ -205,7 +205,8 @@ bool NativeRenderer::StampRecordMirror(Mirror& mirror, u64 at) {
 // store made since, outside a job, is never moved back; counted as newer).
 void NativeRenderer::StampsApply(const std::vector<std::pair<Native::ImageEntry*, u64>>& textures,
                                  const std::vector<std::pair<void*, u64>>& mirrors) {
-    const u64 from = Native::LockTime::Ticks();
+    const bool timed = Native::LockTime::Timed(); // FEAT-SGT-079 (free32): the ns for the HITS line only
+    const u64 from = timed ? Native::LockTime::Ticks() : 0;
     u64 newer = 0, released = 0, below = 0;
     const auto store = [&](std::atomic<u64>& a, const std::atomic<u64>& sent, u64 at) {
         if (sent.load(std::memory_order_relaxed) < at) ++below;
@@ -229,7 +230,7 @@ void NativeRenderer::StampsApply(const std::vector<std::pair<Native::ImageEntry*
     if (newer) HitAdd(StampNewerSeq, newer);
     if (released) HitAdd(StampReleased, released);
     if (below) HitAdd(StampShadowBelow, below);
-    HitAdd(StampApplyNs, Native::LockTime::Ticks() - from);
+    if (timed) HitAdd(StampApplyNs, Native::LockTime::Ticks() - from);
 }
 
 // A recorder in a job: its records as one marker on its own ring (no new channel: the ring the
@@ -322,15 +323,17 @@ void NativeRenderer::HitApply() {
     if (h.textures.empty() && h.mirrors.empty()) {
         return;
     }
-    const auto start = std::chrono::steady_clock::now();
+    // FEAT-SGT-079 (free32): the clocks feed the HITS line's ns only, read with LOCKTIME=1.
+    const bool timed = Native::LockTime::Timed();
+    const auto start = timed ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
     if (Native::g_stamp_record.load(std::memory_order_relaxed)) { // FEAT-SGT-079 (stamps1)
         const u64 n = h.textures.size() + h.mirrors.size();
         if (AmdGpu::DrawPipe::JobNumber() != h.first_job) HitAdd(StampSentLater, n);
-        const u64 from = Native::LockTime::Ticks();
+        const u64 from = timed ? Native::LockTime::Ticks() : 0;
         if (StampsSend(h.textures, h.mirrors)) {
             HitAdd(StampSends);
             HitAdd(StampSent, n);
-            HitAdd(StampSendNs, Native::LockTime::Ticks() - from);
+            if (timed) HitAdd(StampSendNs, Native::LockTime::Ticks() - from);
             return;
         }
         HitAdd(StampNoRing, n); // stored in place below, as HITS=1
@@ -371,8 +374,10 @@ void NativeRenderer::HitApply() {
     HitAdd(HitApplies);
     HitAdd(HitApplied, applied);
     if (newer) HitAdd(HitNewer, newer);
-    HitAdd(HitApplyNs, u64(std::chrono::duration_cast<std::chrono::nanoseconds>(
-                               std::chrono::steady_clock::now() - start).count()));
+    if (timed) {
+        HitAdd(HitApplyNs, u64(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                   std::chrono::steady_clock::now() - start).count()));
+    }
 }
 
 void NativeRenderer::HitShared(u32 kind) {
@@ -1756,6 +1761,7 @@ void NativeRenderer::BindTextures(const Shader::Info& stage, const AmdGpu::Regs&
                 // sources clean), so none is called: 99% of 46,000 binds a frame in GT7's cockpit
                 // view. A large layered texture's change check is still made, once (the block
                 // makes it twice; the second finds the frame already checked).
+                if (!storage) NoteSourcesRead(*entry); // FEAT-SGT-079 (free33): before the flag is read below
                 bool quiet = QuietTextureBinds() && !storage && read_clean_sources &&
                              !Common::DiagnosticsBuilt && !Native::OrderedTiming::Enabled() &&
                              entry->rewrite == Native::ImageEntry::Rewrite::None &&
@@ -2072,6 +2078,7 @@ void NativeRenderer::BindTextures(const Shader::Info& stage, const AmdGpu::Regs&
             }
             // (part of the textures' time; reported apart; OPT-001: on timed draws only)
             PhaseClock sources_clock{stats.phase_ns[4]};
+            NoteSourcesRead(*entry); // FEAT-SGT-079 (free33)
             RefreshSources(*entry); // NAT-104 (FIX-197: targets too)
         } else if (PartSyncOn()) {
             RefreshSources(*entry); // FIX-210: a store counts as writing all of it

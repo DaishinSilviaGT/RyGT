@@ -363,7 +363,16 @@ std::optional<std::pair<vk::Buffer, u64>> NativeRenderer::GuestBuffer(VAddr addr
             mirror_allowed && memo.generation == buffer_generation &&
             (!memo_r || !memo_r->dirty_any.Any()) && // FEAT-SGT-079: no lock
             (!memo_r || !memo_r->flush_current_any.Any()) && // PERF-GT7-262: held marks there go
-            (!memo_m || !memo_m->dirty_any.Any());
+            (!memo_m || !memo_m->dirty_any.Any()) &&
+            (!memo_m || !MirrorFilledLater(*memo_m)) && // FEAT-SGT-079 (free34): the full lookup reads it in place
+            (!memo_r || !RegionMadeLater(*memo_r)) && // FEAT-SGT-079 (free35): the full lookup (writes noted, reads as of the job)
+            (!memo_r || !Native::LockTime::Free37TakeOn() || [&] { // FEAT-SGT-079 (free37): pages a later job took: the full lookup
+                const u64 job = ClearedMetaJob();
+                return job == 0 || std::atomic_ref<u64>{memo_r->take_job}.load(std::memory_order_relaxed) <= job;
+            }());
+        if (!fresh && memo_r && Native::LockTime::Timed() && RegionMadeLater(*memo_r)) { // FEAT-SGT-079 (free36): counting only
+            memo_later_reroutes.fetch_add(1, std::memory_order_relaxed);
+        }
         if (fresh) {
             lookup_time.Set(Native::LockTime::GuestFresh);
             if (memo_r) {
@@ -595,6 +604,14 @@ std::optional<std::pair<vk::Buffer, u64>> NativeRenderer::GuestBufferLookup(VAdd
         NotePerFrameRegion(*region); // FIX-GT7-122: dropped before the next work binds
         if (address < region->begin || address + size > region->end) {
             region = MakeRegion(address, size, write);
+            if (!region && Ctx().free37_refused) { // FEAT-SGT-079 (free37): a read over a region a later job made
+                Ctx().free37_refused = false;
+                if (Native::LockTime::Timed()) free37_counts[0].fetch_add(1, std::memory_order_relaxed);
+                if (auto own = Free37Own(address, size)) return own; // not remembered (no memo kind set)
+                Ctx().free37_force = true; // not possible as of this job: taken in, as before
+                region = MakeRegion(address, size, write);
+                Ctx().free37_force = false;
+            }
             if (!region && RegionOver(address, size)) {
                 // The failed merge left GPU-authoritative bytes in an overlapping region.
                 // A direct guest-memory fallback would observe or overwrite stale data.
@@ -602,6 +619,36 @@ std::optional<std::pair<vk::Buffer, u64>> NativeRenderer::GuestBufferLookup(VAdd
             }
         }
         if (region) {
+            // FEAT-SGT-079 (free35): a read of a region a later job made (its fill replays after this draw) is bound
+            // as of this job (not remembered: the memo holds the live region), unless this job wrote it: writes and
+            // their reads stay on the live region, as before.
+            if (Native::LockTime::Free35On()) {
+                if (const u64 job = ClearedMetaJob(); job != 0) {
+                    auto& c = Ctx();
+                    if (c.free35_job != job) {
+                        c.free35_written.clear();
+                        c.free35_job = job;
+                    }
+                    const void* const key = region;
+                    const bool wrote = std::ranges::find(c.free35_written, key) != c.free35_written.end();
+                    if (write && !wrote) c.free35_written.push_back(key);
+                    if (!write && RegionMadeLater(*region)) {
+                        if (wrote) {
+                            if (Native::LockTime::Timed()) region_later[6].fetch_add(1, std::memory_order_relaxed);
+                        } else if (auto as_of = RegionAsOfJob(*region, address, size)) {
+                            return as_of;
+                        }
+                    }
+                    if (Native::LockTime::Timed()) { // FEAT-SGT-079 (free36): counting only
+                        if (std::atomic_ref<u64>{region->take_job}.load(std::memory_order_relaxed) > job) {
+                            region_later[4].fetch_add(1, std::memory_order_relaxed);
+                        }
+                        if (region->late_job != 0 && job >= region->late_job) {
+                            region_later[5].fetch_add(1, std::memory_order_relaxed);
+                        }
+                    }
+                }
+            }
             RefreshRegion(*region, address, size);
             NATIVE_DIAGNOSTIC(++stats.region_binds);
             Ctx().memo_kind = MemoKind::Region; // OPT-003

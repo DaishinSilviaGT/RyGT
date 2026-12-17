@@ -921,12 +921,125 @@ inline bool Free29On() {
     }();
     return on;
 }
-/// FEAT-SGT-079 (free30, SHADGT_RECORDER_B_FREE30=0: as free29): a texture made of render targets is brought up to
-/// date as of the reading job (the sources' writes and the copies it holds, by job), not as of arrival.
+/// FEAT-SGT-079 (free30, SHADGT_RECORDER_B_FREE30=1; free32: off by default, it hung the GPU at true level 3): a
+/// texture made of render targets is brought up to date as of the reading job (the sources' writes and the copies it
+/// holds, by job), not as of arrival.
 inline bool Free30On() {
     static const bool on = [] {
         const char* env = std::getenv("SHADGT_RECORDER_B_FREE30");
-        return Free29On() && !(env && env[0] == '0');
+        return Free29On() && env && env[0] == '1';
+    }();
+    return on;
+}
+/// FEAT-SGT-079 (free32, SHADGT_RECORDER_B_FREE32=0: as free31): with the turn skipped (a configured FREE of 2 or
+/// 3), a fill of a render target's memory is recorded in the filling job's own list (its place in job order), not
+/// left pending for whichever job touches the picture next in arrival order; an earlier job's fill that arrives
+/// after a later job's write is recorded too (free8 left it out). =1: only the first half (free8's skip kept).
+inline bool Free32On() {
+    static const bool on = [] {
+        const char* env = std::getenv("SHADGT_RECORDER_B_FREE32");
+        return FreeConfigured() >= 2 && !(env && env[0] == '0');
+    }();
+    return on;
+}
+/// FEAT-SGT-079 (free33, SHADGT_RECORDER_B_FREE33=0: as free32): with the turn skipped (a configured FREE of 2 or 3),
+/// a texture made of render targets (NAT-104) is copied in by the job whose write it needs, not by the next reader
+/// in arrival order: a source written by an earlier job after a later job's bind was recorded copies itself in at its
+/// own job; a reader that copies a later job's write holds it only as of its own job (the flag stays for the later).
+inline bool Free33On() {
+    static const bool on = [] {
+        const char* env = std::getenv("SHADGT_RECORDER_B_FREE33");
+        return FreeConfigured() >= 2 && !(env && env[0] == '0');
+    }();
+    return on;
+}
+/// FEAT-SGT-079 (free34, SHADGT_RECORDER_B_FREE34=0: as free33): with the turn skipped (a configured FREE of 2 or 3),
+/// a buffer mirror whose last fill (its make, or a take of its dirty pages) was recorded by a later job than the
+/// binding draw's is not bound by that draw: the fill replays after it. The draw reads guest memory in place instead.
+inline bool Free34On() {
+    static const bool on = [] {
+        const char* env = std::getenv("SHADGT_RECORDER_B_FREE34");
+        return FreeConfigured() >= 2 && !(env && env[0] == '0');
+    }();
+    return on;
+}
+/// FEAT-SGT-079 (free35, SHADGT_RECORDER_B_FREE35=0: as free34): with the turn skipped (a configured FREE of 2 or 3),
+/// a range bound from a region a later job made (its fill replays after the binding draw) is bound from the region
+/// that make took in (kept by S12 until every lower job is recorded), or read in place where the make copied guest
+/// memory: what that make's copy reads when it runs.
+inline bool Free35On() {
+    static const bool on = [] {
+        const char* env = std::getenv("SHADGT_RECORDER_B_FREE35");
+        return FreeConfigured() >= 2 && !(env && env[0] == '0');
+    }();
+    return on;
+}
+/// FEAT-SGT-079 (free36, SHADGT_RECORDER_B_FREE36=0: as free35): a lower job's make that takes in a region a later
+/// job made (free22) copies guest memory over the pages of that make's sources the CPU wrote and the later region
+/// took, which the sources never saw (see MakeRegion).
+inline bool Free36On() {
+    static const bool on = [] {
+        const char* env = std::getenv("SHADGT_RECORDER_B_FREE36");
+        return FreeConfigured() >= 2 && !(env && env[0] == '0');
+    }();
+    return on;
+}
+/// FEAT-SGT-079 (free37): three parts, each on at FREE=2 or 3 and off with its own switch =0.
+inline bool Free37Part(const char* name) {
+    const char* env = std::getenv(name);
+    return FreeConfigured() >= 2 && !(env && env[0] == '0');
+}
+/// free37 (SHADGT_RECORDER_B_FREE37_OWN=0: as free36): a read whose make would take in a region a later job made is
+/// bound to a buffer of its own, filled as of its job; the later region stays in the map.
+inline bool Free37OwnOn() {
+    static const bool on = Free37Part("SHADGT_RECORDER_B_FREE37_OWN");
+    return on;
+}
+/// free37 (SHADGT_RECORDER_B_FREE37_TAKE=0: as free36): a use at job J of a region whose CPU-written pages a later
+/// job took copies them in again in J's own list.
+inline bool Free37TakeOn() {
+    static const bool on = Free37Part("SHADGT_RECORDER_B_FREE37_TAKE");
+    return on;
+}
+/// free37 (SHADGT_RECORDER_B_FREE37_FILLS=0: as free36): a partial fill from a drawn target's start, older than its
+/// last write, is recorded at its own job like free32's whole fills (not left out).
+inline bool Free37FillsOn() {
+    static const bool on = Free37Part("SHADGT_RECORDER_B_FREE37_FILLS");
+    return on;
+}
+/// FEAT-SGT-079 (free39, SHADGT_RECORDER_B_FREE39=0: as free38): a dispatch that clears a CMASK/HTILE opens its list
+/// before it notes the clear, so the clear goes to the sequencer as a marker at its job; with no list open it was set
+/// at once, in arrival order ("set with no ring", must be 0), where a lower job's pass begin replayed later took it.
+inline bool Free39On() {
+    static const bool on = Free37Part("SHADGT_RECORDER_B_FREE39");
+    return on;
+}
+/// free39 (SHADGT_RECORDER_B_FREE39_REUSED=0: as free38): a picture a job retired from lookups in its frame (FIX-154's
+/// larger target, an image write over a remembered fill, a write over a kept picture) is still found by the lookups of
+/// lower jobs: in job order they come before the retirement. An unmap still retires it for every job.
+inline bool Free39ReusedOn() {
+    static const bool on = Free37Part("SHADGT_RECORDER_B_FREE39_REUSED");
+    return on;
+}
+/// FEAT-SGT-079 (free40, SHADGT_RECORDER_B_FREE40_RUNS=0: as free39): a region page a later job's refresh copied by
+/// changed runs only (its other bytes are the GPU's) has those runs copied in again from guest memory by a lower job's
+/// use, as free37 does for pages copied whole.
+inline bool Free40RunsOn() {
+    static const bool on = Free37Part("SHADGT_RECORDER_B_FREE40_RUNS");
+    return on;
+}
+/// free40 (SHADGT_RECORDER_B_FREE40_MIRROR=0: as free39): a lower job's bind of a mirror whose dirty pages a later job
+/// took (free34 read it in place) binds the mirror, with the pages later jobs took and those still due copied in from
+/// guest memory in its own list. A mirror a later job made is still read in place.
+inline bool Free40MirrorOn() {
+    static const bool on = Free37Part("SHADGT_RECORDER_B_FREE40_MIRROR");
+    return on;
+}
+/// FEAT-SGT-079 (free32): the second half (an older fill recorded at its job, not left out); off with FREE32=1.
+inline bool Free32OlderOn() {
+    static const bool on = [] {
+        const char* env = std::getenv("SHADGT_RECORDER_B_FREE32");
+        return Free32On() && !(env && env[0] == '1');
     }();
     return on;
 }

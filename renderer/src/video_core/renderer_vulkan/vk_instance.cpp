@@ -1164,6 +1164,19 @@ bool Instance::CreateDevice() {
         LOG_WARNING(Render_Vulkan, "FEAT-SGT-079 free15: sequencer checkpoints {}",
                     enabled ? "on (VK_NV_device_diagnostic_checkpoints)" : "asked for, but the driver has none");
     }
+    // FEAT-SGT-079 (free35, SHADGT_STALL_BOOK=1, opt-in): the command records, kept with no checkpoint asked of the
+    // driver, for the stall book the present watchdog prints when it gives up (vk_lost_book.h).
+    if (LostBook::StallBookFull()) {
+        if (!LostBook::notes) LostBook::notes = std::make_unique<LostBook::NoteSlot[]>(LostBook::NoteSlots);
+        if (!LostBook::passes) LostBook::passes = std::make_unique<LostBook::PassNote[]>(LostBook::PassSlots);
+        LOG_WARNING(Render_Vulkan, "FEAT-SGT-079 free35: stall book on (command records kept; printed when the present "
+                                   "watchdog gives up)");
+    } else if (LostBook::StallBookRequested()) { // FEAT-SGT-079 (free38): SHADGT_STALL_BOOK=2
+        LOG_WARNING(Render_Vulkan, "FEAT-SGT-079 free38: light stall book on (each submit's waits and signals only, "
+                                   "nothing per command; printed when the present watchdog gives up)");
+    }
+    LostBook::records.store(LostBook::checkpoints.load(std::memory_order_relaxed) || LostBook::StallBookFull(),
+                            std::memory_order_release);
 #ifdef RYTY_GPU
 #ifndef NDEBUG
     if (Native::GpuCheckpoints::Requested()) {

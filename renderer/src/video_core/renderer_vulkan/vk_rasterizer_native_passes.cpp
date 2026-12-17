@@ -1094,7 +1094,7 @@ void NativeRenderer::ReportHandOver() {
             locks_reported = now;
         }
     }
-    if (PerThreadCtxOn()) {
+    if (PerThreadCtxOn() && Native::LockTime::Timed()) { // free32: its counts are kept only with LOCKTIME=1
         const auto now = std::chrono::steady_clock::now();
         if (now - ctx_reported >= std::chrono::seconds{10}) {
             if (ctx_reported != std::chrono::steady_clock::time_point{}) {
@@ -1649,12 +1649,13 @@ void NativeRenderer::RecorderBDeal(bool dispatch, const AmdGpu::Regs& regs) {
             if (n.Downstream()) { // FEAT-SGT-079: the thread's own owner's context, never the turn
                 const int owner = ThreadOwner();
                 if (RecordContext* own = owner >= 0 ? n.OwnContext(u32(owner)) : nullptr) t_ctx = own;
-                n.ctx_sets.fetch_add(1, std::memory_order_relaxed);
+                // FEAT-SGT-079 (free32): the 10 s line's count only with LOCKTIME=1 (a shared atomic a work otherwise).
+                if (Native::LockTime::Timed()) n.ctx_sets.fetch_add(1, std::memory_order_relaxed);
                 return;
             }
             RecordContext* turn = n.current_context.load(std::memory_order_relaxed);
             t_ctx = turn;
-            n.ctx_sets.fetch_add(1, std::memory_order_relaxed);
+            if (Native::LockTime::Timed()) n.ctx_sets.fetch_add(1, std::memory_order_relaxed); // free32
             RecordContext* expected = AmdGpu::Liverpool::OnSecondRecorder() && n.b_record_context
                                           ? n.b_record_context.get()
                                           : &n.main_record_context;
@@ -1720,22 +1721,27 @@ void NativeRenderer::RecorderBDeal(bool dispatch, const AmdGpu::Regs& regs) {
         if (tag_mode != 0 && chunk != 0) { // the command thread's tag against this rule
             auto& t = chunk_tag_check;
             const u32 tag = AmdGpu::Liverpool::ChunkTag();
+            // FEAT-SGT-079 (free32): the compares and the clock are for the 10 s line, kept only with LOCKTIME=1;
+            // the owner the tag gives (_TAG=2, 3) is behaviour and stays.
+            const bool counted = Native::LockTime::Timed();
             if (tag == 0) {
-                ++t.untagged;
+                if (counted) ++t.untagged;
             } else if (tag == t.last_tag) {
                 // One job recorded in two parts (a draw recorded again for the game's own
                 // anti-aliasing): the tag is the job's, the deal counted it twice.
-                ++t.repeats;
+                if (counted) ++t.repeats;
                 if (tag_mode >= 2) second = (tag & 2) != 0;
             } else {
-                ++t.compared;
-                t.kind += ((tag & 4) != 0) != dispatch;
-                t.place += (tag >> 8) != std::min<u32>(u32(d.index), 0xffffff);
-                t.owner += ((tag & 2) != 0) != second;
+                if (counted) {
+                    ++t.compared;
+                    t.kind += ((tag & 4) != 0) != dispatch;
+                    t.place += (tag >> 8) != std::min<u32>(u32(d.index), 0xffffff);
+                    t.owner += ((tag & 2) != 0) != second;
+                }
                 if (tag_mode >= 2) second = (tag & 2) != 0;
             }
             t.last_tag = tag;
-            const auto now = std::chrono::steady_clock::now();
+            const auto now = counted ? std::chrono::steady_clock::now() : t.reported;
             if (now - t.reported >= std::chrono::seconds{10}) {
                 if (t.reported != std::chrono::steady_clock::time_point{}) {
                     LOG_WARNING(Render_Vulkan,

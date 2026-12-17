@@ -30,6 +30,7 @@
 #include "imgui/renderer/imgui_core.h"
 #include "sdl_window.h"
 #include "video_core/renderer_vulkan/vk_instance.h"
+#include "video_core/renderer_vulkan/vk_lost_book.h" // FEAT-SGT-079 (free35): the stall book
 #include "video_core/renderer_vulkan/vk_swapchain.h"
 
 namespace Vulkan {
@@ -252,6 +253,14 @@ bool os_check = false;
                                      "work it waits for was lost (a GPU reset drops it); closing "
                                      "the game",
                                      what, gpu_seconds);
+                    }
+                    // FEAT-SGT-079 (free35, SHADGT_STALL_BOOK=1): the submits' semaphores now, and the last draws of
+                    // the oldest unfinished ones (asks only for semaphore values, on a thread of its own: a driver that
+                    // does not answer them either cannot keep the game from closing).
+                    if (LostBook::StallBookRequested()) {
+                        const VkDevice raw = static_cast<VkDevice>(device);
+                        std::thread([raw] { LostBook::StallDump(raw); }).detach();
+                        std::this_thread::sleep_for(std::chrono::seconds{2});
                     }
                     Common::Log::Flush();
                     // The fault report asks the driver too, which may not answer either.

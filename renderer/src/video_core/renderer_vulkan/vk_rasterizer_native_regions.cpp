@@ -136,6 +136,15 @@ NativeRenderer::Region* NativeRenderer::MakeRegion(VAddr address, u64 size, bool
     // taken in (the buffer is made before). A check that fails (another job's change in the
     // range; never in turn) drops the buffer and the live plan below is done, counted. One plan
     // in 4 is also compared with the live plan (in turn: the same).
+    // FEAT-SGT-079 (free37, SHADGT_RECORDER_B_FREE37_OWN=0: as free36): a read's make that would take in a region a
+    // later job made is refused here, the map left as it is: the later region keeps what that job and the ones after
+    // it write there (free22's fill could not carry it: the later job's GPU writes replay after this job's copy). The
+    // caller binds a buffer of this job's own (Free37Own). Before the buffer is made, so S14 sees no difference; S15's
+    // execution of a view plan does not take one in either (its check fails, the live plan below refuses).
+    const u64 own_job = AmdGpu::DrawPipe::JobItem() ? 0 : AmdGpu::DrawPipe::JobNumber();
+    const bool own_refuse = !write && own_job != 0 && Native::LockTime::Free37OwnOn() && !Ctx().free37_force;
+    bool refused_late = false;
+    Ctx().free37_refused = false;
     bool s15_done = false;
     if (region_execute) {
         S14Extents view;
@@ -221,6 +230,7 @@ NativeRenderer::Region* NativeRenderer::MakeRegion(VAddr address, u64 size, bool
                 const auto at = std::ranges::lower_bound(plan_taken, it->second.begin, {}, &S14Extent::begin);
                 named &= at != plan_taken.end() && at->begin == it->second.begin &&
                          at->end == it->second.end && at->ptr == &it->second;
+                named &= !(own_refuse && it->second.made_job > own_job); // FEAT-SGT-079 (free37)
                 ++live_count;
             }
             named &= live_count == plan_taken.size();
@@ -304,6 +314,16 @@ NativeRenderer::Region* NativeRenderer::MakeRegion(VAddr address, u64 size, bool
                        !takes_listed(from, to); // FIX-SGT-012
             }, [&](VAddr from, VAddr to) {
             live_replace = true; // FEAT-SGT-079 (S14)
+            if (own_refuse) { // FEAT-SGT-079 (free37)
+                auto at = regions.upper_bound(from);
+                if (at != regions.begin()) --at;
+                for (; at != regions.end() && at->second.begin < to; ++at) {
+                    if (at->second.end > from && at->second.made_job > own_job) {
+                        refused_late = true;
+                        return false;
+                    }
+                }
+            }
             region.begin = from;
             region.end = to;
             // NativeRenderer::mutex serializes region map writers; only hold the
@@ -341,6 +361,7 @@ NativeRenderer::Region* NativeRenderer::MakeRegion(VAddr address, u64 size, bool
         RebuildRegionIndex(); // PERF-SGT-046
         if (action == Native::RegionMergeDisposition::Preserve) {
             if (!kept.empty()) S12Unhold(kept); // FEAT-SGT-079 (free12): not retired here
+            Ctx().free37_refused = refused_late; // FEAT-SGT-079 (free37)
             return nullptr;
         }
     }
@@ -390,14 +411,19 @@ NativeRenderer::Region* NativeRenderer::MakeRegion(VAddr address, u64 size, bool
             continue;
         }
         late_takeins[0].fetch_add(1, std::memory_order_relaxed);
+        if (Native::LockTime::Timed()) { // FEAT-SGT-079 (free36): counting only
+            region.late_job = std::max(region.late_job, old->made_job); // FEAT-SGT-079 (free35)
+            free36_counts[write ? 1 : 0].fetch_add(1, std::memory_order_relaxed);
+        }
         const size_t had = late_sources.size();
         S12KeptOf(old->made_job, old->begin, old->end, late_sources);
         static std::atomic<u32> logged{};
         if (logged.fetch_add(1, std::memory_order_relaxed) < 8) {
             LOG_WARNING(Render_Vulkan,
-                        "FEAT-SGT-079 free22: the make {:#x}-{:#x} of job {} took in {:#x}-{:#x}, made by the higher "
-                        "job {} (filled by its list later): filled from guest memory and {} region(s) that job took in",
-                        begin, end, make_job, old->begin, old->end, old->made_job, late_sources.size() - had);
+                        "FEAT-SGT-079 free22: the make {:#x}-{:#x} ({} {:#x}+{:#x}) of job {} took in {:#x}-{:#x}, made by "
+                        "the higher job {} (filled by its list later): filled from guest memory and {} region(s) that job took in",
+                        begin, end, write ? "write" : "read", address, size, make_job, old->begin, old->end,
+                        old->made_job, late_sources.size() - had);
         }
     }
     std::erase_if(late_sources, [&](const Region* source) {
@@ -414,7 +440,8 @@ NativeRenderer::Region* NativeRenderer::MakeRegion(VAddr address, u64 size, bool
     const vk::Buffer dst{Handle<VkBuffer_T>(region.buffer->NativeHandle())};
     // Initialize only uncovered guest spans. The covered bytes come from the
     // authoritative old GPU buffers below, including their pending CPU dirty pages.
-    for (const auto gap : gaps) {
+    // FEAT-SGT-079 (free36): one guest range copied in, as the gaps are (also used after free22's late sources).
+    const auto copy_guest = [&](Native::RegionInitRange gap) {
         const u64 gap_size = gap.end-gap.begin;
         bool imported = !(region_copy && gap_size <= 64_MB &&
                           InSmallUnimportedMapping(*direct, gap.begin, gap_size)) &&
@@ -439,7 +466,8 @@ NativeRenderer::Region* NativeRenderer::MakeRegion(VAddr address, u64 size, bool
                 offset+=bytes;
             }
         }
-    }
+    };
+    for (const auto gap : gaps) copy_guest(gap);
     // Retain the existing transfer dependency before restoring authoritative data.
     // Planned guest gaps and old GPU ranges are disjoint.
     if (!olds.empty()) {
@@ -449,6 +477,65 @@ NativeRenderer::Region* NativeRenderer::MakeRegion(VAddr address, u64 size, bool
         const VAddr from = std::max(source->begin, begin), to = std::min(source->end, end);
         s.cmd.copyBuffer(vk::Buffer{Handle<VkBuffer_T>(source->buffer->NativeHandle())}, dst,
                          vk::BufferCopy{.srcOffset = from - source->begin, .dstOffset = from - begin, .size = to - from});
+    }
+    // FEAT-SGT-079 (free36, SHADGT_RECORDER_B_FREE36=0: as free35): the pages of those sources the CPU wrote that the
+    // higher job's region took since its make (its refresh copied guest memory into its own buffer: the source kept the
+    // bytes from before; taken_since_make, any copy kind) or that were due in the source are copied from guest memory over them, as the gaps are. The source's
+    // buffer never saw those CPU writes, and the higher region's books no longer had them due, so the new region kept
+    // the old bytes with nothing due until the CPU wrote the pages again (GT7: the ghost car's vertices wrong after
+    // its first load, right after the second). What the higher job's GPU work wrote into its region is still not
+    // carried.
+    if (!late_sources.empty() && Native::LockTime::Free36On()) {
+        std::vector<VAddr> taken_pages;
+        const bool timed = Native::LockTime::Timed();
+        u64 gpu_written = 0;
+        {
+            std::scoped_lock books{write_books_mutex};
+            for (const Region* old : olds) {
+                if (!late(old)) continue;
+                for (const Region* source : late_sources) {
+                    const VAddr from = std::max({source->begin, old->begin, begin});
+                    const VAddr to = std::min({source->end, old->end, end});
+                    if (from >= to) continue;
+                    const auto take = [&](VAddr page) {
+                        if (page + 4096 <= from || page >= to) return;
+                        taken_pages.push_back(page);
+                        if (timed && (old->gpu_pages->contains(page) || source->gpu_pages->contains(page))) {
+                            ++gpu_written; // the whole-page copy may overwrite what GPU work wrote there
+                        }
+                    };
+                    for (const VAddr page : source->dirty_pages) take(page);
+                    if (old->taken_since_make) {
+                        for (const VAddr page : *old->taken_since_make) take(page);
+                    }
+                }
+            }
+        }
+        std::ranges::sort(taken_pages);
+        taken_pages.erase(std::unique(taken_pages.begin(), taken_pages.end()), taken_pages.end());
+        if (!taken_pages.empty()) {
+            s.list->Barrier(Native::Rhi::ScopeTransfer, Native::Rhi::ScopeTransfer); // over the source copies
+            u64 runs = 0;
+            for (size_t i = 0; i < taken_pages.size();) {
+                size_t j = i + 1;
+                while (j < taken_pages.size() && taken_pages[j] == taken_pages[j - 1] + 4096) ++j;
+                const VAddr from = std::max(taken_pages[i], begin);
+                const VAddr to = std::min(taken_pages[j - 1] + 4096, end);
+                if (from < to) {
+                    copy_guest({from, to});
+                    ++runs;
+                }
+                i = j;
+            }
+            if (Native::LockTime::Timed()) {
+                free36_counts[2].fetch_add(1, std::memory_order_relaxed);
+                free36_counts[3].fetch_add(taken_pages.size(), std::memory_order_relaxed);
+                free36_counts[4].fetch_add(runs, std::memory_order_relaxed);
+                free36_counts[6].fetch_add(gpu_written, std::memory_order_relaxed);
+            }
+        } else if (Native::LockTime::Timed()) {
+            free36_counts[5].fetch_add(1, std::memory_order_relaxed);
+        }
     }
     for (Region* const old_ptr : olds) {
         Region& old = *old_ptr;
@@ -472,6 +559,26 @@ NativeRenderer::Region* NativeRenderer::MakeRegion(VAddr address, u64 size, bool
         }
         region.dirty_sorted = false;
         region.dirty_any.Set(!region.dirty_pages.empty());
+        if (old.take_jobs) { // FEAT-SGT-079 (free37): carried as the page books are
+            if (!region.take_jobs) region.take_jobs = std::make_unique<std::unordered_map<VAddr, u64>>();
+            for (const auto& [page, taken] : *old.take_jobs) {
+                if (page < begin || page >= end) continue;
+                u64& now = (*region.take_jobs)[page];
+                now = std::max(now, taken);
+            }
+            region.take_job = std::max(region.take_job, std::atomic_ref<u64>{old.take_job}.load(std::memory_order_relaxed));
+        }
+        if (old.take_runs) { // FEAT-SGT-079 (free40): as take_jobs
+            if (!region.take_runs) {
+                region.take_runs = std::make_unique<std::unordered_map<VAddr, std::pair<u64, std::array<u64, 4>>>>();
+            }
+            for (const auto& [page, runs] : *old.take_runs) {
+                if (page < begin || page >= end) continue;
+                auto& now = (*region.take_runs)[page];
+                if (runs.first > now.first) now = runs;
+            }
+            region.take_job = std::max(region.take_job, std::atomic_ref<u64>{old.take_job}.load(std::memory_order_relaxed));
+        }
     }
     // PERF-GT7-262 (SHADGT_FLUSH_REGION_CURRENT): marks held for old regions over it are filed
     // on this one (their flush copied into an old buffer, whose copy here it may follow; or the
@@ -494,6 +601,14 @@ NativeRenderer::Region* NativeRenderer::MakeRegion(VAddr address, u64 size, bool
 #endif
     NoteHistory(begin, end - begin, 10, olds.size()); // DIAG-187 (diagnosis)
     region.made_job = make_job; // FEAT-SGT-079 (free20)
+    // FEAT-SGT-079 (free35): where no region was before this make (guest memory only: not where a higher job's
+    // region taken in was filled from guest memory too), for a lower job's bind (see RegionAsOfJob).
+    if (make_job != 0 && Native::LockTime::Free35On()) {
+        std::vector<Native::RegionInitRange> all_olds;
+        all_olds.reserve(olds.size());
+        for (const Region* old : olds) all_olds.push_back({old->begin, old->end});
+        for (const auto gap : Native::RegionInitGaps(begin, end, all_olds)) region.made_gaps.emplace_back(gap.begin, gap.end);
+    }
     std::unique_lock map_lock{buffer_map_mutex}; // OPT-010
     NoteOwnedMapChange(); // PERF-GT7-133
     auto [it, inserted] = regions.emplace(begin, std::move(region));
@@ -997,14 +1112,500 @@ bool NativeRenderer::CopiedMirrors() const {
     return enabled && direct && direct->ImportsRefused();
 }
 
-bool NativeRenderer::RefreshMirror(Mirror& mirror) {
-    Native::OrderedTiming::Scope ordered_timing{Native::OrderedTiming::RefreshMirror}; // DIAG-SGT-023
+// FEAT-SGT-079 (free34): a mirror is filled in the list of the job that made it or took its dirty pages, at that job's
+// place on the GPU. With the turn skipped a lower job can arrive after a higher one did that (a regrown mirror the
+// lower job's view answers from the live index; pages the higher job took first): bound, its draw would read the
+// buffer before that fill (another range's bytes in a reused buffer, or the pages before the CPU's write). The fill's
+// job is kept on the mirror; a lower job's draw reads guest memory in place instead (job numbers only: nothing waits).
+bool NativeRenderer::MirrorFilledLater(const Mirror& mirror) {
+    if (!Native::LockTime::Free34On()) return false;
+    const u64 job = ClearedMetaJob();
+    if (job == 0) return false;
+    // The taker stores its job before it clears the dirty flag (under the books lock): read after the flag.
+    return std::atomic_ref<u64>{const_cast<u64&>(mirror.filled_job)}.load(std::memory_order_seq_cst) > job;
+}
+
+void NativeRenderer::NoteMirrorFilled(Mirror& mirror, u8 kind) {
+    if (!Native::LockTime::Free34On()) return;
+    const u64 job = ClearedMetaJob();
+    if (job == 0) {
+        mirror_later[3].fetch_add(1, std::memory_order_relaxed);
+        return;
+    }
+    std::atomic_ref<u64> filled{mirror.filled_job};
+    u64 seen = filled.load(std::memory_order_relaxed);
+    while (seen < job && !filled.compare_exchange_weak(seen, job, std::memory_order_seq_cst)) {
+    }
+    if (seen <= job) std::atomic_ref<u8>{mirror.filled_kind}.store(kind, std::memory_order_relaxed);
+    if (kind == 1) { // FEAT-SGT-079 (free40): the make's job, apart from later takes
+        std::atomic_ref<u64> made{mirror.made_job};
+        u64 had = made.load(std::memory_order_relaxed);
+        while (had < job && !made.compare_exchange_weak(had, job, std::memory_order_seq_cst)) {
+        }
+    }
+}
+
+bool NativeRenderer::MirrorRefusedLater(const Mirror& mirror) {
+    if (!MirrorFilledLater(mirror)) return false;
+    mirror_later[0].fetch_add(1, std::memory_order_relaxed);
+    if (std::atomic_ref<u8>{const_cast<u8&>(mirror.filled_kind)}.load(std::memory_order_relaxed) == 2) {
+        mirror_later[1].fetch_add(1, std::memory_order_relaxed);
+        if (mirror.dirty_any.Any()) mirror_later[2].fetch_add(1, std::memory_order_relaxed);
+    }
+    return true;
+}
+
+// FEAT-SGT-079 (free35): the region half of free34. A region is filled by the list of the job that made it (its copy of
+// the regions it took in and of guest memory), at that job's place on the GPU. With the turn skipped a lower job can
+// arrive after a higher one made a region over the range it reads (free10's "took out the extent that the higher job
+// made"): bound, its draw reads the new buffer before that fill. As of the lower job the range was in the regions the
+// make took in (S12 keeps them, buffers whole, until every lower job is recorded) or in guest memory (no region there
+// before the make, none taken out by a higher job kept over it): a read is bound there instead. Job numbers only: nothing waits, no order is asked.
+bool NativeRenderer::RegionMadeLater(const Region& region) {
+    if (!Native::LockTime::Free35On()) return false;
+    const u64 job = ClearedMetaJob();
+    return job != 0 && region.made_job > job; // made_job is set before the region is published
+}
+
+void NativeRenderer::NoteRegionTaken(Region& region) {
+    if (!Native::LockTime::Free35On() || !Native::LockTime::Timed()) return; // FEAT-SGT-079 (free36): counting only
+    const u64 job = ClearedMetaJob();
+    if (job == 0) return;
+    std::atomic_ref<u64> taken{region.take_job};
+    u64 seen = taken.load(std::memory_order_relaxed);
+    while (seen < job && !taken.compare_exchange_weak(seen, job, std::memory_order_relaxed)) {
+    }
+}
+
+std::optional<std::pair<vk::Buffer, u64>> NativeRenderer::RegionAsOfJob(const Region& region, VAddr address, u64 size) {
+    const u64 job = ClearedMetaJob();
+    const VAddr end = address + size;
+    const auto count = [&](u32 i) { // FEAT-SGT-079 (free36): counting only (LOCKTIME=1)
+        if (Native::LockTime::Timed()) region_later[i].fetch_add(1, std::memory_order_relaxed);
+    };
+    const Region* at = &region; // made by a job above this one
+    for (u32 hop = 0; hop < 8; ++hop) {
+        // Guest memory there before the make: in place, as the make's own copy reads it.
+        const bool in_gap = std::ranges::any_of(at->made_gaps, [&](const auto& g) {
+            return g.first <= address && end <= g.second;
+        });
+        // Only with nothing a higher job (or a drop with no job) took out kept over it: a region gone since may have
+        // held GPU data there that guest memory lacks.
+        if (in_gap && S12() && !S12KeptAbove(job, address, end)) { // (without S12 nothing taken out is known)
+            auto* direct = r.buffer_cache.GetDirectMemory();
+            if (direct && direct->EnsureImported(address, size)) {
+                if (const auto found = direct->FindBuffer(address, size)) {
+                    count(1);
+                    Ctx().last_bound = Bound::InPlace;
+                    return std::pair{found->first->Handle(), found->second};
+                }
+            }
+            count(2);
+            return std::nullopt;
+        }
+        if (in_gap) { // a region taken out above this job may have been there
+            count(3);
+            return std::nullopt;
+        }
+        if (std::ranges::any_of(at->made_gaps, [&](const auto& g) { return g.first < end && address < g.second; })) {
+            count(2); // part guest memory, part a region taken in
+            return std::nullopt;
+        }
+        std::vector<const Region*> sources;
+        S12KeptOf(at->made_job, address, end, sources);
+        if (sources.size() != 1) {
+            count(sources.empty() ? 3 : 2);
+            return std::nullopt;
+        }
+        const Region* source = sources.front();
+        if (source->begin > address || source->end < end) {
+            count(2);
+            return std::nullopt;
+        }
+        if (source->made_job > job) { // made by a later job as well: what that make took in
+            at = source;
+            continue;
+        }
+        bool due = false;
+        {
+            std::scoped_lock books{write_books_mutex};
+            due = std::ranges::any_of(source->dirty_pages, [&](VAddr page) { return page < end && page + 4096 > address; });
+        }
+        if (due) {
+            count(3);
+            return std::nullopt;
+        }
+        count(0);
+        Ctx().last_bound = Bound::Region;
+        return std::pair{vk::Buffer{Handle<VkBuffer_T>(source->buffer->NativeHandle())}, u64{address - source->begin}};
+    }
+    count(3);
+    return std::nullopt;
+}
+
+void NativeRenderer::CopyGuestInto(Stream& s, vk::Buffer dst, VAddr dst_begin, VAddr from, VAddr to) {
+    // FEAT-SGT-079 (free37): as MakeRegion's gaps: read at GPU time through an imported view, else copied now.
+    auto* direct = r.buffer_cache.GetDirectMemory();
+    const u64 bytes_all = to - from;
+    bool imported = direct && direct->EnsureImported(from, bytes_all);
+    if (imported) {
+        imported = direct->ForEachPart(from, bytes_all, [&](const VideoCore::Buffer& view, u64 view_offset, u64 offset, u64 bytes) {
+            s.cmd.copyBuffer(view.Handle(), dst,
+                             vk::BufferCopy{.srcOffset = view_offset, .dstOffset = from - dst_begin + offset, .size = bytes});
+        });
+    }
+    if (!imported) {
+        s.list->Barrier(Native::Rhi::ScopeTransfer, Native::Rhi::ScopeTransfer); // over any partial copy
+        for (u64 offset = 0; offset < bytes_all;) {
+            const u64 bytes = NativeRegionUploadStep(bytes_all - offset, ChunkSize());
+            const auto [upload, upload_offset, data] = Allocate(bytes, 4);
+            r.memory->CopySparseMemory(from + offset, data, bytes);
+            s.cmd.copyBuffer(upload, dst,
+                             vk::BufferCopy{.srcOffset = upload_offset, .dstOffset = from - dst_begin + offset, .size = bytes});
+            offset += bytes;
+        }
+    }
+}
+
+// FEAT-SGT-079 (free37, SHADGT_RECORDER_B_FREE37_OWN=0: as free36): free22's take-in could not carry what the later
+// job (and the ones after it) wrote into its region by GPU work: their commands replay after this job's copy, and from
+// then on every job above them bound the new region without those bytes (free36's page copy never had a page to copy:
+// the bytes were GPU-written). The make is refused for a read (MakeRegion) and the read gets a buffer of its own, filled
+// as of its job: regions made by this job or lower from their buffers (refreshed first), a later job's region from
+// what its make took in (S12 keeps it until this job is recorded) and guest memory where nothing was before it, ranges
+// with no region from guest memory. Nothing to wait for, no order asked: by job numbers.
+std::optional<std::pair<vk::Buffer, u64>> NativeRenderer::Free37Own(VAddr address, u64 size) {
+    const u64 job = ClearedMetaJob();
+    const VAddr end = address + size;
+    const auto count = [&](u32 i, u64 n = 1) {
+        if (Native::LockTime::Timed()) free37_counts[i].fetch_add(n, std::memory_order_relaxed);
+    };
+    if (job == 0 || size == 0 || size > 256_MB || !S12() || Ctx().commit.queueing || !r.buffer_cache.GetDirectMemory()) {
+        count(2);
+        return std::nullopt;
+    }
+    struct Over {
+        Region* region;
+        VAddr from, to;
+    };
+    std::vector<Over> over;
+    {
+        std::shared_lock map_lock{buffer_map_mutex};
+        auto it = regions.upper_bound(address);
+        if (it != regions.begin() && std::prev(it)->second.end > address) --it;
+        for (; it != regions.end() && it->second.begin < end; ++it) {
+            if (it->second.end <= address) continue;
+            over.push_back({&it->second, std::max(it->second.begin, address), std::min(it->second.end, end)});
+        }
+    }
+    struct Part {
+        VAddr from, to;
+        const Region* source; ///< null: guest memory
+    };
+    std::vector<Part> parts;
+    std::vector<VAddr> overlay; // pages copied from guest memory over a source copy (CPU writes the source never saw)
+    std::vector<Region*> lower;
+    const auto guest = [&](VAddr from, VAddr to) {
+        if (from >= to) return true;
+        if (S12KeptAbove(job, from, to)) return false; // a region taken out above this job may have held GPU bytes
+        parts.push_back({from, to, nullptr});
+        return true;
+    };
+    VAddr at = address;
+    for (const Over& o : over) {
+        if (!guest(at, o.from)) {
+            count(2);
+            return std::nullopt;
+        }
+        at = o.to;
+        if (o.region->made_job <= job) {
+            lower.push_back(o.region);
+            parts.push_back({o.from, o.to, o.region});
+            continue;
+        }
+        // A later job's region: as of this job, what its make took in and the guest memory it filled from.
+        std::vector<std::pair<VAddr, VAddr>> pieces;
+        for (const auto& [g_begin, g_end] : o.region->made_gaps) {
+            const VAddr from = std::max(g_begin, o.from), to = std::min(g_end, o.to);
+            if (from >= to) continue;
+            if (!guest(from, to)) {
+                count(2);
+                return std::nullopt;
+            }
+            pieces.emplace_back(from, to);
+        }
+        std::vector<const Region*> sources;
+        S12KeptOf(o.region->made_job, o.from, o.to, sources);
+        for (const Region* source : sources) {
+            const VAddr from = std::max(source->begin, o.from), to = std::min(source->end, o.to);
+            if (from >= to) continue;
+            if (source->made_job > job) { // made later as well (no chain followed)
+                count(2);
+                return std::nullopt;
+            }
+            parts.push_back({from, to, source});
+            pieces.emplace_back(from, to);
+            std::scoped_lock books{write_books_mutex};
+            for (const VAddr page : source->dirty_pages) {
+                if (page + 4096 > from && page < to) overlay.push_back(page);
+            }
+            if (o.region->taken_since_make) {
+                for (const VAddr page : *o.region->taken_since_make) {
+                    if (page + 4096 > from && page < to) overlay.push_back(page);
+                }
+            }
+        }
+        std::ranges::sort(pieces);
+        VAddr covered = o.from;
+        for (const auto& [from, to] : pieces) {
+            if (from > covered) break;
+            covered = std::max(covered, to);
+        }
+        if (covered < o.to) { // part of it in nothing its make took in and in no gap: not known as of this job
+            count(2);
+            return std::nullopt;
+        }
+    }
+    if (!guest(at, end)) {
+        count(2);
+        return std::nullopt;
+    }
+    for (Region* region : lower) {
+        const VAddr from = std::max(region->begin, address), to = std::min(region->end, end);
+        RefreshRegion(*region, from, to - from);
+    }
+    auto buffer = device->CreateBuffer({.size = size,
+        .usage = Native::Rhi::BufferUsageStorage | Native::Rhi::BufferUsageVertex | Native::Rhi::BufferUsageIndex |
+                 Native::Rhi::BufferUsageIndirect | Native::Rhi::BufferUsageTransferSrc |
+                 Native::Rhi::BufferUsageTransferDst,
+        .memory = Native::Rhi::MemoryKind::DeviceLocal, .name = "free37 own"});
+    if (!buffer) {
+        count(2);
+        return std::nullopt;
+    }
+    const vk::Buffer dst{Handle<VkBuffer_T>(buffer->NativeHandle())};
+    Native::LockTime::NoteFreeRead(Native::LockTime::FreeRegionWork); // as a refresh's copies (a draw takes `mutex`)
+    Stream& s = Begin();
+    GlobalBarrier();
+    for (const Part& part : parts) {
+        if (!part.source) continue;
+        s.cmd.copyBuffer(vk::Buffer{Handle<VkBuffer_T>(part.source->buffer->NativeHandle())}, dst,
+                         vk::BufferCopy{.srcOffset = part.from - part.source->begin, .dstOffset = part.from - address,
+                                        .size = part.to - part.from});
+    }
+    for (const Part& part : parts) {
+        if (!part.source) CopyGuestInto(s, dst, address, part.from, part.to);
+    }
+    std::ranges::sort(overlay);
+    overlay.erase(std::unique(overlay.begin(), overlay.end()), overlay.end());
+    if (!overlay.empty()) {
+        s.list->Barrier(Native::Rhi::ScopeTransfer, Native::Rhi::ScopeTransfer); // over the source copies
+        for (size_t i = 0; i < overlay.size();) {
+            size_t j = i + 1;
+            while (j < overlay.size() && overlay[j] == overlay[j - 1] + 4096) ++j;
+            const VAddr from = std::max(overlay[i], address), to = std::min(overlay[j - 1] + 4096, end);
+            if (from < to) CopyGuestInto(s, dst, address, from, to);
+            i = j;
+        }
+        count(3, overlay.size());
+    }
+    s.buffers_written = true;
+    s.keep.push_back(std::move(buffer)); // freed once the list ran
+    count(1);
+    Ctx().last_bound = Bound::Region;
+    return std::pair{dst, u64{0}};
+}
+
+// FEAT-SGT-079 (free37, SHADGT_RECORDER_B_FREE37_TAKE=0: as free36): with the turn skipped a later job can take a
+// region's CPU-written pages first (its refresh copies them in its own list, which replays after this one); this job
+// then finds nothing due and its draws read the bytes from before the CPU write ([4]: "region binds after a later
+// job's page take"). The pages a later job took are copied in again from guest memory in this job's list. By job
+// numbers only (the later job's copy of the same bytes stays).
+void NativeRenderer::Free37Retake(Region& region, VAddr address, u64 size) {
+    const u64 job = ClearedMetaJob();
+    if (job == 0 || std::atomic_ref<u64>{region.take_job}.load(std::memory_order_relaxed) <= job) return;
+    if (Ctx().commit.queueing) return; // the queued refresh comes here again at the commit
+    const VAddr from = std::max(address, region.begin), to = std::min(region.end, address + size);
+    if (from >= to) return;
+    auto& c = Ctx();
+    if (c.free37_job != job) {
+        c.free37_retaken.clear();
+        c.free37_job = job;
+    }
+    std::vector<VAddr> pages;
+    std::vector<std::pair<VAddr, std::array<u64, 4>>> run_pages; // FEAT-SGT-079 (free40)
+    u64 gpu_written = 0;
+    {
+        std::scoped_lock books{write_books_mutex};
+        if (region.take_runs && Native::LockTime::Free40RunsOn()) { // FEAT-SGT-079 (free40): pages taken by runs
+            const u64 range_pages = (to - Common::AlignDown(from, 4096) + 4095) / 4096;
+            const auto later_runs = [&](VAddr page, const std::pair<u64, std::array<u64, 4>>& runs) {
+                if (runs.first > job) run_pages.emplace_back(page, runs.second);
+            };
+            if (region.take_runs->size() < range_pages) {
+                for (const auto& [page, runs] : *region.take_runs) {
+                    if (page + 4096 > from && page < to) later_runs(page, runs);
+                }
+            } else {
+                for (VAddr page = Common::AlignDown(from, 4096); page < to; page += 4096) {
+                    if (const auto it = region.take_runs->find(page); it != region.take_runs->end()) {
+                        later_runs(page, it->second);
+                    }
+                }
+            }
+        }
+        if (!region.take_jobs) goto books_read;
+        const auto later = [&](VAddr page, u64 taken) {
+            if (taken <= job) return;
+            pages.push_back(page);
+            if (region.gpu_pages->contains(page)) ++gpu_written;
+        };
+        const u64 range_pages = (to - Common::AlignDown(from, 4096) + 4095) / 4096;
+        if (region.take_jobs->size() < range_pages) {
+            for (const auto& [page, taken] : *region.take_jobs) {
+                if (page + 4096 > from && page < to) later(page, taken);
+            }
+        } else {
+            for (VAddr page = Common::AlignDown(from, 4096); page < to; page += 4096) {
+                if (const auto it = region.take_jobs->find(page); it != region.take_jobs->end()) later(page, it->second);
+            }
+        }
+    }
+books_read:
+    const auto retaken = [&](VAddr page) {
+        return std::ranges::find(c.free37_retaken, std::pair{region.begin, page}) != c.free37_retaken.end();
+    };
+    std::erase_if(pages, retaken);
+    std::ranges::sort(pages);
+    // FEAT-SGT-079 (free40): a page copied whole here, or already this job, needs no runs.
+    std::erase_if(run_pages, [&](const auto& run) {
+        return retaken(run.first) || std::ranges::binary_search(pages, run.first);
+    });
+    if (pages.empty() && run_pages.empty()) return;
+    for (const VAddr page : pages) c.free37_retaken.emplace_back(region.begin, page);
+    for (const auto& run : run_pages) c.free37_retaken.emplace_back(region.begin, run.first);
+    Native::LockTime::NoteFreeRead(Native::LockTime::FreeRegionWork); // as the refresh's own copies (a draw takes `mutex`)
+    const vk::Buffer dst{Handle<VkBuffer_T>(region.buffer->NativeHandle())};
+    Stream& s = Begin();
+    GlobalBarrier();
+    for (size_t i = 0; i < pages.size();) {
+        size_t j = i + 1;
+        while (j < pages.size() && pages[j] == pages[j - 1] + 4096) ++j;
+        const VAddr run_from = std::max(pages[i], region.begin), run_to = std::min(pages[j - 1] + 4096, region.end);
+        if (run_from < run_to) CopyGuestInto(s, dst, region.begin, run_from, run_to);
+        i = j;
+    }
+    u64 run_bytes = 0;
+    for (const auto& [page, mask] : run_pages) { // FEAT-SGT-079 (free40): each run of set pieces
+        for (u32 piece = 0; piece < 256;) {
+            if (!(mask[piece / 64] >> (piece % 64) & 1)) {
+                ++piece;
+                continue;
+            }
+            u32 last = piece + 1;
+            while (last < 256 && (mask[last / 64] >> (last % 64) & 1)) ++last;
+            const VAddr run_from = std::max(page + piece * 16, region.begin);
+            const VAddr run_to = std::min({page + VAddr{last} * 16, region.end, page + 4096});
+            if (run_from < run_to) {
+                CopyGuestInto(s, dst, region.begin, run_from, run_to);
+                run_bytes += run_to - run_from;
+            }
+            piece = last;
+        }
+    }
+    s.buffers_written = true;
+    if (Native::LockTime::Timed() && !run_pages.empty()) {
+        free40_counts[0].fetch_add(1, std::memory_order_relaxed);
+        free40_counts[1].fetch_add(run_pages.size(), std::memory_order_relaxed);
+        free40_counts[2].fetch_add(run_bytes, std::memory_order_relaxed);
+    }
+    if (Native::LockTime::Timed() && !pages.empty()) {
+        free37_counts[4].fetch_add(1, std::memory_order_relaxed);
+        free37_counts[5].fetch_add(pages.size(), std::memory_order_relaxed);
+        free37_counts[6].fetch_add(gpu_written, std::memory_order_relaxed);
+    }
+}
+
+// FEAT-SGT-079 (free40, SHADGT_RECORDER_B_FREE40_MIRROR=0: as free39): free34 read a lower job's bind of a mirror in
+// place once a later job took its dirty pages (the take's copy is in the later job's list, which replays after this
+// one). In place the GPU reads guest memory as it is at replay, not the mirror the job's earlier work left. Here the
+// mirror is bound instead, with the pages later jobs took and the pages still due copied in from guest memory in this
+// job's list (left due for their taker; once per page and job). A mirror a later job made holds nothing as of this job:
+// still read in place. Job numbers only: nothing waits.
+bool NativeRenderer::Free40MirrorAsOf(Mirror& mirror) {
+    if (!Native::LockTime::Free40MirrorOn()) return false;
+    const auto in_place = [&] {
+        if (Native::LockTime::Timed()) free40_counts[5].fetch_add(1, std::memory_order_relaxed);
+        return false;
+    };
+    const u64 job = ClearedMetaJob();
+    if (job == 0 || !mirror.buffer) return in_place();
+    // Bindings being queued: done at the commit (RefreshMirror again, with queueing off), as a take is.
+    if (Ctx().commit.queueing) {
+        if (Ctx().stream.list && QueueCommit(CommitKind::RefreshMirror, &mirror)) return true;
+        return in_place();
+    }
+    if (std::atomic_ref<u64>{mirror.made_job}.load(std::memory_order_seq_cst) > job) return in_place();
+    if (!r.buffer_cache.GetDirectMemory()) return in_place();
+    auto& c = Ctx();
+    if (c.free40_job != job) {
+        c.free40_mirror_retaken.clear();
+        c.free40_job = job;
+    }
+    std::vector<VAddr> pages;
+    bool later = false;
+    {
+        std::scoped_lock books{write_books_mutex};
+        if (mirror.take_jobs) {
+            for (const auto& [page, taken] : *mirror.take_jobs) {
+                if (taken > job) pages.push_back(page), later = true;
+            }
+        }
+        pages.insert(pages.end(), mirror.dirty_pages.begin(), mirror.dirty_pages.end());
+    }
+    if (!later && pages.empty()) return in_place(); // the later fill's pages are not in the book
+    std::ranges::sort(pages);
+    pages.erase(std::unique(pages.begin(), pages.end()), pages.end());
+    const VAddr mirror_begin = mirror.begin, mirror_end = mirror.end;
+    std::erase_if(pages, [&](VAddr page) {
+        return page + 4096 <= mirror_begin || page >= mirror_end ||
+               std::ranges::find(c.free40_mirror_retaken, std::pair{mirror_begin, page}) != c.free40_mirror_retaken.end();
+    });
+    Native::LockTime::NoteFreeRead(Native::LockTime::FreeMirrorDirty); // as a take's copies (a draw takes `mutex`)
+    const u64 generation = buffer_generation;
+    Stream& s = Begin();
+    if (buffer_generation != generation || MirrorHolding(mirror_begin, mirror_end - mirror_begin) != &mirror) {
+        return in_place(); // the maps changed at Begin
+    }
+    if (!pages.empty()) {
+        GlobalBarrier();
+        const vk::Buffer dst{Handle<VkBuffer_T>(mirror.buffer->NativeHandle())};
+        for (size_t i = 0; i < pages.size();) {
+            size_t j = i + 1;
+            while (j < pages.size() && pages[j] == pages[j - 1] + 4096) ++j;
+            const VAddr from = std::max(pages[i], mirror_begin), to = std::min(pages[j - 1] + 4096, mirror_end);
+            if (from < to) CopyGuestInto(s, dst, mirror_begin, from, to);
+            i = j;
+        }
+        for (const VAddr page : pages) c.free40_mirror_retaken.emplace_back(mirror_begin, page);
+        s.buffers_written = true;
+    }
+    if (Native::LockTime::Timed()) {
+        free40_counts[3].fetch_add(1, std::memory_order_relaxed);
+        free40_counts[4].fetch_add(pages.size(), std::memory_order_relaxed);
+    }
+    return true;
+}
+
+bool NativeRenderer::RefreshMirror(Mirror& mirror) {    Native::OrderedTiming::Scope ordered_timing{Native::OrderedTiming::RefreshMirror}; // DIAG-SGT-023
     { Native::CpuStackRegistry::Lease lease{Native::CpuStacks()};
       if (!lease.Allowed(mirror.begin, mirror.end)) return false; }
     if (!mirror.dirty_any.Any()) { // FEAT-SGT-079: the per-bind test, with no lock
+        if (MirrorRefusedLater(mirror)) return Free40MirrorAsOf(mirror); // FEAT-SGT-079 (free34; free40: as of the job)
         if (map_count) MapReadPages(MapMirrorDirty, mirror.begin, mirror.end, MapValue); // FEAT-SGT-079
         return true;
     }
+    if (MirrorRefusedLater(mirror)) return Free40MirrorAsOf(mirror); // FEAT-SGT-079 (free34): pages left for the later job
     Native::LockTime::NoteFreeRead(Native::LockTime::FreeMirrorDirty); // FEAT-SGT-079 (free1)
     // PERF-SGT-062: with a list open (no Begin() that could make or drop mirrors), the pages are
     // copied at the commit; a failure there binds the work again at once.
@@ -1027,9 +1628,19 @@ bool NativeRenderer::RefreshMirror(Mirror& mirror) {
     {
         std::scoped_lock books{write_books_mutex}; // FEAT-SGT-079
         pages.swap(mirror.dirty_pages);
+        // FEAT-SGT-079 (free34): the take's job before the flag is cleared (a reader that finds it clear sees it).
+        if (!pages.empty()) NoteMirrorFilled(mirror, 2);
+        if (const u64 job = ClearedMetaJob(); job != 0 && !pages.empty() && Native::LockTime::Free40MirrorOn()) {
+            if (!mirror.take_jobs) mirror.take_jobs = std::make_unique<std::unordered_map<VAddr, u64>>();
+            for (const VAddr page : pages) { // FEAT-SGT-079 (free40): for lower jobs' binds (Free40MirrorAsOf)
+                u64& taken = (*mirror.take_jobs)[page];
+                taken = std::max(taken, job);
+            }
+        }
         mirror.dirty_any.Set(false);
     }
     if (pages.empty()) {
+        if (MirrorRefusedLater(mirror)) return Free40MirrorAsOf(mirror); // FEAT-SGT-079 (free34): taken by a later job meanwhile
         if (map_count) MapReadPages(MapMirrorDirty, mirror_begin, mirror_end, MapValue); // FEAT-SGT-079
         S9Use(true, mirror_begin, mirror_end); // FEAT-SGT-079 (S9): checked against the sequencer's book
         return true; // FEAT-SGT-079: copied by the other recorder meanwhile
@@ -1545,12 +2156,14 @@ void NativeRenderer::MakePendingMirrors() {
         // FEAT-SGT-079: no books lock (under the map lock): the mirror is not in the map yet.
         const bool unfilled_any = !unfilled.empty();
         Native::LockTime::NoteOrdered(Native::LockTime::OrdMirror); // FEAT-SGT-079 (ordered1)
-        mirrors.emplace(begin, Mirror{.begin = begin,
-                                      .end = end,
-                                      .buffer = std::move(buffer),
-                                      .dirty_pages = std::move(unfilled),
-                                      .dirty_any = unfilled_any,
-                                      .used_frame = frame});
+        const auto made = mirrors.emplace(begin, Mirror{.begin = begin,
+                                                        .end = end,
+                                                        .buffer = std::move(buffer),
+                                                        .dirty_pages = std::move(unfilled),
+                                                        .dirty_any = unfilled_any,
+                                                        .used_frame = frame});
+        // FEAT-SGT-079 (free34): its copies are in this job's list (an unfilled one is filled by a page take).
+        if (!unfilled_any) NoteMirrorFilled(made.first->second, 1);
         RebuildMirrorIndex(); // PERF-SGT-046
         if (map_count) map_made.push_back({MapMirrorMade, begin, end, unfilled_any}); // FEAT-SGT-079
         copied = true;
@@ -2073,6 +2686,7 @@ void NativeRenderer::RefreshRegion(Region& region, VAddr address, u64 size) {
     if (t_stop_disturbed != disturbed_before && region_gone()) {
         return;
     }
+    if (Native::LockTime::Free37TakeOn() && size != 0) Free37Retake(region, address, size); // FEAT-SGT-079 (free37)
     // FEAT-SGT-079 (free29): `flush_current_any` is the whole region's too, and a picture flushed every frame keeps
     // marks held in it (free25e's slow windows: 132 pages held at every report, ~3 uses a frame dropping some, against
     // 1,193 "region refresh work" takes a frame). A use whose own range holds none has nothing to drop: in a free
@@ -2176,6 +2790,7 @@ void NativeRenderer::RefreshRegion(Region& region, VAddr address, u64 size) {
         return;
     }
     GateNote(GateSite::RegionPages); // FEAT-SGT-079
+    NoteRegionTaken(region); // FEAT-SGT-079 (free35): counted at a lower job's bind
     // PERF-GT7-262 (SHADGT_FLUSH_REGION_CURRENT): the held marks of the pages taken are filed
     // (their whole-page downloads) before anything below reads downloaded_ranges or the map.
     if (FlushCurrentMode() != 0) FlushCurrentFile(region, begin, end, pages);
@@ -2389,6 +3004,13 @@ void NativeRenderer::RefreshRegion(Region& region, VAddr address, u64 size) {
         const auto first = std::lower_bound(dirty.begin(), sorted_end, begin);
         dirty.erase(first, std::lower_bound(first, sorted_end, end));
         region.dirty_any.Set(!dirty.empty());
+
+        if (region.made_job != 0 && Native::LockTime::Free36On()) { // FEAT-SGT-079 (free36): see MakeRegion
+            if (!region.taken_since_make) region.taken_since_make = std::make_unique<std::unordered_set<VAddr>>();
+            for (const VAddr page : pages) {
+                if (page >= region.begin && page < region.end) region.taken_since_make->insert(page);
+            }
+        }
         if (dedup_download_pages) region.recent_downloads = {};
     }
     if (map_take) { // FEAT-SGT-079 (SHADGT_RECORDER_B_MAP=1)
@@ -2479,6 +3101,21 @@ void NativeRenderer::RefreshRegion(Region& region, VAddr address, u64 size) {
     // page (checked above), so no other page's copy touches it: all pages' CPU copies go first,
     // then one barrier, then all downloads.
     std::vector<size_t> download_pages;
+    // FEAT-SGT-079 (free37): the pages this take copied whole from guest memory (no GPU downloads over them), for lower
+    // jobs' uses (Free37Retake); pages copied by changed runs, by imported parts or not at all are only counted (a whole
+    // copy by a lower job could overwrite GPU bytes those keep).
+    const u64 free37_taker = Native::LockTime::Free37TakeOn() ? ClearedMetaJob() : 0;
+    std::vector<VAddr> free37_whole;
+    u64 free37_partial = 0;
+    std::array<u64, 4> free39_kinds{}; // FEAT-SGT-079 (free39): not whole by copy kind 2, 3, 4 (downloads), 5
+    const auto free37_note = [&](VAddr page, bool whole, u32 kind = 0) {
+        if (free37_taker == 0) return;
+        if (whole) free37_whole.push_back(page);
+        else ++free37_partial, ++free39_kinds[kind];
+    };
+    // FEAT-SGT-079 (free40): the pages this take copied by changed runs, with the pieces copied (Free37Retake).
+    const bool free40_runs = free37_taker != 0 && Native::LockTime::Free40RunsOn();
+    std::vector<std::pair<VAddr, std::array<u64, 4>>> free40_run_pages;
     if (map_take) { // FEAT-SGT-079 (SHADGT_RECORDER_B_MAP=1): the copy kinds are decided below
         map_take->decide_seq = MapSeq();
         map_take->facts.resize(pages.size());
@@ -2538,21 +3175,31 @@ void NativeRenderer::RefreshRegion(Region& region, VAddr address, u64 size) {
             if (downloads[i].empty() || refresh[i].cpu_whole) return; // FIX-SGT-254: none planned
             download_pages.push_back(i); // PERF-SGT-446: copied after the loop
         };
-        if (refresh[i].remapped && refresh[i].cpu_whole) { copy_snapshot(i, page, page_bytes); map_kind(1); continue; }
-        if (refresh[i].remapped) { copy_imported(page, refresh[i].whole); copy_downloads(); map_kind(2); continue; }
-        if (opened_ahead[i] && !was_recent && !before) { copy_downloads(); map_kind(3); continue; }
+        if (refresh[i].remapped && refresh[i].cpu_whole) { copy_snapshot(i, page, page_bytes); map_kind(1); free37_note(page, true); continue; }
+        if (refresh[i].remapped) { copy_imported(page, refresh[i].whole); copy_downloads(); map_kind(2); free37_note(page, false, 0); continue; }
+        if (opened_ahead[i] && !was_recent && !before) { copy_downloads(); map_kind(3); free37_note(page, false, 1); continue; }
         const u8* now = cpu_copy.get() + i * 4096; // PERF-GTS-390: not the upload memory
         if (force_whole || !before || (NativeRegionWritebackEnabled() && !opened_ahead[i] &&
                                       (!was_recent || (!gpu_wrote && !compare_all)))) {
             copy_snapshot(i, page, page_bytes);
             copy_downloads();
             map_kind(4);
+            free37_note(page, downloads[i].empty() || refresh[i].cpu_whole, 2); // FEAT-SGT-079 (free37)
             continue;
         }
         // The runs of 16-byte pieces the CPU changed (gaps under 64 bytes joined).
         constexpr u64 Piece = 16;
         u64 run_begin = 0, run_end = 0, changed = 0;
         bool in_run = false;
+        std::array<u64, 4> run_mask{}; // FEAT-SGT-079 (free40): the 16-byte pieces copied
+        const auto copy_run = [&](u64 from, u64 to) {
+            copy_snapshot(i, page + from, to - from);
+            changed += to - from;
+            if (!free40_runs) return;
+            for (u64 piece = from / Piece; piece < (to + Piece - 1) / Piece && piece < 256; ++piece) {
+                run_mask[piece / 64] |= u64{1} << (piece % 64);
+            }
+        };
         // PERF-GTS-390: a page that did not change is found with one compare; a whole piece is
         // compared as two 64-bit words, not with a memcmp call. The runs found are the same.
         const bool page_same = std::memcmp(now, before->data(), page_bytes) == 0;
@@ -2574,21 +3221,18 @@ void NativeRenderer::RefreshRegion(Region& region, VAddr address, u64 size) {
                 run_end = at + n;
                 continue;
             }
-            if (in_run) {
-                copy_snapshot(i, page + run_begin, run_end - run_begin);
-                changed += run_end - run_begin;
-            }
+            if (in_run) copy_run(run_begin, run_end);
             in_run = true;
             run_begin = at;
             run_end = at + n;
         }
-        if (in_run) {
-            copy_snapshot(i, page + run_begin, run_end - run_begin);
-            changed += run_end - run_begin;
-        }
+        if (in_run) copy_run(run_begin, run_end);
         if (changed) (*region.cpu_pages)[page] = frame;
+        // FEAT-SGT-079 (free40): not with GPU downloads over the page (a lower job's copy could cover them).
+        if (free40_runs && changed && downloads[i].empty()) free40_run_pages.emplace_back(page, run_mask);
         copy_downloads();
         map_kind(5); // FEAT-SGT-079 (SHADGT_RECORDER_B_MAP=1)
+        free37_note(page, false, 3); // FEAT-SGT-079 (free37)
         if (map_take && changed) {
             map_take->facts[i] |= MapTakeNote::Changed;
             MapStampPage(MapCpuPages, page, !was_recent);
@@ -2596,6 +3240,30 @@ void NativeRenderer::RefreshRegion(Region& region, VAddr address, u64 size) {
         }
         NATIVE_DIAGNOSTIC(++stats.region_partial_pages);
         NATIVE_DIAGNOSTIC(stats.region_partial_bytes += changed);
+    }
+    if (free37_taker != 0 && (!free37_whole.empty() || !free40_run_pages.empty())) { // FEAT-SGT-079 (free37): see free37_note
+        std::scoped_lock books{write_books_mutex};
+        if (!region.take_jobs) region.take_jobs = std::make_unique<std::unordered_map<VAddr, u64>>();
+        for (const VAddr page : free37_whole) {
+            u64& taken = (*region.take_jobs)[page];
+            taken = std::max(taken, free37_taker);
+        }
+        if (!free40_run_pages.empty() && !region.take_runs) {
+            region.take_runs = std::make_unique<std::unordered_map<VAddr, std::pair<u64, std::array<u64, 4>>>>();
+        }
+        for (const auto& [page, mask] : free40_run_pages) { // FEAT-SGT-079 (free40): the highest job's pieces
+            auto& [taken, pieces] = (*region.take_runs)[page];
+            if (free37_taker > taken) taken = free37_taker, pieces = mask;
+            else if (free37_taker == taken) for (u32 w = 0; w < 4; ++w) pieces[w] |= mask[w];
+        }
+        std::atomic_ref<u64> taken{region.take_job};
+        u64 seen = taken.load(std::memory_order_relaxed);
+        while (seen < free37_taker && !taken.compare_exchange_weak(seen, free37_taker, std::memory_order_relaxed)) {
+        }
+    }
+    if (free37_partial != 0 && Native::LockTime::Timed()) {
+        free37_counts[7].fetch_add(free37_partial, std::memory_order_relaxed);
+        for (u32 k = 0; k < 4; ++k) free39_not_whole[k].fetch_add(free39_kinds[k], std::memory_order_relaxed);
     }
     if (!download_pages.empty() && !s9) {
         const vk::MemoryBarrier2 after_cpu_copy{

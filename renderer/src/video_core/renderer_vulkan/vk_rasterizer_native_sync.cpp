@@ -310,9 +310,11 @@ u64 NativeRenderer::JobWriteVersion(u32 site, u64 clock) {
         } else if (Pipe::JobWhere() == 1 && !Pipe::JobItem()) {
             source = 2;
         }
-        c.no_job[source].fetch_add(1, std::memory_order_relaxed);
+        if (Native::LockTime::Timed()) c.no_job[source].fetch_add(1, std::memory_order_relaxed); // free32
     }
-    c.handed.fetch_add(1, std::memory_order_relaxed);
+    // FEAT-SGT-079 (free32): the 10 s line's counts only with LOCKTIME=1 (a shared atomic a write otherwise).
+    const bool counted = Native::LockTime::Timed();
+    if (counted) c.handed.fetch_add(1, std::memory_order_relaxed);
     if (overflow) {
         c.overflow.fetch_add(1, std::memory_order_relaxed);
     }
@@ -321,7 +323,7 @@ u64 NativeRenderer::JobWriteVersion(u32 site, u64 clock) {
     while (newest < version &&
            !c.newest.compare_exchange_weak(newest, version, std::memory_order_relaxed)) {
     }
-    if (version <= newest) {
+    if (version <= newest && counted) {
         (version < newest ? c.behind : c.equal).fetch_add(1, std::memory_order_relaxed);
         if (c.logged.fetch_add(1, std::memory_order_relaxed) < 16) {
             LOG_WARNING(Render_Vulkan, "FEAT-SGT-079 versions: {} at {} job {} version {}:{} after "
@@ -337,7 +339,8 @@ u64 NativeRenderer::JobWriteVersion(u32 site, u64 clock) {
 }
 
 void NativeRenderer::ReportVersions() {
-    // FEAT-SGT-079 (SHADGT_RECORDER_B_VERSIONS): every 10 s.
+    // FEAT-SGT-079 (SHADGT_RECORDER_B_VERSIONS): every 10 s (free32: with LOCKTIME=1, which keeps its counts).
+    if (!Native::LockTime::Timed()) return;
     const auto now = std::chrono::steady_clock::now();
     if (now - versions_reported < std::chrono::seconds{10}) {
         return;
@@ -356,6 +359,50 @@ void NativeRenderer::ReportVersions() {
                 "job number {} (present {}, mapping {}, idle {}, other {}), sub-index overflow {}",
                 handed, behind, equal, no_job[0] + no_job[1] + no_job[2] + no_job[3], no_job[0],
                 no_job[1], no_job[2], no_job[3], overflow);
+}
+
+namespace {
+// FEAT-SGT-079 (free33): the textures a writing scope copies in at its end (PushSources), and whether one is open.
+thread_local bool t_push_open = false;
+thread_local std::vector<Native::ImageEntry*> t_push;
+// Only small textures (the event menu's track maps, a car mirror): a large one (a crop of the scene) written by
+// hundreds of earlier draws would copy itself in at each of them.
+constexpr u64 kPushMaxBytes = 4ull << 20;
+} // namespace
+
+void NativeRenderer::NoteSourcesRead(Native::ImageEntry& texture) {
+    if (!Native::LockTime::Free33On() || !texture.has_sources.load(std::memory_order_relaxed)) return;
+    const u64 job = ClearedMetaJob();
+    if (job == 0) return;
+    // The stamp before the reader looks at the flag and the versions, the writer's flag and versions before it
+    // looks at the stamp (both seq_cst): one of the two sees the other, so a write is copied by one of them.
+    u64 seen = texture.sources_read_job.load(std::memory_order_relaxed);
+    while (seen < job && !texture.sources_read_job.compare_exchange_weak(seen, job, std::memory_order_seq_cst)) {
+    }
+    std::atomic_thread_fence(std::memory_order_seq_cst);
+}
+
+void NativeRenderer::OpenPushSources() {
+    t_push_open = Native::LockTime::Free33On();
+}
+
+void NativeRenderer::PushSources() {
+    t_push_open = false;
+    if (t_push.empty()) return;
+    // A copy into a texture is `mutex`'s work (RecordSourceCopies), as at a bind that is not quiet. The draw's own
+    // commands a binder worker may still hold go into the stream first (FEAT-SGT-022), so the copy follows them.
+    Native::LockTime::FreeTake(Native::LockTime::FreeRareWork);
+    DrainBinder();
+    static thread_local std::vector<Native::ImageEntry*> now;
+    now.swap(t_push);
+    t_push.clear();
+    for (Native::ImageEntry* texture : now) {
+        if (!texture->image || texture->reused.load(std::memory_order_relaxed)) continue; // FIX-157: stale
+        sources_pushed.fetch_add(1, std::memory_order_relaxed);
+        Native::StampUse(*texture, frame); // its copy names the image, as a lookup's use does (stamps1)
+        CheckAndRefreshSources(*texture); // now, not queued behind a bind's commit
+    }
+    now.clear();
 }
 
 void NativeRenderer::WrittenSubresources(const Native::ImageEntry* entry, u64 at,
@@ -483,6 +530,19 @@ void NativeRenderer::WrittenSubresources(const Native::ImageEntry* entry, u64 at
             for (auto* texture : written->dependents) {
                 texture->sources_dirty.store(true, std::memory_order_relaxed);
                 Native::NoteState(texture, Native::StateSources); // FEAT-SGT-079 (views2)
+            }
+        }
+        // FEAT-SGT-079 (free33): a dependent a later job already bound (its reader found nothing to copy, or an
+        // older picture) is copied in by this job, at the end of its writing scope (PushSources).
+        if (t_push_open && versions_mode == 2 && !written->dependents.empty() && Native::LockTime::Free33On()) {
+            std::atomic_thread_fence(std::memory_order_seq_cst); // the flag and versions above, then the stamps
+            const u64 job = version >> VersionSubBits;
+            for (auto* texture : written->dependents) {
+                if (texture->sources_read_job.load(std::memory_order_relaxed) > job &&
+                    texture->info.guest_size <= kPushMaxBytes &&
+                    std::ranges::find(t_push, texture) == t_push.end()) {
+                    t_push.push_back(texture);
+                }
             }
         }
     }
@@ -864,7 +924,24 @@ void NativeRenderer::CheckAndRefreshSources(Native::ImageEntry& texture) {
     if (picks.empty()) {
         return;
     }
-    RecordSourceCopies(texture, picks, own, traced, [&](u32 key, u64 version) { held[key] = version; });
+    // FEAT-SGT-079 (free33): the copy is recorded at this job: on the GPU it holds every write of an earlier job and
+    // none of a later one. A later job's version is held only as of this job, and the flag stays set for that job's
+    // reader (a reader of an earlier job used to take a later write's flag and version without its picture).
+    u64 cap = ~u64{0};
+    if (versions_mode == 2 && Native::LockTime::Free33On()) {
+        if (const u64 job = ClearedMetaJob(); job != 0 && job < (~u64{0} >> (VersionSubBits + 1))) {
+            cap = ((job + 1) << VersionSubBits) - 1;
+        }
+    }
+    bool later = false;
+    RecordSourceCopies(texture, picks, own, traced, [&](u32 key, u64 version) {
+        if (version > cap) later = true;
+        held[key] = std::max(held[key], std::min(version, cap));
+    });
+    if (later) {
+        sources_held_as_of.fetch_add(1, std::memory_order_relaxed);
+        texture.sources_dirty.store(true, std::memory_order_release);
+    }
 }
 
 void NativeRenderer::RecordSourceCopies(Native::ImageEntry& texture, const SourcePicks& picks, u64 own, bool traced,
@@ -1523,6 +1600,12 @@ void NativeRenderer::DiagWrites(const Targets* targets, const DrawBindings& b) {
 
 void NativeRenderer::NoteWrites(const Targets* targets, const DrawBindings& b) {
     Native::OrderedTiming::Scope ordered_timing{Native::OrderedTiming::NoteWrites}; // DIAG-SGT-023
+    // FEAT-SGT-079 (free33): this draw's writes copy into the textures a later job already bound, at its end.
+    struct PushScope {
+        NativeRenderer* r;
+        explicit PushScope(NativeRenderer* renderer) : r{renderer} { OpenPushSources(); }
+        ~PushScope() { r->PushSources(); }
+    } push_scope{this};
     DiagWrites(targets, b);               // DIAG-178 (diagnosis)
     NoteProgramTextureWrites(targets, b); // DIAG-185 (diagnosis)
     if (WriteHistoryOn()) {

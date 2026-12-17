@@ -1444,6 +1444,19 @@ void Scheduler::QueueSessions(SubmitInfo& info, bool texture_manager) {
         u64 tick = 0;
         for (u32 i = 0; i < info.num_signal_semas; ++i) tick = std::max(tick, info.signal_ticks[i]);
         const u64 hi = LostBook::current.job_hi;
+        if (LostBook::StallBookRequested()) { // FEAT-SGT-079 (free35): its semaphores, for the stall book
+            LostBook::NameSemaphore(reinterpret_cast<u64>(static_cast<VkSemaphore>(work_semaphore.Handle())),
+                                    "work timeline");
+            std::array<u64, 4> ws{}, ss{};
+            for (u32 i = 0; i < info.num_wait_semas && i < 4; ++i) {
+                ws[i] = reinterpret_cast<u64>(static_cast<VkSemaphore>(info.wait_semas[i]));
+            }
+            for (u32 i = 0; i < info.num_signal_semas && i < 4; ++i) {
+                ss[i] = reinterpret_cast<u64>(static_cast<VkSemaphore>(info.signal_semas[i]));
+            }
+            LostBook::NoteSemaphores(info.num_wait_semas, ws.data(), info.wait_ticks.data(), info.num_signal_semas,
+                                     ss.data(), info.signal_ticks.data());
+        }
         LostBook::Seal(tick, work_semaphore.KnownGpuTick(), hi ? Native::LockTime::FreeLevelOf(hi) : 0,
                        !texture_manager);
     }
@@ -1464,6 +1477,9 @@ void Scheduler::EnableCommandThreadFeeds(MergeFollow& m, const std::atomic<bool>
                                          const std::atomic<u64>* value, vk::Semaphore semaphore) {
     // FEAT-SGT-079 (S4): before the first run (the recorder that records the main ring).
     if (!feed_semaphore) feed_semaphore = std::make_unique<Semaphore>(instance);
+    // FEAT-SGT-079 (free35): named for the stall book (SHADGT_STALL_BOOK=1)
+    LostBook::NameSemaphore(reinterpret_cast<u64>(static_cast<VkSemaphore>(feed_semaphore->Handle())), "feed");
+    LostBook::NameSemaphore(reinterpret_cast<u64>(static_cast<VkSemaphore>(semaphore)), "arena (sparse binds)");
     arena_queued = queued;
     arena_value = value;
     arena_semaphore = semaphore;

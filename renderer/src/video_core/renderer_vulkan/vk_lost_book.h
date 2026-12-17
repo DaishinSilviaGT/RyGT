@@ -73,8 +73,12 @@ struct Submit {
     u64 compiled_from = 0, compiled_to = 0; ///< free18: pipelines compiled since the submit before (NoteCompiled)
     std::array<u64, CountN> n{};
     std::array<ListNote, 8> list{};
+    /// FEAT-SGT-079 (free35, SHADGT_STALL_BOOK=1): the semaphores it waits on and signals, with their values.
+    u32 waits = 0, signals = 0;
+    std::array<u64, 4> wait_sem{}, wait_val{}, signal_sem{}, signal_val{};
 };
-inline constexpr u32 Ring = 16;
+inline constexpr u32 Ring = 64; ///< FEAT-SGT-079 (free35): 64 kept (the stall book's reach); Dump prints DumpShown
+inline constexpr u32 DumpShown = 16;
 
 inline std::atomic<bool> on{false};
 inline std::array<std::atomic<u64>, CountN> pending{}; ///< added by any thread, taken at a seal
@@ -173,8 +177,65 @@ inline void Seal(u64 tick, u64 gpu_done, u32 level, bool split) noexcept {
     current = {};
 }
 
+// FEAT-SGT-079 (free35, SHADGT_STALL_BOOK=1, opt-in, off by default): for a stall (the watchdog's 10 s with the device
+// alive), each kept submit's semaphore waits and signals, read against the semaphores' values when the watchdog gives
+// up (StallDump), and the last draws and dispatches replayed into the oldest unfinished ones (the command records of
+// free25, kept with the submit they were replayed into, with no checkpoint asked of the driver). Off: nothing more
+// than before (the command records' one relaxed load).
+inline bool StallBookRequested() {
+    static const bool requested = [] {
+        const char* env = std::getenv("SHADGT_STALL_BOOK");
+        return env && (env[0] == '1' || env[0] == '2');
+    }();
+    return requested;
+}
+/// FEAT-SGT-079 (free38): SHADGT_STALL_BOOK=1 is the full book (the command records too: a note per command at record and
+/// one more ring call at replay, which slows the recorders and changes their arrival order). =2 is the light book: only
+/// each submit's waits and signals (noted by the sequencer at the submit), printed against the values at give-up;
+/// nothing per command on either side.
+inline bool StallBookFull() {
+    static const bool full = [] {
+        const char* env = std::getenv("SHADGT_STALL_BOOK");
+        return env && env[0] == '1';
+    }();
+    return full;
+}
+/// Names for the semaphores the stall book prints (the work timeline, the feed, the arena).
+inline std::array<std::atomic<u64>, 8> sem_handles{};
+inline std::array<std::atomic<const char*>, 8> sem_names{};
+inline void NameSemaphore(u64 handle, const char* name) noexcept {
+    if (!StallBookRequested() || handle == 0) return;
+    for (u32 i = 0; i < sem_handles.size(); ++i) {
+        u64 free = 0;
+        if (sem_handles[i].load(std::memory_order_acquire) == handle) return;
+        if (sem_handles[i].compare_exchange_strong(free, handle, std::memory_order_acq_rel)) {
+            sem_names[i].store(name, std::memory_order_release);
+            return;
+        }
+    }
+}
+inline const char* SemaphoreName(u64 handle) noexcept {
+    for (u32 i = 0; i < sem_handles.size(); ++i) {
+        if (sem_handles[i].load(std::memory_order_acquire) == handle) {
+            const char* name = sem_names[i].load(std::memory_order_acquire);
+            return name ? name : "named";
+        }
+    }
+    return "unnamed";
+}
+/// The sequencer, before Seal: the submit's waits and signals.
+inline void NoteSemaphores(u32 waits, const u64* wait_sem, const u64* wait_val, u32 signals, const u64* signal_sem,
+                           const u64* signal_val) noexcept {
+    Submit& s = current;
+    s.waits = std::min<u32>(waits, 4), s.signals = std::min<u32>(signals, 4);
+    for (u32 i = 0; i < s.waits; ++i) s.wait_sem[i] = wait_sem[i], s.wait_val[i] = wait_val[i];
+    for (u32 i = 0; i < s.signals; ++i) s.signal_sem[i] = signal_sem[i], s.signal_val[i] = signal_val[i];
+}
+
 // Checkpoints (SHADGT_LOST_CHECKPOINTS=1).
 inline std::atomic<bool> checkpoints{false};
+/// FEAT-SGT-079 (free35): the command records are kept (checkpoints, or the stall book).
+inline std::atomic<bool> records{false};
 inline constexpr u64 MarkerSlots = 4096;
 struct Marker {
     std::atomic<u64> id{0}, first{0}, last{0}, info{0};
@@ -274,6 +335,7 @@ struct CmdSlot {
     u64 serial = 0; ///< FEAT-SGT-079 (free25d): its record's number (a pass begin's attachments are found by it)
     u64 list_first = 0, list_last = 0;
     u32 list_owner = 0; ///< the owner + 1 (0: no list the sequencer picked; zero, so the slots take no file space)
+    u64 submit = 0; ///< FEAT-SGT-079 (free35): the lost book's number of the submit it was replayed into
 };
 inline constexpr u64 CmdSlots = 16384;
 inline std::array<CmdSlot, CmdSlots> cmd_slots{};
@@ -289,7 +351,7 @@ inline thread_local u64 t_list_first = 0, t_list_last = 0;
 inline std::atomic<u64 (*)()> job_of{nullptr};
 inline std::atomic<u32 (*)()> owner_of{nullptr};
 inline bool CommandsOn() noexcept {
-    return checkpoints.load(std::memory_order_relaxed);
+    return records.load(std::memory_order_relaxed); // FEAT-SGT-079 (free35): checkpoints or the stall book
 }
 /// At a draw or dispatch, before it is recorded: its pipeline, programs and guest indices.
 inline void NotePipe(u64 pipe, u64 stage0, u64 stage1, u64 index_guest = 0, u64 index_bytes = 0) noexcept {
@@ -412,7 +474,8 @@ inline std::string HandleState(u64 value, int kind) {
 /// Where the command is replayed, before it: its number, its record kept, the checkpoint set.
 inline void SetCommandCheckpoint(vk::CommandBuffer cmd, u64 serial) noexcept {
     const auto set = VULKAN_HPP_DEFAULT_DISPATCHER.vkCmdSetCheckpointNV;
-    if (!set || !cmd) return;
+    const bool marks = set && checkpoints.load(std::memory_order_relaxed); // free35: the stall book keeps records only
+    if (!cmd || !notes) return;
     const u64 id = marker_next.fetch_add(1, std::memory_order_relaxed) + 1;
     CmdSlot& s = cmd_slots[id % CmdSlots];
     s.id.store(0, std::memory_order_relaxed);
@@ -426,8 +489,9 @@ inline void SetCommandCheckpoint(vk::CommandBuffer cmd, u64 serial) noexcept {
     }
     s.list_owner = t_list_owner == ~0u ? 0 : t_list_owner + 1, s.list_first = t_list_first, s.list_last = t_list_last;
     s.serial = serial;
+    s.submit = sealed.load(std::memory_order_relaxed) + 1; // FEAT-SGT-079 (free35): the sequencer's next seal
     s.id.store(id, std::memory_order_release);
-    set(static_cast<VkCommandBuffer>(cmd), reinterpret_cast<const void*>(uintptr_t(id)));
+    if (marks) set(static_cast<VkCommandBuffer>(cmd), reinterpret_cast<const void*>(uintptr_t(id)));
 }
 inline std::string CommandText(u64 id, const CmdSlot& s) {
     const CmdNote& n = s.note;
@@ -529,8 +593,8 @@ inline void Dump(VkQueue queue) {
                      "the loss is not necessarily the one that faulted: each still in flight is a candidate; "
                      "'GPU done' is the tick known done when it was sealed). Read while the sequencer may still "
                      "run: a racing entry may be torn.",
-                     std::min<u64>(n, Ring));
-        for (u64 back = 0; back < Ring && back < n; ++back) {
+                     std::min<u64>(n, DumpShown));
+        for (u64 back = 0; back < DumpShown && back < n; ++back) {
             const Submit& s = ring[(n - 1 - back) % Ring];
             std::string counts;
             for (u32 i = 0; i < CountN; ++i) {
@@ -681,6 +745,76 @@ inline void Dump(VkQueue queue) {
         } else {
             LOG_CRITICAL(Render_Vulkan, "FEAT-SGT-079 free15 checkpoint: stage {:#x} reached #{} (slot reused)",
                          u32(data[i].stage), id);
+        }
+    }
+}
+
+/// FEAT-SGT-079 (free35, SHADGT_STALL_BOOK=1): once, when the present watchdog gives up on a GPU wait. Each kept
+/// submit's waits and signals against the semaphores' values now (a wait not met holds its batch and every batch
+/// after it in the queue), then the last draws and dispatches replayed into the two oldest unfinished submits (their
+/// vertex, index and instance counts, and the indirect ones' buffers). Read while the sequencer may still run.
+inline void StallDump(VkDevice device) {
+    if (!StallBookRequested()) return;
+    static std::atomic<bool> once{false};
+    if (once.exchange(true)) return;
+    const auto get = VULKAN_HPP_DEFAULT_DISPATCHER.vkGetSemaphoreCounterValue
+                         ? VULKAN_HPP_DEFAULT_DISPATCHER.vkGetSemaphoreCounterValue
+                         : VULKAN_HPP_DEFAULT_DISPATCHER.vkGetSemaphoreCounterValueKHR;
+    const auto now_of = [&](u64 sem, u64& value) {
+        value = 0;
+        if (!get || !device || sem == 0) return false;
+        return get(device, reinterpret_cast<VkSemaphore>(uintptr_t(sem)), &value) == VK_SUCCESS;
+    };
+    const u64 n = sealed.load(std::memory_order_acquire);
+    LOG_CRITICAL(Render_Vulkan, "FEAT-SGT-079 free35 stall book: the last {} submits, oldest first, their semaphores "
+                                "against the values now (a wait NOT MET holds its batch and every later one)",
+                 std::min<u64>(n, Ring));
+    std::vector<u64> unfinished; // serials, oldest first
+    for (u64 back = std::min<u64>(n, Ring); back-- > 0;) {
+        const Submit& s = ring[(n - 1 - back) % Ring];
+        std::string waits, signals;
+        bool done = s.signals != 0;
+        for (u32 i = 0; i < s.waits && i < 4; ++i) {
+            u64 now = 0;
+            const bool read = now_of(s.wait_sem[i], now);
+            waits += fmt::format("{}{} {:#x} awaits {} now {} {}", waits.empty() ? "" : "; ", SemaphoreName(s.wait_sem[i]),
+                                 s.wait_sem[i], s.wait_val[i], read ? fmt::format("{}", now) : std::string{"unread"},
+                                 !read ? "" : now >= s.wait_val[i] ? "(met)" : "(NOT MET)");
+        }
+        for (u32 i = 0; i < s.signals && i < 4; ++i) {
+            u64 now = 0;
+            const bool read = now_of(s.signal_sem[i], now);
+            done &= read && now >= s.signal_val[i];
+            signals += fmt::format("{}{} {:#x} to {} now {} {}", signals.empty() ? "" : "; ",
+                                   SemaphoreName(s.signal_sem[i]), s.signal_sem[i], s.signal_val[i],
+                                   read ? fmt::format("{}", now) : std::string{"unread"},
+                                   !read ? "" : now >= s.signal_val[i] ? "(signalled)" : "(NOT SIGNALLED)");
+        }
+        if (!done && s.signals != 0) unfinished.push_back(s.serial);
+        if (!done && s.signals != 0 && back + 1 == std::min<u64>(n, Ring) && n > Ring) {
+            LOG_CRITICAL(Render_Vulkan, "FEAT-SGT-079 free35 stall book: the oldest kept submit is unfinished: older ones "
+                                        "are off the book (the blocking one may be among them)");
+        }
+        LOG_CRITICAL(Render_Vulkan, "FEAT-SGT-079 free35 stall book: submit #{} {} tick {} jobs {}-{} level {}, {}: waits [{}] "
+                                    "signals [{}]",
+                     s.serial, s.split ? "split" : "real", s.tick, s.job_lo, s.job_hi, s.level,
+                     done ? "done" : s.signals == 0 ? "signals nothing (done unknown)" : "UNFINISHED",
+                     waits.empty() ? "none" : waits, signals.empty() ? "none" : signals);
+    }
+    if (!records.load(std::memory_order_relaxed) || !notes) return;
+    for (size_t k = 0; k < unfinished.size() && k < 2; ++k) {
+        const u64 serial = unfinished[k];
+        std::vector<u64> ids;
+        for (const CmdSlot& slot : cmd_slots) {
+            const u64 at = slot.id.load(std::memory_order_acquire);
+            if (at != 0 && slot.submit == serial && slot.note.kind <= CkDispatchIndirect) ids.push_back(at);
+        }
+        std::ranges::sort(ids);
+        LOG_CRITICAL(Render_Vulkan, "FEAT-SGT-079 free35 stall book: unfinished submit #{}: {} draws and dispatches kept, "
+                                    "the last {}:",
+                     serial, ids.size(), std::min<size_t>(ids.size(), 24));
+        for (size_t i = ids.size() > 24 ? ids.size() - 24 : 0; i < ids.size(); ++i) {
+            LOG_CRITICAL(Render_Vulkan, "FEAT-SGT-079 free35   {}", CommandText(ids[i], cmd_slots[ids[i] % CmdSlots]));
         }
     }
 }

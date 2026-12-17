@@ -355,7 +355,7 @@ ImageEntry* ImageRegistry::Find(const VideoCore::ImageInfo& info, bool render_ta
             if (require_format && it->second->info.pixel_format != info.pixel_format) {
                 continue;
             }
-            if (it->second->reused.load(std::memory_order_relaxed)) {
+            if (Retired(*it->second)) {
                 continue; // FIX-157: stale
             }
             // A texture uploaded before the first draw is not a render target. Create and
@@ -392,7 +392,7 @@ ImageEntry* ImageRegistry::Find(const VideoCore::ImageInfo& info, bool render_ta
             for (auto it = first; plain && it != last; ++it) {
                 const auto& c = it->second->info;
                 if (!it->second->from_cpu && it->second->image &&
-                    !it->second->reused.load(std::memory_order_relaxed) && c.pitch == info.pitch &&
+                    !Retired(*it->second) && c.pitch == info.pitch &&
                     c.tile_mode == info.tile_mode && c.array_mode == info.array_mode &&
                     c.bank_swizzle == info.bank_swizzle && c.alt_tile == info.alt_tile &&
                     c.mips_layout[0].pitch == info.mips_layout[0].pitch &&
@@ -476,7 +476,7 @@ ImageEntry* ImageRegistry::Find(const VideoCore::ImageInfo& info, bool render_ta
                      cached.pitch == info.pitch && cached.resources.levels == info.resources.levels);
                 if (cached.props.is_depth && cached.num_bits == info.num_bits &&
                     (depth_textures || !info.props.is_depth) &&
-                    !it->second->reused.load(std::memory_order_relaxed) &&
+                    !Retired(*it->second) &&
                     layers_ok &&
                     CompatibleLayerStrides(cached, info) &&
                     ((cached.size.width == info.size.width &&
@@ -513,7 +513,7 @@ ImageEntry* ImageRegistry::Find(const VideoCore::ImageInfo& info, bool render_ta
             for (auto it = first; layer_views && it != last; ++it) {
                 const auto& c = it->second->info;
                 if (!it->second->from_cpu && it->second->image &&
-                    !it->second->reused.load(std::memory_order_relaxed) && !c.props.is_depth &&
+                    !Retired(*it->second) && !c.props.is_depth &&
                     c.resources.layers > info.resources.layers &&
                     c.resources.levels == info.resources.levels &&
                     c.size.width == info.size.width && c.size.height == info.size.height &&
@@ -574,7 +574,7 @@ ImageEntry* ImageRegistry::Find(const VideoCore::ImageInfo& info, bool render_ta
             for (auto it = first; it != last; ++it) {
                 const auto& c = it->second->info;
                 if (!it->second->from_cpu && it->second->image &&
-                    !it->second->reused.load(std::memory_order_relaxed) && c.pitch == info.pitch &&
+                    !Retired(*it->second) && c.pitch == info.pitch &&
                     c.tile_mode == info.tile_mode && c.array_mode == info.array_mode &&
                     c.bank_swizzle == info.bank_swizzle && c.alt_tile == info.alt_tile &&
                     c.mips_layout[0].pitch == info.mips_layout[0].pitch &&
@@ -659,7 +659,7 @@ ImageEntry* ImageRegistry::Find(const VideoCore::ImageInfo& info, bool render_ta
         for (auto it = first; it != last; ++it) {
             if (SameLayout(it->second->info, info) &&
                 (!require_format || it->second->info.pixel_format == info.pixel_format) &&
-                !it->second->reused.load(std::memory_order_relaxed) &&
+                !Retired(*it->second) &&
                 (!render_target || !it->second->from_cpu)) {
 #ifndef NDEBUG
                 ++stats.hits;
@@ -967,7 +967,7 @@ ImageEntry* ImageRegistry::FindExisting(VAddr address,
     ImageEntry* best = nullptr;
     for (auto it = first; it != last; ++it) {
         auto& candidate = *it->second;
-        if (candidate.reused.load(std::memory_order_relaxed) || !accept(candidate)) {
+        if (Retired(candidate) || !accept(candidate)) {
             continue;
         }
         const auto priority = [&](const ImageEntry& entry) {
@@ -1257,6 +1257,7 @@ void ImageRegistry::LinkTarget(ImageEntry& target) {
                 whole->sources.push_back({part, place});
             }
             whole->sources_dirty.store(true, std::memory_order_relaxed);
+            whole->has_sources.store(true, std::memory_order_relaxed); // FEAT-SGT-079 (free33)
             Native::NoteState(whole, Native::StateSources); // FEAT-SGT-079 (views2)
             std::scoped_lock part_lock{part->sources_mutex};
             part->dependents.push_back(whole);
@@ -1301,6 +1302,7 @@ void ImageRegistry::LinkTarget(ImageEntry& target) {
                 entry.sources.push_back({&target, place});
             }
             entry.sources_dirty.store(true, std::memory_order_relaxed);
+            entry.has_sources.store(true, std::memory_order_relaxed); // FEAT-SGT-079 (free33)
             Native::NoteState(entry, Native::StateSources); // FEAT-SGT-079 (views2)
             std::scoped_lock target_lock{target.sources_mutex};
             target.dependents.push_back(&entry);
@@ -1353,6 +1355,7 @@ void ImageRegistry::LinkTexture(ImageEntry& texture) {
                     texture.sources.push_back({&other, place});
                 }
                 texture.sources_dirty.store(true, std::memory_order_relaxed);
+                texture.has_sources.store(true, std::memory_order_relaxed); // FEAT-SGT-079 (free33)
                 Native::NoteState(texture, Native::StateSources); // FEAT-SGT-079 (views2)
                 std::scoped_lock target_lock{other.sources_mutex};
                 other.dependents.push_back(&texture);
@@ -1783,7 +1786,7 @@ void ImageRegistry::Invalidate(VAddr address, u64 size, Stale why) {
             // Unmapping ends the allocation's lifetime, even before it was kept.
             // Retire it from lookup without destroying resources still in flight.
             if (why == Stale::Unmap || entry.kept.load(std::memory_order_seq_cst)) {
-                MarkReused(entry); // FIX-157
+                MarkReused(entry, why == Stale::Unmap); // FIX-157 (free39: an unmap for every job)
             }
         }
     });
@@ -1801,10 +1804,18 @@ u32 ImageRegistry::InvalidateNewMapping(VAddr address, u64 size) {
     return count;
 }
 
-void ImageRegistry::MarkReused(ImageEntry& entry) {
+void ImageRegistry::MarkReused(ImageEntry& entry, bool for_all) {
+    // FEAT-SGT-079 (free39): the lowest job that retired it; 0 (an unmap, or no job known) for every job.
+    const auto job_now = g_job_now.load(std::memory_order_acquire);
+    const u64 job = for_all || !job_now ? 0 : job_now();
     if (entry.reused.exchange(true, std::memory_order_relaxed)) {
+        u64 seen = entry.reused_job.load(std::memory_order_relaxed);
+        while (seen != 0 && (job == 0 || job < seen) &&
+               !entry.reused_job.compare_exchange_weak(seen, job, std::memory_order_relaxed)) {
+        }
         return;
     }
+    entry.reused_job.store(job, std::memory_order_relaxed);
     // What Find returned for the range may change (OPT-002 memos look again).
     const std::pair<VAddr, VAddr> range{entry.info.guest_address,
                                         entry.info.guest_address +
@@ -1823,6 +1834,28 @@ void ImageRegistry::MarkReused(ImageEntry& entry) {
         LOG_WARNING(Render_Vulkan, "FIX-157 watch: kept {:#x} reused", entry.info.guest_address);
     }
 #endif
+}
+
+bool ImageRegistry::Retired(const ImageEntry& entry) {
+    if (!entry.reused.load(std::memory_order_relaxed)) {
+        return false;
+    }
+    // FEAT-SGT-079 (free39): a lower job's lookup still finds a picture a later job retired: in job order the
+    // lookup comes first. Retired at once by an unmap or outside jobs (reused_job 0), as before.
+    if (!Native::LockTime::Free39ReusedOn()) {
+        return true;
+    }
+    const u64 by = entry.reused_job.load(std::memory_order_relaxed);
+    if (by == 0) {
+        return true;
+    }
+    const auto job_now = g_job_now.load(std::memory_order_acquire);
+    const u64 job = job_now ? job_now() : 0;
+    if (job == 0 || job >= by) {
+        return true;
+    }
+    if (Native::LockTime::Timed()) retired_later_found.fetch_add(1, std::memory_order_relaxed);
+    return false;
 }
 
 void ImageRegistry::ForeignWrite(ImageEntry& entry, u64 size, bool exact, u64 clock) {
@@ -1994,7 +2027,8 @@ bool ImageRegistry::LayersRewritten(ImageEntry& entry, u64 frame) {
 }
 
 void ImageRegistry::GpuWrote(VAddr address, u64 size, const std::array<u32, 2>* pattern,
-                             bool exact, u64 clock, u64 frame, bool guest_authoritative) {
+                             bool exact, u64 clock, u64 frame, bool guest_authoritative,
+                             std::vector<ImageEntry*>* at_job) {
     {
         std::scoped_lock lock{recent_fills_mutex};
         recent_fills.Forget(address, size);
@@ -2024,9 +2058,26 @@ void ImageRegistry::GpuWrote(VAddr address, u64 size, const std::array<u32, 2>* 
             const char* env = std::getenv("SHADGT_RECORDER_B_VERSIONS");
             return env && env[0] == '2';
         }();
+        // FEAT-SGT-079 (free32): a fill covering a render target whole is not left out: the filling job records
+        // its clear at its own place in job order, before the later job's write.
+        // Only a picture with an image that is not stale (a lookup would not answer with a reused one).
+        // FEAT-SGT-079 (free37, SHADGT_RECORDER_B_FREE37_FILLS=0: whole only): a partial fill from the target's start
+        // as well (the clear of its first rewrite_bytes, applied as a partial clear); at another address it is a
+        // foreign write and stays left out.
+        const bool whole_fill = address <= entry.info.guest_address &&
+                                address + size >= entry.info.guest_address + entry.info.guest_size;
+        const bool start_fill = Native::LockTime::Free37FillsOn() && address == entry.info.guest_address;
+        const bool fill_at_job = at_job && pattern && !entry.from_cpu && entry.image &&
+                                 !entry.reused.load(std::memory_order_relaxed) &&
+                                 Native::LockTime::Free32OlderOn() && (whole_fill || start_fill);
         if (job_versions && clock != 0 && clock < entry.write_version.load(std::memory_order_relaxed)) {
-            older_writes_skipped.fetch_add(1, std::memory_order_relaxed);
-            return;
+            if (!fill_at_job) {
+                older_writes_skipped.fetch_add(1, std::memory_order_relaxed);
+                if (Native::LockTime::Timed()) NoteOlderSkipped(entry, pattern != nullptr, exact, address, size); // FEAT-SGT-079 (free35, free36): by kind
+                return;
+            }
+            older_fills_at_job.fetch_add(1, std::memory_order_relaxed);
+            if (!whole_fill) older_partial_fills_at_job.fetch_add(1, std::memory_order_relaxed); // FEAT-SGT-079 (free37)
         }
         const bool older_than_rewrite = job_versions && clock < entry.rewrite_clock; // free8
         if (entry.from_cpu) {
@@ -2091,6 +2142,7 @@ void ImageRegistry::GpuWrote(VAddr address, u64 size, const std::array<u32, 2>* 
                 address + size >= entry.info.guest_address + entry.info.guest_size) {
                 if (older_than_rewrite) { // FEAT-SGT-079 (free8): a newer write's rewrite stays
                     older_writes_skipped.fetch_add(1, std::memory_order_relaxed);
+                    if (Native::LockTime::Timed()) NoteOlderSkipped(entry, pattern != nullptr, exact, address, size); // FEAT-SGT-079 (free35, free36): by kind
                     return;
                 }
                 entry.rewrite = ImageEntry::Rewrite::Clear;
@@ -2214,6 +2266,7 @@ void ImageRegistry::GpuWrote(VAddr address, u64 size, const std::array<u32, 2>* 
 #endif
         if (older_than_rewrite) { // FEAT-SGT-079 (free8): a newer write's rewrite stays
             older_writes_skipped.fetch_add(1, std::memory_order_relaxed);
+            if (Native::LockTime::Timed()) NoteOlderSkipped(entry, pattern != nullptr, exact, address, size); // FEAT-SGT-079 (free35, free36): by kind
             return;
         }
         if (pattern) {
@@ -2227,6 +2280,12 @@ void ImageRegistry::GpuWrote(VAddr address, u64 size, const std::array<u32, 2>* 
             entry.rewrite_bytes =
                 covered ? entry.info.guest_size : std::min<u64>(size, entry.info.guest_size);
             entry.rewrite_clock = clock;
+            // FEAT-SGT-079 (free32): recorded by the filling job, stamped as used as a lookup does (its clear
+            // names the image), only one with an image that is not stale; any other keeps the pending clear.
+            if (at_job && entry.image && !entry.reused.load(std::memory_order_relaxed)) {
+                Native::StampUse(entry, frame);
+                at_job->push_back(&entry);
+            }
         } else if (size >= entry.info.guest_size &&
                    (exact || size <= 2 * entry.info.guest_size)) {
 #ifndef NDEBUG

@@ -1576,7 +1576,7 @@ u64 NativeRenderer::NextClearSerial() {
     return next.fetch_add(1, std::memory_order_relaxed) + 1;
 }
 
-void NativeRenderer::NoteClearedMetaDownstream(VAddr address) {
+void NativeRenderer::NoteClearedMetaDownstream(VAddr address, bool from_dispatch) {
     Stream* const s = t_ctx ? &t_ctx->stream : nullptr;
     CommandRing* const ring = s && s->list ? s->cmd.Ring() : nullptr;
     if (ring && (ring == a_ring.get() || ring == b_ring.get())) {
@@ -1600,6 +1600,10 @@ void NativeRenderer::NoteClearedMetaDownstream(VAddr address) {
     }
     // No owner's ring open here: applied now, in arrival order (counted: must be 0).
     seq_clears.counts[1].fetch_add(1, std::memory_order_relaxed);
+    if (Native::LockTime::Timed()) { // FEAT-SGT-079 (free39): which caller left it with no ring
+        free39_counts[!s ? 0 : !s->list ? 1 : 2].fetch_add(1, std::memory_order_relaxed);
+        if (from_dispatch) free39_counts[3].fetch_add(1, std::memory_order_relaxed);
+    }
     LostBook::Add(LostBook::ClearSetsNoRing); // FEAT-SGT-079 (free15)
     SeqClearSet(address, 0);
 }
@@ -3115,6 +3119,21 @@ void NativeRenderer::S12KeptOf(u64 job, VAddr begin, VAddr end, std::vector<cons
             if (old.buffer && old.begin < end && old.end > begin) out.push_back(&old);
         }
     }
+}
+
+// FEAT-SGT-079 (free35): whether S12 keeps a region over [begin, end) that an intent of a job above `job` (or of no job)
+// took out: such a range held GPU data as of `job`, which guest memory need not have.
+bool NativeRenderer::S12KeptAbove(u64 job, VAddr begin, VAddr end) {
+    MapBooks& b = Map();
+    std::scoped_lock lock{b.s12_mutex};
+    for (const auto& [key, kept] : b.s12_kept) {
+        if (kept.job != 0 && kept.job <= job) continue;
+        for (const auto& node : kept.nodes) {
+            const Region& old = node.mapped();
+            if (old.begin < end && old.end > begin) return true;
+        }
+    }
+    return false;
 }
 
 void NativeRenderer::ReportS12() {

@@ -842,6 +842,21 @@ private:
         VAddr end = 0;
         std::unique_ptr<Native::Rhi::Buffer> buffer;
         u64 made_job = 0; ///< FEAT-SGT-079 (free20): the job that made it (0: none known), for the vertex check
+        u64 take_job = 0; ///< FEAT-SGT-079 (free35): the highest job that took CPU-written pages of it (atomic_ref)
+        /// FEAT-SGT-079 (free35): the highest job above made_job whose region its make took in (0: none; free22's
+        /// "not carried": what jobs from it on wrote there is not in this region).
+        u64 late_job = 0;
+        /// FEAT-SGT-079 (free35): the ranges its make filled from guest memory (only with a job, at FREE35).
+        std::vector<std::pair<VAddr, VAddr>> made_gaps;
+        /// FEAT-SGT-079 (free36, under write_books_mutex): the CPU-written pages its refreshes took since its make
+        /// (made by a job, at FREE36), for a lower job's make that takes it in (MakeRegion).
+        std::unique_ptr<std::unordered_set<VAddr>> taken_since_make;
+        /// FEAT-SGT-079 (free37, under write_books_mutex): per CPU-written page its refreshes took, the highest job
+        /// that took it (at FREE37_TAKE; carried through makes). With take_job, read by lower jobs' uses.
+        std::unique_ptr<std::unordered_map<VAddr, u64>> take_jobs;
+        /// FEAT-SGT-079 (free40, under write_books_mutex): per page a refresh copied by changed runs only, the highest
+        /// job that did and the 16-byte pieces it copied (a set bit per piece; at FREE40_RUNS; carried through makes).
+        std::unique_ptr<std::unordered_map<VAddr, std::pair<u64, std::array<u64, 4>>>> take_runs;
         std::vector<VAddr> dirty_pages; ///< written by the CPU since the last use
         DirtyFlag dirty_any; ///< FEAT-SGT-079: !dirty_pages.empty(), read with no lock
         /// FIX-194: pages the CPU wrote, with the frame of the last write, whose bytes in
@@ -1209,6 +1224,14 @@ private:
         /// read and written through std::atomic_ref.
         u8 keep_state = 0;
         u64 dropped_job = 0; ///< FEAT-SGT-079 (free19): the job that took it out (MirrorErase; 0 none)
+        /// FEAT-SGT-079 (free34): the highest job whose list holds a fill of it (its make, a take of its dirty
+        /// pages; 0 none or no job); read and written through std::atomic_ref.
+        u64 filled_job = 0;
+        u8 filled_kind = 0; ///< free34: what that fill was (1 the make, 2 a page take); atomic_ref, for the counts
+        /// FEAT-SGT-079 (free40): the highest job whose list holds its make (0 none or no job); atomic_ref.
+        u64 made_job = 0;
+        /// free40 (under write_books_mutex): per page a take copied in, the highest job that took it.
+        std::unique_ptr<std::unordered_map<VAddr, u64>> take_jobs;
     };
     static constexpr u64 MirrorGranule = u64{64} * 1024; ///< FIX-176
     VAddr mirror_verify_cursor = 0;            ///< FIX-176
@@ -2215,6 +2238,71 @@ private:
     /// NAT-104: copies the newer pictures of the render targets a texture is made of into it.
     void RefreshSources(Native::ImageEntry& texture);
     void CheckAndRefreshSources(Native::ImageEntry& texture);
+    /// FEAT-SGT-079 (free33): a bind of a texture made of targets stamps its job (sources_read_job).
+    static void NoteSourcesRead(Native::ImageEntry& texture);
+    /// FEAT-SGT-079 (free33): a writing scope (a draw's NoteWrites, a resolve) collects the textures whose
+    /// later-job reader is already recorded, and copies them in at its end (PushSources), in its own job.
+    void PushSources();
+    static void OpenPushSources();
+    std::atomic<u64> sources_pushed{0};     ///< FEAT-SGT-079 (free33): textures copied in by an earlier job's write
+    std::atomic<u64> sources_held_as_of{0}; ///< free33: copies that held a later job's version only as of their job
+    /// FEAT-SGT-079 (free34): [0] mirror refusals (a bind attempt read in place for a later job's fill; a retried
+    /// bind counts again), [1] of them whose last fill was a page take (the CPU rewrote the memory and the later job
+    /// copied it: in place reads the rewritten bytes, which may be newer than the job's), [2] of them with CPU writes
+    /// to the mirror pending as well (guest memory moved on again), [3] fills recorded with no job (no mark).
+    std::array<std::atomic<u64>, 4> mirror_later{};
+    /// free34: whether the mirror's last fill is a later job's than this thread's (FREE34 in force, in a job).
+    static bool MirrorFilledLater(const Mirror& mirror);
+    /// free34: the mirror is filled in this thread's job's list (kind 1 its make, 2 a take of its pages).
+    void NoteMirrorFilled(Mirror& mirror, u8 kind);
+    /// free34: MirrorFilledLater, counted as a bind read in place.
+    bool MirrorRefusedLater(const Mirror& mirror);
+    /// FEAT-SGT-079 (free35): region binds of a later job's make: [0] bound from the region that make took in, [1] read
+    /// in place (that make copied guest memory there), not cured (bound as before): [2] the range meets several of
+    /// its sources or a source and guest memory, [3] its source has CPU-written pages due in the range, S12 keeps none
+    /// over it, or later makes chain past 8 (a source a later job made is looked through to what its make took in); [4] binds of a region a later job took CPU-written pages of (that copy
+    /// replays after the bind; not cured, an upper bound: the take may lie outside the bound range), [5] binds by a
+    /// job at or above a region's late_job (free22's hole: a lower job's make over a higher job's region; not cured),
+    /// [6] reads of a later job's region this job wrote (kept on it, as before).
+    std::array<std::atomic<u64>, 7> region_later{};
+    /// free35: whether the region was made by a later job than this thread's (FREE35 in force, in a job).
+    static bool RegionMadeLater(const Region& region);
+    /// free35: this thread's job takes CPU-written pages of the region.
+    static void NoteRegionTaken(Region& region);
+    /// free35: the binding for a range of a region a later job made, as of this thread's job (none: bind the region).
+    std::optional<std::pair<vk::Buffer, u64>> RegionAsOfJob(const Region& region, VAddr address, u64 size);
+    /// FEAT-SGT-079 (free37): a buffer of this job's own for [address, address + size), filled as of its job (none:
+    /// the make takes the later region in, as before).
+    std::optional<std::pair<vk::Buffer, u64>> Free37Own(VAddr address, u64 size);
+    /// free37: guest memory [from, to) copied into `dst` (which holds guest memory from `dst_begin`), as a make's gaps.
+    void CopyGuestInto(Stream& s, vk::Buffer dst, VAddr dst_begin, VAddr from, VAddr to);
+    /// free37: at job J, the pages of the use's range a later job's refresh took copied in again in J's list.
+    void Free37Retake(Region& region, VAddr address, u64 size);
+    /// free37 (LOCKTIME=1): [0] reads whose make was refused over a later region, [1] bound to their own buffer,
+    /// [2] own buffer not possible (taken in as before), [3] own buffers' pages copied from guest memory over a
+    /// source, [4] uses that copied pages in again, [5] pages copied in again, [6] of them GPU work had written,
+    /// [7] pages a take copied by changed runs, imported parts or not at all (not copied again by lower jobs).
+    std::array<std::atomic<u64>, 8> free37_counts{};
+    /// FEAT-SGT-079 (free39, LOCKTIME=1): fast clears set with no ring (arrival order), by what was missing:
+    /// [0] no recorder context, [1] no list open, [2] a list open into a ring not an owner's; [3] of them, noted by a
+    /// dispatch (MetaClearDispatch; the rest by a CP fill).
+    std::array<std::atomic<u64>, 4> free39_counts{};
+    /// FEAT-SGT-079 (free39, LOCKTIME=1): free37's pages taken not whole, by copy kind: [0] imported parts (2),
+    /// [1] downloads only (3), [2] a snapshot with downloads over it (4), [3] changed runs only (5).
+    std::array<std::atomic<u64>, 4> free39_not_whole{};
+    /// FEAT-SGT-079 (free40, LOCKTIME=1): [0] region uses that copied runs in again, [1] their pages, [2] their bytes;
+    /// [3] mirror binds made as of the job (not in place), [4] their pages copied in, [5] still read in place (a later
+    /// job made the mirror, commit queueing, or no job).
+    std::array<std::atomic<u64>, 6> free40_counts{};
+    /// free40: a lower job's bind of a mirror a later job took pages of; true: bound as of the job (RefreshMirror).
+    bool Free40MirrorAsOf(Mirror& mirror);
+    /// FEAT-SGT-079 (free36, LOCKTIME=1): later jobs' regions taken in by a make, [0] for a read, [1] for a write;
+    /// makes with kept sources for them: [2] with CPU pages copied from guest memory over the sources, [3] pages,
+    /// [4] runs, [6] of the pages, ones GPU work had written (the whole-page copy may overwrite it); [5] none to copy.
+    std::array<std::atomic<u64>, 7> free36_counts{};
+    /// FEAT-SGT-079 (free36, LOCKTIME=1): prepared draws turned down for a later job's region (free35), memo hits
+    /// sent to the full lookup for one.
+    std::atomic<u64> prepared_later_rejects{0}, memo_later_reroutes{0};
     /// FEAT-SGT-079 (free30): a source copy picked (the newest picture drawn for a subresource of the texture).
     struct SourcePick {
         Native::ImageEntry* source;
@@ -2656,6 +2744,16 @@ private:
         Region* memo_region = nullptr;
         Mirror* memo_mirror = nullptr;
         Mirror* last_mirror = nullptr;
+        /// FEAT-SGT-079 (free35): regions this recorder's job bound for writing (job free35_job): its own reads of them
+        /// stay on the live region (they read what it wrote).
+        std::vector<const void*> free35_written;
+        u64 free35_job = 0;
+        bool free37_refused = false; ///< FEAT-SGT-079 (free37): the last make was refused (a read over a later region)
+        bool free37_force = false;   ///< free37: the make takes the later region in all the same (own buffer failed)
+        u64 free37_job = 0;          ///< free37: pages this job copied in again (by region start), not again
+        std::vector<std::pair<VAddr, VAddr>> free37_retaken;
+        u64 free40_job = 0; ///< FEAT-SGT-079 (free40): the job free40_mirror_retaken is for
+        std::vector<std::pair<VAddr, VAddr>> free40_mirror_retaken; ///< free40: (mirror begin, page) copied in this job
         /// PERF-SGT-062 (SHADGT_BIND_COMMIT): the commit list of the work being bound. Binding
         /// queues the work that changes only contents (region and mirror page copies, picture
         /// rewrites, depth-twin and source copies: the handles bound stay the same) and the
@@ -2698,7 +2796,7 @@ private:
     std::chrono::steady_clock::time_point ctx_reported{};
     void CtxCheck(u32 site) {
         RecordContext* mine = t_ctx;
-        if (!mine) {
+        if (!mine || !Native::LockTime::Timed()) { // FEAT-SGT-079 (free32): a check for the 10 s line only
             return;
         }
         if (downstream_env && Downstream()) { // FEAT-SGT-079: against the job's owner, not the turn
@@ -3169,6 +3267,7 @@ private:
     /// FEAT-SGT-079 (free22): the regions kept (S12) under an intent of `job` that overlap [begin, end): what that
     /// job's make took in, still whole with their buffers.
     void S12KeptOf(u64 job, VAddr begin, VAddr end, std::vector<const Region*>& out);
+    bool S12KeptAbove(u64 job, VAddr begin, VAddr end); ///< FEAT-SGT-079 (free35)
     /// free22: makes that took in a region a higher job made (its fill is in that job's list, which replays
     /// later): filled as of the make's job instead; [0] such regions, [1] their kept sources copied, [2] kept
     /// sources a higher job made too (left to guest memory).
@@ -4094,9 +4193,9 @@ private:
         if (cleared) GateNote(GateSite::ClearedMeta); // FEAT-SGT-079
         return cleared;
     }
-    void NoteClearedMeta(VAddr address) {
+    void NoteClearedMeta(VAddr address, bool from_dispatch = false) {
         if (ClearsDownstream()) { // FEAT-SGT-079 (free13): a record for the sequencer's book
-            NoteClearedMetaDownstream(address);
+            NoteClearedMetaDownstream(address, from_dispatch);
             return;
         }
         std::scoped_lock lk{cleared_meta_mutex}; // FEAT-SGT-079 (free6)
@@ -4110,7 +4209,7 @@ private:
     /// it is replayed, choosing clear or load there; nothing is taken on the recorder. In job
     /// order no clear can be taken by the wrong job: the free11 counts stay 0 by construction.
     static bool ClearsDownstream();
-    void NoteClearedMetaDownstream(VAddr address);
+    void NoteClearedMetaDownstream(VAddr address, bool from_dispatch); // free39: the caller, for its count
     /// The sequencer: a clear set (its marker met) / a pass begin's take. A pass begun again in
     /// the same draw (the same serial) gets the same answer, as a recorder-side take did.
     void SeqClearSet(VAddr address, u64 job);

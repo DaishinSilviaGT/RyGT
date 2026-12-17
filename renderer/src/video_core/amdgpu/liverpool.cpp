@@ -1344,7 +1344,7 @@ void Liverpool::RecordDraw(Common::UniqueFunction<void>&& draw, bool compute, bo
         RecorderParts::Scope part{RecorderParts::Part::DrawJobs}; // DIAG-GT7-005
         const u64 job_number = DrawPipe::JobNumber(); // FEAT-SGT-079
         const u64 job_info = DrawPipe::JobInfo();
-        if (job_tags) {
+        if (job_tags && Native::LockTime::Timed()) { // FEAT-SGT-079 (free32): a check for the 10 s line only
             if (job_number == 0 || draw_pipe->PushedJobs() - job_number >= JobTagsSize) {
                 ++job_number_far;
             } else if (job_tags[job_number & (JobTagsSize - 1)].load(std::memory_order_relaxed) == chunk_tag) {
@@ -1497,7 +1497,7 @@ void Liverpool::RecordDraw(Common::UniqueFunction<void>&& draw, bool compute, bo
             record();
             if (!second_queue && (chunk_tag & 2) != 0) DrawPipe::NoteOwnerJobKept(); // FEAT-SGT-079
         }
-        if (second_recorder && (!second_queue || to_second)) {
+        if (second_recorder && (!second_queue || to_second) && Native::LockTime::Timed()) { // free32: the 10 s lines only
             const auto now = std::chrono::steady_clock::now();
             if (now - second_recorder_reported >= std::chrono::seconds{10}) {
                 if (second_recorder_reported != std::chrono::steady_clock::time_point{}) {
