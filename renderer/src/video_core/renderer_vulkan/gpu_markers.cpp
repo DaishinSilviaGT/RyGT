@@ -11,6 +11,7 @@
 #include <vector>
 #include <fmt/format.h>
 #include "common/logging/log.h"
+#include "core/memory.h"
 #include "shader_recompiler/info.h"
 #include "video_core/renderer_vulkan/vk_instance.h"
 
@@ -37,6 +38,15 @@ struct Entry {
 };
 
 std::unique_ptr<Entry[]> g_entries;
+
+// DIAG-SGT-474: the inputs of the last 16384 (the stuck work is among the last ~1000 recorded).
+constexpr u32 InputSlotCount = 1u << 14;
+struct InputEntry {
+    std::atomic<u32> id{};
+    DrawInputs in;
+};
+std::unique_ptr<InputEntry[]> g_inputs;
+std::atomic<u64> g_draws{}, g_draws_without_ranges{}, g_indexed_without_indices{};
 std::atomic<u32> g_sequence{};
 vk::Buffer g_buffer{};
 vk::DeviceMemory g_memory{};
@@ -80,7 +90,135 @@ bool Read(u32 id, Desc& out) {
     return e.id.load(std::memory_order_acquire) == id;
 }
 
+bool ReadInputs(u32 id, DrawInputs& out) {
+    const InputEntry& e = g_inputs[id % InputSlotCount];
+    if (e.id.load(std::memory_order_acquire) != id) return false;
+    out = e.in;
+    return e.id.load(std::memory_order_acquire) == id;
+}
+
+const char* BoundName(u8 bound) {
+    static constexpr const char* names[] = {"in place", "region", "mirror", "near mirror",
+                                            "nowhere", "?"};
+    return names[std::min<u8>(bound, 5)];
+}
+
+// Why a guarded read failed: page tracking (the renderer's own protection), or not the game's.
+const char* Unreadable(u64 base, u64 size) {
+    if (Core::RytyMemory::TrackingMadeUnreadable(base)) return "protected by page tracking";
+    if (!Core::RytyMemory::IsGuestReadable(base, size)) return "not mapped or not readable";
+    return "the read faulted";
+}
+
+// DIAG-SGT-474: the work's inputs as noted when it was recorded.
+void LogInputs(const DrawInputs& in) {
+    if (in.index_size || in.viewport[2] != 0.0f || in.width || in.indirect) {
+        LOG_CRITICAL(Render_Vulkan,
+                     "DIAG-SGT-474:     {}{} vertex offset {} instance offset {}, viewport {}/{} "
+                     "{}x{}, scissor {}/{} {}x{}, target {}x{}",
+                     in.indirect ? "indirect (counts from GPU memory), " : "",
+                     in.index_size ? fmt::format("{}-bit indices{},", in.index_size * 8,
+                                                 in.quads ? " (quads expanded)" : "")
+                                   : std::string{"not indexed,"},
+                     in.vertex_offset, in.instance_offset, in.viewport[0], in.viewport[1],
+                     in.viewport[2], in.viewport[3], in.scissor[0], in.scissor[1], in.scissor[2],
+                     in.scissor[3], in.width, in.height);
+    }
+    if (in.count == 0) {
+        LOG_CRITICAL(Render_Vulkan, "DIAG-SGT-474:     no ranges noted");
+    }
+    // Shader::SwStage order, as Describe's draw_stages.
+    static constexpr const char* stages[] = {"fs", "hs", "ds", "vs", "gs", "cs"};
+    for (u32 i = 0; i < in.count; ++i) {
+        const auto& r = in.ranges[i];
+        std::string what;
+        switch (r.kind) {
+        case 'i':
+            what = "indices";
+            break;
+        case 'v':
+            what = fmt::format("vertex binding {}, stride {}{}", r.stage, r.stride,
+                               r.flag ? ", per instance" : "");
+            break;
+        default:
+            what = fmt::format("{} buffer {}{}", r.stage < 6 ? stages[r.stage] : "?", r.stride,
+                               r.flag ? " (written)" : "");
+            break;
+        }
+        LOG_CRITICAL(Render_Vulkan, "DIAG-SGT-474:     {} {:#x}+{:#x}{}", what, r.base, r.size,
+                     r.bound < 5 ? fmt::format(" ({})", BoundName(r.bound)) : std::string{});
+    }
+    if (in.dropped) {
+        LOG_CRITICAL(Render_Vulkan, "DIAG-SGT-474:     ... and {} more ranges", in.dropped);
+    }
+}
+
+// DIAG-SGT-474: the inputs as memory holds them now (the game may have rewritten them since).
+void LogMemoryNow(const DrawInputs& in) {
+    u64 lowest = ~0ull, highest = 0, restarts = 0;
+    bool have_indices = false;
+    for (u32 i = 0; i < in.count; ++i) {
+        const auto& r = in.ranges[i];
+        if (r.kind != 'i' || !in.index_size || r.base == 0) continue;
+        std::vector<u8> bytes(std::min<u64>(r.size, 16u << 20));
+        if (!Core::RytyMemory::GuardedCopy(bytes.data(), reinterpret_cast<const void*>(r.base),
+                                           bytes.size())) {
+            LOG_CRITICAL(Render_Vulkan, "DIAG-SGT-474:   now: the indices at {:#x}: {}", r.base,
+                         Unreadable(r.base, bytes.size()));
+            continue;
+        }
+        const u64 count = bytes.size() / in.index_size;
+        const u64 restart = in.index_size == 2 ? 0xffff : 0xffffffffull;
+        for (u64 k = 0; k < count; ++k) {
+            u32 value = 0;
+            std::memcpy(&value, bytes.data() + k * in.index_size, in.index_size);
+            if (value == restart) {
+                ++restarts;
+                continue;
+            }
+            lowest = std::min<u64>(lowest, value);
+            highest = std::max<u64>(highest, value);
+        }
+        have_indices = true;
+        LOG_CRITICAL(Render_Vulkan,
+                     "DIAG-SGT-474:   now: {} indices, lowest {}, highest {}, {} all-ones (restart)",
+                     count, lowest == ~0ull ? 0 : lowest, highest, restarts);
+    }
+    for (u32 i = 0; i < in.count; ++i) {
+        const auto& r = in.ranges[i];
+        if (r.kind == 'i' || r.base == 0) continue;
+        std::array<u32, 8> head{};
+        const u64 length = std::min<u64>(r.size, sizeof(head));
+        const bool readable = length != 0 && Core::RytyMemory::GuardedCopy(
+            head.data(), reinterpret_cast<const void*>(r.base), length);
+        std::string records;
+        if (r.kind == 'v' && r.stride) {
+            const u64 have = r.size / r.stride;
+            records = fmt::format(", {} records", have);
+            // A binding read per instance has as many records as instances, not vertices.
+            const u64 reach = highest + u64(std::max(in.vertex_offset, 0));
+            if (have_indices && !r.flag && reach >= have) {
+                records += fmt::format(" (highest index + vertex offset = {} is past them)", reach);
+            }
+        }
+        LOG_CRITICAL(Render_Vulkan, "DIAG-SGT-474:   now: {} {:#x}{}: {}",
+                     r.kind == 'v' ? fmt::format("vertex binding {}", r.stage)
+                                   : fmt::format("buffer {}", r.stride),
+                     r.base, records,
+                     readable ? fmt::format("{:08x} {:08x} {:08x} {:08x} {:08x} {:08x} {:08x} {:08x}",
+                                            head[0], head[1], head[2], head[3], head[4], head[5],
+                                            head[6], head[7])
+                     : length == 0 ? std::string{"empty (size 0)"}
+                                   : std::string{Unreadable(r.base, length)});
+    }
+}
+
 } // namespace
+
+DrawInputs& Inputs() {
+    static thread_local DrawInputs inputs;
+    return inputs;
+}
 
 // 1 = on; 2 = on, with one report 60 s after start, to check the markers on a working GPU.
 static int Mode() {
@@ -163,6 +301,7 @@ void Setup(const Instance& instance, bool coherent) {
     }
     std::memset(mapped, 0, size);
     g_entries = std::make_unique<Entry[]>(SlotCount);
+    g_inputs = std::make_unique<InputEntry[]>(InputSlotCount); // DIAG-SGT-474
     g_buffer = buffer;
     g_memory = device_memory;
     g_markers = static_cast<const volatile u32*>(mapped);
@@ -189,6 +328,22 @@ u32 Begin(CmdBuf cmd, Kind kind, u64 frame, u64 pipeline_key,
         e.d.programs[i] = i < programs.size() && programs[i] ? programs[i]->pgm_hash : 0;
     }
     e.id.store(id, std::memory_order_release);
+    // DIAG-SGT-474: this thread's notes go with the marker, and start again for the next work.
+    DrawInputs& noted = Inputs();
+    InputEntry& in = g_inputs[id % InputSlotCount];
+    in.id.store(0, std::memory_order_release);
+    in.in = noted;
+    in.id.store(id, std::memory_order_release);
+    if (kind == Kind::Draw) { // the self-test's count of draws the notes missed
+        g_draws.fetch_add(1, std::memory_order_relaxed);
+        if (noted.count == 0) g_draws_without_ranges.fetch_add(1, std::memory_order_relaxed);
+        if (noted.index_size && std::ranges::none_of(noted.ranges.begin(),
+                                                     noted.ranges.begin() + noted.count,
+                                                     [](const auto& r) { return r.kind == 'i'; })) {
+            g_indexed_without_indices.fetch_add(1, std::memory_order_relaxed);
+        }
+    }
+    noted = DrawInputs{};
     const vk::Buffer buffer = g_buffer;
     const vk::DeviceSize offset = vk::DeviceSize{id % SlotCount} * 2 * sizeof(u32);
     cmd.Invoke([buffer, offset, id](vk::CommandBuffer c) {
@@ -248,10 +403,21 @@ void Report(bool device_lost, const char* note) {
     // Oldest first: the oldest one the GPU started and never finished is the likeliest to hold
     // the rest up (later ones may only be waiting for it).
     std::ranges::sort(unfinished, {}, &Started::id);
+    // DIAG-SGT-474: the guest memory of one of them is read last, after every other line is out.
+    DrawInputs memory_of{};
+    bool read_memory = false;
     constexpr size_t Shown = 24;
     for (size_t i = 0; i < unfinished.size() && i < Shown; ++i) {
         LOG_CRITICAL(Render_Vulkan, "DIAG-SGT-473:   started, not finished: {}",
                      Describe(unfinished[i].id, unfinished[i].entry));
+        DrawInputs inputs; // DIAG-SGT-474: what the first few read
+        if (i < 4 && ReadInputs(unfinished[i].id, inputs)) {
+            LogInputs(inputs);
+            if (i == 0) {
+                memory_of = inputs;
+                read_memory = true;
+            }
+        }
     }
     if (unfinished.size() > Shown) {
         LOG_CRITICAL(Render_Vulkan, "DIAG-SGT-473:   ... and {} more started, not finished",
@@ -261,9 +427,42 @@ void Report(bool device_lost, const char* note) {
         LOG_CRITICAL(Render_Vulkan, "DIAG-SGT-473:   last finished: {}",
                      last_finished_entry.kind != Kind{} ? Describe(last_finished, last_finished_entry)
                                                         : fmt::format("#{}", last_finished));
+        DrawInputs inputs;
+        if (ReadInputs(last_finished, inputs)) LogInputs(inputs); // DIAG-SGT-474
     } else {
         LOG_CRITICAL(Render_Vulkan, "DIAG-SGT-473:   none of them finished");
     }
+    if (note && last_finished) {
+        // DIAG-SGT-474 self-test: how many draws the notes missed, and the notes of a recent large
+        // draw (its memory read too) and a recent dispatch, finished ones.
+        LOG_CRITICAL(Render_Vulkan,
+                     "DIAG-SGT-474: {} draws marked so far; {} with no ranges noted, {} indexed "
+                     "with no index range",
+                     g_draws.load(), g_draws_without_ranges.load(),
+                     g_indexed_without_indices.load());
+        bool draw_shown = false, dispatch_shown = false;
+        for (u32 back = 0; back < InputSlotCount && (!draw_shown || !dispatch_shown); ++back) {
+            const u32 id = last_finished - back;
+            Desc d;
+            DrawInputs inputs;
+            if (id == 0 || !Read(id, d) || !ReadInputs(id, inputs)) continue;
+            const bool large_draw = d.kind == Kind::Draw && u32(d.detail) >= 1000 &&
+                                    inputs.index_size != 0;
+            const bool dispatch = d.kind != Kind::Draw;
+            if ((large_draw && !draw_shown) || (dispatch && !dispatch_shown)) {
+                LOG_CRITICAL(Render_Vulkan, "DIAG-SGT-474:   sample: {}", Describe(id, d));
+                LogInputs(inputs);
+                if (large_draw) {
+                    draw_shown = true;
+                    memory_of = inputs;
+                    read_memory = true;
+                } else {
+                    dispatch_shown = true;
+                }
+            }
+        }
+    }
+    if (read_memory) LogMemoryNow(memory_of);
 }
 
 } // namespace Vulkan::GpuMarkers

@@ -233,6 +233,10 @@ void NativeRenderer::BindBuffers(const Shader::Info& stage, const AmdGpu::Regs& 
             const auto vsharp = desc.GetSharp(stage);
             const u64 base = vsharp.base_address;
             const u64 sharp_size = vsharp.GetSize();
+            if (GpuMarkers::On()) { // DIAG-SGT-474 (how it is bound is not followed here)
+                GpuMarkers::NoteRange('b', base, sharp_size, buffer_index, u8(stage.sw_stage), 5,
+                                      desc.is_written);
+            }
             // PERF-SGT-457 (SHADGT_BUFFER_BIND_MEMO=0: off, =check: the full path still runs and
             // its answer is compared): a buffer read in place resolves to the same imported view
             // and offset while nothing it was resolved from has changed, so the answer is

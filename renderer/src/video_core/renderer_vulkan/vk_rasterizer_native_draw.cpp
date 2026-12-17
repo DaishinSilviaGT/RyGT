@@ -768,6 +768,7 @@ void NativeRenderer::Draw(bool is_indexed, u32 index_offset, const IndirectDraw*
 void NativeRenderer::RecordDraw(bool is_indexed, u32 index_offset, const IndirectDraw* indirect,
                                 bool world_hud, bool& use_game_taa) {
     Native::OrderedTiming::Scope ordered_timing{Native::OrderedTiming::DrawTotal}; // DIAG-SGT-023
+    GpuMarkers::ResetInputs(); // DIAG-SGT-474
     YieldToMappingChanges(); // PERF-GTS-368
     std::scoped_lock lock{mutex};
     EnsureAheadArena(); // PERF-GTS-377
@@ -4135,6 +4136,20 @@ void NativeRenderer::RecordDraw(bool is_indexed, u32 index_offset, const Indirec
         // DIAG-SGT-473: the GPU's own record of starting and finishing this draw.
         u32 gpu_marker = 0;
         if (GpuMarkers::On()) {
+            auto& in = GpuMarkers::Inputs(); // DIAG-SGT-474: the rest of what it is fed
+            in.vertex_offset = s32(vertex_offset);
+            in.instance_offset = instance_offset;
+            in.indirect = indirect != nullptr;
+            if (!s.dynamic.viewports.empty()) {
+                const auto& v = s.dynamic.viewports[0];
+                in.viewport = {v.x, v.y, v.width, v.height};
+            }
+            if (!s.dynamic.scissors.empty()) {
+                const auto& c = s.dynamic.scissors[0];
+                in.scissor = {c.offset.x, c.offset.y, s32(c.extent.width), s32(c.extent.height)};
+            }
+            in.width = targets.state.width;
+            in.height = targets.state.height;
             const auto& key = pipeline->GetGraphicsKey();
             gpu_marker = GpuMarkers::Begin(s.cmd, GpuMarkers::Kind::Draw, frame,
                                            XXH3_64bits(&key, sizeof(key)), pipeline->GetStages(),
