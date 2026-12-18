@@ -1174,7 +1174,7 @@ namespace RyGT
         /// The Play button: online or offline as the Online play switch says.
         void PlayFromSwitch()
         {
-            if (preparingServer) return;
+            if (preparingServer || BlockOnline173()) return;
             if (OnlinePlay.Enabled(root)) { PlayWithServer(); return; }
             GoOffline();
             PlayGt7();
@@ -1184,7 +1184,7 @@ namespace RyGT
         /// when a friend's server cannot be reached (GT7 takes ages to load without one).
         void PlayWithServer()
         {
-            if (preparingServer) return;
+            if (preparingServer || BlockOnline173()) return;
             // Signed in, but this account has not used this PC's server yet: hosting makes its login.
             if (NeedsAccount && OnlinePlay.SignedIn(root) && OnlinePlay.Get(OnlinePlay.ReadIni(root), "online_server").StartsWith("127.0.0.1"))
             {

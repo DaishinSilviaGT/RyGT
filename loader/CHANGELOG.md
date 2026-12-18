@@ -9,6 +9,8 @@ release here and `Version.cs` disagree.
 
 ## Unreleased
 
+* FEAT-GT7-275: experimental offline setup for verified GT7 CUSA24769 1.73 dumps. Requires a matching
+  local 1.73 offline profile and a runtime with MOZA placeholders. The bundled profile remains for 1.71.
 * FEAT-SGT-476: GT7's Graphics page has a Shadow distance option (Game default, Longer 2x, Longest 4x). It makes
   the first, sharpest real-time shadow cascade reach further from the car before the softer ones take over; the
   game gets it as SHADGT_GT7_SHADOW_RANGE.
