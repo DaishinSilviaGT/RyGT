@@ -766,17 +766,14 @@ namespace RyGT
             var layout = new GameLayout(baseDir, updateDir, root);
             settings.Save();
             Log("Gran Turismo 7 (CUSA24769), update " + (layout.Update ?? "unknown") + " (APP_VER " + layout.Version + ")");
-            // FEAT-GT7-275: select a separate, fingerprint-checked offline conversion.
+            // FEAT-GT7-275, FIX-GT7-276: select the eboot profile by update. Online play is a launch setting.
             bool update173 = Gt7Update173.Candidate(layout.Update);
             if (update173)
-            {
-                if (OnlinePlay.Enabled(root)) throw new InvalidDataException("Turn off Online play before setting up GT7 1.73.");
                 MozaModule.Check(root);
-            }
             else if (layout.Update == null)
                 Log("Warning: unknown GT7 version. Only the standard 1.71 conversion can run without version metadata.");
             else if (layout.Update != GameLayout.RequiredUpdate && layout.Update != "1.71")
-                throw new InvalidDataException("Unsupported GT7 update " + layout.Update + ". Select 1.71 or a verified 1.73 offline dump.");
+                throw new InvalidDataException("Unsupported GT7 update " + layout.Update + ". Select 1.71 or a verified 1.73 dump.");
             foreach (string name in new[] { "libSceVideoOut.prx", "libSceMbus.prx", "libSceTextToSpeech.prx" })
                 if (!File.Exists(Path.Combine(root, "libs", name)))
                     throw new Exception("The RyGT runtime is incomplete: libs\\" + name + " is missing. Extract the full release archive first.");
@@ -869,7 +866,7 @@ namespace RyGT
             {
                 Gt7Update173.VerifyOutput(File.ReadAllBytes(convertedExe), File.ReadAllBytes(Path.Combine(work, "eboot.elf")), profile173);
                 Directory.CreateDirectory(Path.Combine(info.OwnFolder(root, "data"), "gt7offline"));
-                Log("Verified GT7 1.73 offline conversion.");
+                Log("Verified the GT7 1.73 Offline mode patch on the converted executable.");
             }
             GameExe.PrepareGt7(convertedExe, layout.Get("sce_sys\\icon0.png"));
             Log("Prepared " + info.ExeName + " with the game's icon.");
@@ -921,18 +918,6 @@ namespace RyGT
         bool Installed173()
         {
             return File.Exists(OfflineStampPath) && File.ReadAllText(OfflineStampPath).Trim() == Gt7Update173.Stamp;
-        }
-
-        bool BlockOnline173()
-        {
-            try
-            {
-                if (!OnlinePlay.Enabled(root)) return false;
-                if (!Gt7Update173.Selected(settings.Game, settings.Update) && !Installed173()) return false;
-                MessageBox.Show(this, "GT7 1.73 is offline only. Turn off Online play before starting the game.");
-            }
-            catch (Exception e) { MessageBox.Show(this, e.Message); }
-            return true;
         }
 
         string OfflinePatchPath { get { return Path.Combine(root, "patches", GameLayout.TitleId + ".xml"); } }
@@ -1205,7 +1190,7 @@ namespace RyGT
 
         void PlayGt7()
         {
-            if (IsGameRunning() || BlockOnline173()) { RefreshState(); return; }
+            if (IsGameRunning()) { RefreshState(); return; }
             MigrateGt7Serial(); // GAME-004
             if (!File.Exists(Exe)) { MessageBox.Show(this, "Press Set up first."); return; }
             try { ResolveVulkanDevice(); }
@@ -1242,10 +1227,7 @@ namespace RyGT
                         RunSetupGt7();
                     }
                     if (Installed173())
-                    {
-                        if (OnlinePlay.Enabled(root)) throw new InvalidDataException("GT7 1.73 is offline only.");
                         MozaModule.Stage(root, App0Layout.Top(root, GameInfo.GT7.TitleId));
-                    }
                     if (OldShaderCacheExists()) SetStatus("Moving your shaders to the shaders folder (once)...");
                     UsePortableShaderCache();
                     ConfigureGT7();

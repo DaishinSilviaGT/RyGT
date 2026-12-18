@@ -9,8 +9,9 @@ release here and `Version.cs` disagree.
 
 ## Unreleased
 
-* FEAT-GT7-275: experimental offline setup for verified GT7 CUSA24769 1.73 dumps. Requires a matching
-  local 1.73 offline profile and a runtime with MOZA placeholders. The bundled profile remains for 1.71.
+* FEAT-GT7-275, FIX-GT7-276: experimental setup for verified GT7 CUSA24769 1.73 dumps. Set up
+  applies a local Offline mode profile to the converted executable and requires the MOZA placeholder.
+  The Online play switch still controls how RyGT launches the game. The bundled profile remains for 1.71.
 
 ## 0.4.1 - 2026-12-03
 
