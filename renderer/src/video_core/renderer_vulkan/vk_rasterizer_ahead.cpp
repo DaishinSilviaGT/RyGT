@@ -154,6 +154,13 @@ Rasterizer::SelectedPipelinePtr Rasterizer::SelectPipelineAhead(
     }
     Common::PhaseTimer timer{Common::Phase::SelectAhead};
     const SelectingAhead selecting_ahead; // FIX-SGT-115
+    // FEAT-SGT-079 (free56, LOCKTIME=1, GC thread only): the selection's parts (lock_time.h SelPart).
+    const Native::LockTime::SelTiming sel_timing;
+    const Native::LockTime::SelScope sel_whole{Native::LockTime::SelDraw};
+    if (Native::LockTime::t_sel_timing) {
+        namespace L = Native::LockTime;
+        L::GcAdd(indirect ? L::g_sel.indirect : quad_list ? L::g_sel.quads : L::g_sel.draws, 1);
+    }
     // FEAT-SGT-079 (free44, SHADGT_GC_SELECT_MEMO=1): this thread's last key and its pipeline (PipelineCache).
     struct SelectMemoScope {
         const bool before = std::exchange(PipelineCache::t_select_memo, PipelineCache::SelectMemoOn());
@@ -174,25 +181,42 @@ Rasterizer::SelectedPipelinePtr Rasterizer::SelectPipelineAhead(
     selected.instance_sgpr_offset = indirect ? indirect->instance_sgpr_offset : 0;
     selected.quad_tess_pipeline = nullptr;
     Native::LockTime::WhereScope where_lookup{Native::LockTime::AtLookupWait, 1}; // FEAT-SGT-079 (free19): the hang report
+    std::optional<Native::LockTime::SelScope> lock_wait{std::in_place, Native::LockTime::SelLockWait}; // free56
     std::unique_lock lk{pipeline_cache.LookupMutex()};
+    lock_wait.reset();
     Native::LockTime::SetWhere(Native::LockTime::AtLookupHeld, 1);
-    selected.pipeline = pipeline_cache.GetGraphicsPipelineUnlocked(indirect ? *indirect : DrawIndirectParams{
-        .vertex_sgpr_offset = 0,
-        .instance_sgpr_offset = 0,
-        .tessellate_quads = false,
-    }, lk);
-    selected.keepalive[0] = pipeline_cache.KeepAlive(selected.pipeline);
+    namespace LT = Native::LockTime; // FEAT-SGT-079 (free56): the parts below
+    {
+        const LT::SelScope part{LT::SelLookup};
+        selected.pipeline = pipeline_cache.GetGraphicsPipelineUnlocked(indirect ? *indirect : DrawIndirectParams{
+            .vertex_sgpr_offset = 0,
+            .instance_sgpr_offset = 0,
+            .tessellate_quads = false,
+        }, lk);
+    }
+    {
+        const LT::SelScope part{LT::SelKeepAlive};
+        selected.keepalive[0] = pipeline_cache.KeepAlive(selected.pipeline);
+    }
     if (selected.pipeline) {
+        const LT::SelScope part{LT::SelStageCopy};
         CopySelectedStages(selected.stages);
     }
     if (quad_list) {
-        selected.quad_tess_pipeline = pipeline_cache.GetGraphicsPipelineUnlocked({
-            .vertex_sgpr_offset = 0,
-            .instance_sgpr_offset = 0,
-            .tessellate_quads = true,
-        }, lk);
-        selected.keepalive[2] = pipeline_cache.KeepAlive(selected.quad_tess_pipeline);
+        {
+            const LT::SelScope part{LT::SelLookup};
+            selected.quad_tess_pipeline = pipeline_cache.GetGraphicsPipelineUnlocked({
+                .vertex_sgpr_offset = 0,
+                .instance_sgpr_offset = 0,
+                .tessellate_quads = true,
+            }, lk);
+        }
+        {
+            const LT::SelScope part{LT::SelKeepAlive};
+            selected.keepalive[2] = pipeline_cache.KeepAlive(selected.quad_tess_pipeline);
+        }
         if (selected.quad_tess_pipeline) {
+            const LT::SelScope part{LT::SelStageCopy};
             CopySelectedStages(selected.quad_tess_stages);
         }
     }
@@ -292,6 +316,10 @@ Rasterizer::SelectedPipelinePtr Rasterizer::SelectComputePipelineAhead() {
     }
     Common::PhaseTimer timer{Common::Phase::SelectAhead};
     const SelectingAhead selecting_ahead; // FIX-SGT-115
+    namespace LT = Native::LockTime; // FEAT-SGT-079 (free56): the parts (LOCKTIME=1, GC thread only)
+    const LT::SelTiming sel_timing;
+    const LT::SelScope sel_whole{LT::SelDispatch};
+    if (LT::t_sel_timing) LT::GcAdd(LT::g_sel.dispatches, 1);
     auto snapshot = selected_recycler.Take(); // PERF-056, PERF-GT7-125
     if (!snapshot) {
         snapshot = std::make_unique<SelectedPipeline>();
@@ -301,17 +329,26 @@ Rasterizer::SelectedPipelinePtr Rasterizer::SelectComputePipelineAhead() {
     selected.indirect = false;
     selected.is_compute = true;
     Native::LockTime::WhereScope where_lookup{Native::LockTime::AtLookupWait, 2}; // FEAT-SGT-079 (free19)
+    std::optional<LT::SelScope> lock_wait{std::in_place, LT::SelLockWait};
     std::scoped_lock lk{pipeline_cache.LookupMutex()};
+    lock_wait.reset();
     Native::LockTime::SetWhere(Native::LockTime::AtLookupHeld, 2);
-    selected.compute = pipeline_cache.GetComputePipeline(true);
+    {
+        const LT::SelScope part{LT::SelLookup};
+        selected.compute = pipeline_cache.GetComputePipeline(true);
+    }
     if (pipeline_cache.TakeComputeDeferred()) {
         // PERF-GTS-501: its build started; no selection, so the dispatch is a barrier job for
         // the buffer stage and the recorder looks the pipeline up itself (and waits for it).
         selected_recycler.Give(std::move(snapshot));
         return nullptr;
     }
-    selected.keepalive[1] = pipeline_cache.KeepAlive(selected.compute);
+    {
+        const LT::SelScope part{LT::SelKeepAlive};
+        selected.keepalive[1] = pipeline_cache.KeepAlive(selected.compute);
+    }
     if (selected.compute) {
+        const LT::SelScope part{LT::SelStageCopy};
         CopyComputeStage(selected.stages);
     }
     return snapshot;

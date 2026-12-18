@@ -28,7 +28,9 @@ namespace Vulkan {
 /// that records nothing (those read what slot 0 holds, as they read `stages` before); a further
 /// recorder sets its own at its start (Rasterizer::UseRecorderSlot; FEAT-SGT-079 free6: the
 /// second recorder's 1; before free6 nothing set it, so both recorders used slot 0).
-inline constexpr u32 MaxRecorders = 2;
+/// FEAT-SGT-079 (free52): 3, for SHADGT_RECORDER_COUNT=3 (a third recorder's slot); each pipeline keeps one
+/// DrawStages more (about 112 bytes) whether or not it runs.
+inline constexpr u32 MaxRecorders = 3;
 inline constinit thread_local u32 t_recorder_slot = 0;
 
 /// FIX-GT7-101: a pipeline (or library) the driver failed to create is created again after a

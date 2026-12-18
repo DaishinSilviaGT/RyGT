@@ -505,6 +505,9 @@ void NativeRenderer::BufferOrderFrame() {
     for (RecordContext* const context : {&main_record_context, b_record_context.get()}) {
         if (context) BufferOrderFrame(*context);
     }
+    for (auto& context : more_contexts) { // FEAT-SGT-079 (free52): owners 2 on (none below 3)
+        if (context) BufferOrderFrame(*context);
+    }
 }
 
 void NativeRenderer::BufferOrderFrame(RecordContext& c) {

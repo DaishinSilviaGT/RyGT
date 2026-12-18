@@ -255,13 +255,25 @@ public:
         if (!job_before || number == 0) {
             return 0;
         }
-        const u64 second = job_before[number & (JobInfoSize - 1)].load(std::memory_order_relaxed);
-        return owner ? second : number - 1 - second;
+        const u64 slot = number & (JobInfoSize - 1);
+        const u64 second = job_before[slot].load(std::memory_order_relaxed);
+        // two owners, as before (an owner past them has none: a loop that runs too far sees nothing)
+        if (owner_count <= 2) return owner == 1 ? second : owner == 0 ? number - 1 - second : 0;
+        // FEAT-SGT-079 (free52, SHADGT_RECORDER_COUNT=3): owners 2 on have books of their own; the first owner's
+        // count is what the others leave.
+        if (owner == 1) return second;
+        if (owner != 0) return owner < MaxOwners && job_before_owner[owner] ? job_before_owner[owner][slot].load(std::memory_order_relaxed) : 0;
+        u64 others = second;
+        for (u32 o = 2; o < owner_count; ++o) others += job_before_owner[o][slot].load(std::memory_order_relaxed);
+        return number - 1 - others;
     }
+    /// FEAT-SGT-079 (free52): the most owners (recorder threads) the books have room for; OwnerCount() is how
+    /// many run (2 unless SHADGT_RECORDER_COUNT=3 is in force). Loops go by the count, storage by the most.
+    static constexpr u32 MaxOwners = 4;
     /// FEAT-SGT-079: the owners there are books for, and how far back (in job numbers) the books
     /// OwnerJobsBefore reads still hold.
     static u32 OwnerCount() noexcept {
-        return static_cast<u32>(std::tuple_size_v<decltype(jobs_done)>);
+        return owner_count;
     }
     static constexpr u64 JobBooksWindow() noexcept {
         return JobInfoSize;
@@ -331,7 +343,7 @@ public:
     /// the list is in its queue). An owner's mark is then exact: its jobs done, but never past its
     /// jobs before the lowest job any unpublished list holds. Per owner index, any number of owners.
     static inline std::atomic<bool> book_on{false};
-    static constexpr u32 BookOwners = 2; ///< the owners the job books count (jobs_done)
+    static constexpr u32 BookOwners = MaxOwners; ///< the owners the job books count (jobs_done); free52: the most
     static constexpr u32 BookSlots = 16;  ///< unpublished lists per owner at once
     /// The owner of the job the calling thread runs (a second owner's job a first-owner thread
     /// keeps is the second owner's).
@@ -364,8 +376,8 @@ public:
     /// List `key` is published (in its queue): it holds nothing any more.
     static void BookRelease(u64 key) noexcept {
         if (key == 0) return;
-        for (auto& slots : book) {
-            for (auto& slot : slots) {
+        for (u32 o = 0; o < owner_count; ++o) { // free52: the owners that run
+            for (auto& slot : book[o]) {
                 if (slot.key.load(std::memory_order_relaxed) == key) {
                     slot.low.store(0, std::memory_order_release);
                     slot.key.store(0, std::memory_order_release);
@@ -437,6 +449,11 @@ public:
     static void SetPushWork(u32 work) noexcept {
         push_work = work;
     }
+    /// FEAT-SGT-079 (free52): the owner (1 on) of the next second-kind job (work kind 2) pushed from this thread;
+    /// 1 unless set (two owners: always 1).
+    static void SetPushOwner(u32 owner) noexcept {
+        push_owner = owner;
+    }
     /// FEAT-SGT-079 (free9): jobs in flight, by recorder thread (N slots): the flight number each
     /// job began at, 0 between jobs. KEEPS and S12 free what a dropper took out at flight number
     /// FlightMark() only once FlightClear(mark): no job begun before the mark still runs. Their
@@ -493,6 +510,13 @@ public:
     static u64 JobInfoOf(u64 number) noexcept {
         return job_info ? job_info[number & (JobInfoSize - 1)].load(std::memory_order_relaxed) : 0;
     }
+    /// FEAT-SGT-079 (free52): the owner index of job `number` (0 the first; a draw of another owner: 1 with two
+    /// owners, its own index above). With two owners, `(JobInfoOf(number) & 0xff) == 2` as before.
+    static u32 JobOwnerOf(u64 number) noexcept {
+        if ((JobInfoOf(number) & 0xff) != 2) return 0;
+        if (owner_count.load(std::memory_order_acquire) <= 2 || !job_owner_ix) return 1;
+        return job_owner_ix[number & (JobInfoSize - 1)].load(std::memory_order_relaxed);
+    }
     static u64 JobInfo() noexcept {
         return t_job_info;
     }
@@ -547,12 +571,19 @@ public:
 
     bool OnRecorderThread() const {
         const auto id = std::this_thread::get_id();
-        return id == recorder_id.load(std::memory_order_acquire) ||
-               id == second_recorder_id.load(std::memory_order_acquire);
+        if (id == recorder_id.load(std::memory_order_acquire)) return true;
+        for (u32 o = 1; o < owner_count; ++o) { // free52: each other owner's thread
+            if (id == owner_ids[o].load(std::memory_order_acquire)) return true;
+        }
+        return false;
     }
     /// FEAT-SGT-079: a second thread that records jobs for the recorder, in turn with it.
     void SetSecondRecorder(std::thread::id id) {
-        second_recorder_id.store(id, std::memory_order_release);
+        SetOwnerRecorder(1, id);
+    }
+    /// FEAT-SGT-079 (free52): owner `owner`'s (1 on) recorder thread.
+    void SetOwnerRecorder(u32 owner, std::thread::id id) {
+        if (owner != 0 && owner < MaxOwners) owner_ids[owner].store(id, std::memory_order_release);
     }
 
     std::thread::id RecorderThreadId() const {
@@ -573,18 +604,25 @@ public:
         std::function<void()> first_call; ///< FEAT-SGT-079 (free4): first owner's thread, when asked (AskFirstOwner)
     };
     /// Command thread, before the second thread runs RunSecond and before any job is queued.
-    void EnableSecondQueue(SecondQueueHooks hooks);
+    /// free52: `owners` recorder threads in all (2, or 3 with SHADGT_RECORDER_COUNT=3), each past the first
+    /// with a queue of its own; the first owner's turn waits for every other owner's runs before it.
+    void EnableSecondQueue(SecondQueueHooks hooks, u32 owners = 2);
     bool SecondQueue() const noexcept {
         return split;
     }
     /// The second recorder thread's loop; returns once the pipe stops.
-    void RunSecond();
+    void RunSecond() {
+        RunOwner(1);
+    }
+    /// FEAT-SGT-079 (free52): owner `owner`'s (1 on) recorder thread's loop; returns once the pipe stops.
+    void RunOwner(u32 owner);
     struct SplitStats {
-        std::array<u64, 2> taken{};       ///< jobs taken from each owner's queue
-        std::array<u64, 2> waits{};       ///< times a thread waited for the other owner
-        std::array<u64, 2> wait_us{};     ///< and for how long in all
-        std::array<u64, 2> wait_max_us{}; ///< the longest
-        std::array<u64, 2> mark_short{};  ///< the other owner's mark did not cover the jobs before (it left a list open)
+        // FEAT-SGT-079 (free53): every owner (was the first two).
+        std::array<u64, MaxOwners> taken{};       ///< jobs taken from each owner's queue
+        std::array<u64, MaxOwners> waits{};       ///< times a thread waited for the other owner
+        std::array<u64, MaxOwners> wait_us{};     ///< and for how long in all
+        std::array<u64, MaxOwners> wait_max_us{}; ///< the longest
+        std::array<u64, MaxOwners> mark_short{};  ///< the other owner's mark did not cover the jobs before (it left a list open)
         u64 leaves{};          ///< the first owner ended its run (leave items)
         u64 gc_ends{};         ///< end items the command thread queued for the second owner
         u64 self_ends{};       ///< runs the second owner ended when it ran dry
@@ -617,7 +655,14 @@ public:
     /// FEAT-SGT-079: an owner's jobs queued so far (exact on the thread that queues them).
     u64 OwnerJobsPushed(u32 owner) const noexcept {
         const u64 second = pushed_second.load(std::memory_order_acquire);
-        return owner ? second : pushed_jobs.load(std::memory_order_acquire) - second;
+        if (owner_count <= 2) {
+            return owner == 1 ? second : owner == 0 ? pushed_jobs.load(std::memory_order_acquire) - second : 0;
+        }
+        if (owner == 1) return second; // free52: owners 2 on count their own
+        if (owner != 0) return owner < MaxOwners ? pushed_owner[owner].load(std::memory_order_acquire) : 0;
+        u64 others = second;
+        for (u32 o = 2; o < owner_count; ++o) others += pushed_owner[o].load(std::memory_order_acquire);
+        return pushed_jobs.load(std::memory_order_acquire) - others;
     }
 
     struct Stats {
@@ -689,12 +734,20 @@ private:
     static inline thread_local bool t_job_item = false; // FEAT-SGT-079
     static inline thread_local u64 t_job_info = 0;
     static inline thread_local u32 push_work = 0;
+    static inline thread_local u32 push_owner = 1; // FEAT-SGT-079 (free52)
     static inline thread_local bool push_pass_first = false; // FEAT-SGT-079
+    /// FEAT-SGT-079 (free52): recorder threads (owners) in all. Written once, by EnableSecondQueue, before any job
+    /// is queued but after the first recorder thread starts: atomic (a plain load on x86), stored after the books.
+    static inline std::atomic<u32> owner_count{2};
+    /// free52: per owner from 2 on, its jobs queued before each job (as job_before for owner 1); null below 3 owners.
+    static inline std::array<std::unique_ptr<std::atomic<u64>[]>, MaxOwners> job_before_owner;
+    /// free52: above two owners, each job's owner index (the info word's work byte says only "not the first").
+    static inline std::unique_ptr<std::atomic<u8>[]> job_owner_ix;
     static constexpr u64 JobInfoSize = 1 << 16;
     static inline std::unique_ptr<std::atomic<u64>[]> job_info;
     static inline std::unique_ptr<std::atomic<u64>[]> job_before;
     static inline std::unique_ptr<std::atomic<u64>[]> job_ahead; // FEAT-SGT-079
-    static inline std::array<LineAtomic<u64>, 2> jobs_done{}; // free45: a line each
+    static inline std::array<LineAtomic<u64>, MaxOwners> jobs_done{}; // free45: a line each; free52: the most owners
     // FEAT-SGT-079 (SHADGT_RECORDER_B_MAP): the recorder thread's sample at its last run's start.
     static inline thread_local u64 t_ahead_run = ~u64{0};
     static inline thread_local std::array<u64, std::tuple_size_v<decltype(jobs_done)>> t_ahead_done{};
@@ -709,7 +762,7 @@ private:
         std::array<std::atomic<u64>, 3> remaining_hist{};
     };
     static AheadCounts ahead_counts; // defined in draw_pipe.cpp
-    void NoteAhead(u64 number, u32 work, bool run_start) noexcept;
+    void NoteAhead(u64 number, u32 work, u32 owner, bool run_start) noexcept;
     static inline std::atomic<u64> jobs_kept{0};
     static inline std::atomic<u64> jobs_taken{0};
     static inline std::atomic<u64> flight_next{0}; ///< FEAT-SGT-079 (free9)
@@ -729,8 +782,8 @@ private:
     static inline std::atomic<DrawPipe*> first_pipe{nullptr}; // FEAT-SGT-079 (free4): the pipe with a second queue
     std::atomic<bool> first_call_wanted{false};              // FEAT-SGT-079 (free4)
     void RunFirstCall();
-    static inline std::array<LineAtomic<bool>, 2> owner_open{}; // free45: a line each
-    static inline std::array<LineAtomic<u64>, 2> owner_mark{}; // free45: a line each
+    static inline std::array<LineAtomic<bool>, MaxOwners> owner_open{}; // free45: a line each
+    static inline std::array<LineAtomic<u64>, MaxOwners> owner_mark{}; // free45: a line each
     // FEAT-SGT-079 (free16): one per owner the job books count.
     static inline std::array<std::atomic<bool>, std::tuple_size_v<decltype(jobs_done)>> publish_asked{};
     // FEAT-SGT-079 (free17): the mark book (BookHold).
@@ -748,9 +801,12 @@ private:
     static inline std::atomic<u64> late_list_due{0}; // FEAT-SGT-079
     u64 push_second_jobs = 0; ///< command thread: second owner's jobs queued so far
     std::atomic<u64> pushed_second{0}; ///< FEAT-SGT-079: the same, for other threads
+    /// FEAT-SGT-079 (free52): owners 2 on, the same (command thread, and for other threads).
+    std::array<u64, MaxOwners> push_owner_jobs_n{};
+    std::array<std::atomic<u64>, MaxOwners> pushed_owner{};
     u64 push_chunk = 0;       ///< command thread
-    bool push_second = false; ///< command thread: the last job queued was the second owner's
-    void NoteJobInfo(u64 number, u32 work) noexcept {
+    u32 push_last_owner = 0;  ///< command thread: the owner of the last job queued (free52: by index)
+    void NoteJobInfo(u64 number, u32 work, u32 owner) noexcept {
         // FEAT-SGT-079 (free18): the job's frame and first-into-target note (frame book).
         const bool frame_end = std::exchange(t_push_frame_end, false);
         const bool first_into = std::exchange(t_push_first_into, false);
@@ -761,16 +817,25 @@ private:
         job_frame[number & (JobInfoSize - 1)].store(frames | (first_into ? u64{1} << 63 : 0), std::memory_order_relaxed);
         if (frame_end) frames_pushed.store(frames + 1, std::memory_order_release);
         bool run_start = false;
-        if (const bool second = work == 2; second != push_second) {
-            push_second = second;
+        // free52: a chunk at every change of owner (by index; with two owners, of second or not).
+        const u32 job_owner = work == 2 ? std::clamp<u32>(owner, 1, owner_count - 1) : 0;
+        if (job_owner != push_last_owner) {
+            push_last_owner = job_owner;
             ++push_chunk;
             run_start = true;
         }
         job_before[number & (JobInfoSize - 1)].store(push_second_jobs, std::memory_order_relaxed);
-        push_second_jobs += work == 2;
+        push_second_jobs += job_owner == 1;
         pushed_second.store(push_second_jobs, std::memory_order_release); // FEAT-SGT-079
+        if (owner_count > 2) { // free52: owners 2 on
+            for (u32 o = 2; o < owner_count; ++o) {
+                job_before_owner[o][number & (JobInfoSize - 1)].store(push_owner_jobs_n[o], std::memory_order_relaxed);
+            }
+            if (job_owner >= 2) pushed_owner[job_owner].store(++push_owner_jobs_n[job_owner], std::memory_order_release);
+            job_owner_ix[number & (JobInfoSize - 1)].store(u8(job_owner), std::memory_order_relaxed);
+        }
         job_info[number & (JobInfoSize - 1)].store(work | (push_chunk << 8), std::memory_order_relaxed);
-        if (AheadBooksOn()) NoteAhead(number, work, run_start); // FEAT-SGT-079
+        if (AheadBooksOn()) NoteAhead(number, work, job_owner, run_start); // FEAT-SGT-079
     }
     u64 jobs_run = 0; ///< recorder thread: jobs taken from the queue
     std::unordered_map<const char*, u64> barrier_tags;         // under stage_mutex
@@ -798,35 +863,44 @@ private:
     bool recorder_waiting{};
     const size_t max_pending;
     std::atomic<std::thread::id> recorder_id{};
-    std::atomic<std::thread::id> second_recorder_id{}; // FEAT-SGT-079
+    std::array<std::atomic<std::thread::id>, MaxOwners> owner_ids{}; // FEAT-SGT-079; free52: by owner ([0] unused)
     std::function<void()> thread_init;
     const std::function<void()> idle_hook; // D5
     Stats stats{};
     // FEAT-SGT-079 (SHADGT_RECORDER_B_QUEUE): the numbers the command thread queued each item
     // with, beside each queue; the flags mark items that are not jobs.
-    static constexpr u64 LeaveItem = u64{1} << 63; ///< first owner's queue: end its run (the second's first job)
-    static constexpr u64 EndItem = u64{1} << 62;   ///< second owner's queue: end its run (the next job, or 0)
+    static constexpr u64 LeaveItem = u64{1} << 63; ///< first owner's queue: end its run (another owner's first job)
+    static constexpr u64 EndItem = u64{1} << 62;   ///< another owner's queue: end its run (the next job, or 0)
     static constexpr u64 RegsItem = u64{1} << 61;  ///< first owner's queue: register catch-up
-    static constexpr u64 NumberMask = RegsItem - 1;
+    /// free52: a leave item carries the owner whose run it starts, less one (0 for the second owner).
+    static constexpr u32 LeaveOwnerShift = 56;
+    static constexpr u64 NumberMask = (u64{1} << LeaveOwnerShift) - 1;
     bool split{};
     SecondQueueHooks split_hooks;
     std::deque<u64> queue_numbers;   // under mutex
-    std::deque<Work> queue_b;        // under mutex
-    std::deque<u64> queue_b_numbers; // under mutex
-    std::condition_variable_any second_cv;
-    bool second_waiting{};  // under mutex
+    /// FEAT-SGT-079 (free52): what was the second owner's queue and turn counters, one per owner from 1 on
+    /// (owner 0 is the recorder's own queue above). Two owners: lanes[1] alone, as before.
+    struct Lane {
+        std::deque<Work> queue;    // under mutex
+        std::deque<u64> numbers;   // under mutex
+        std::condition_variable_any cv;
+        bool waiting{};            // under mutex
+        bool open{};               // under mutex: this owner's run is queued and not ended
+        u64 ends_queued{};         // under mutex
+        std::atomic<bool> has_work{};
+        std::atomic<bool> running{};
+        alignas(64) std::atomic<u64> left{};  ///< leave items for this owner the first owner has done
+        alignas(64) std::atomic<u64> ended{}; ///< end items this owner's thread has done
+        u64 left_local{};          // first owner's thread
+        u64 ended_local{};         // this owner's thread
+    };
+    std::array<Lane, MaxOwners> lanes; // [0] unused
+    /// Under mutex: this owner's (1 on) open run ends before job `number` (0: it ran dry).
+    void EndRunLocked(u32 owner, u64 number, bool self);
     /// FEAT-SGT-079 (free41, LOCKTIME=1 only): an owner's recorder looking for work (its spin and its sleep),
     /// for the GC thread's line (a push while it was set fed a waiting recorder).
-    std::array<std::atomic<bool>, 2> gc_idle{};
+    std::array<std::atomic<bool>, MaxOwners> gc_idle{};
     bool second_stop{};     // under mutex
-    bool b_open{};          // under mutex: the second owner's run is queued and not ended
-    u64 b_ends_queued{};    // under mutex
-    std::atomic<bool> has_work_b{};
-    std::atomic<bool> second_running{};
-    alignas(64) std::atomic<u64> a_left{};  ///< leave items the recorder has done
-    alignas(64) std::atomic<u64> b_ended{}; ///< end items the second thread has done
-    u64 a_left_local{};   // recorder thread
-    u64 b_ended_local{};  // second thread
     bool idle_owed{};     // recorder thread: the idle hook waits for the turn
     // FEAT-SGT-079 (SHADGT_RECORDER_B_DOWNSTREAM=1): the first owner's place test.
     bool downstream{};
@@ -842,15 +916,24 @@ private:
     bool FirstMayRunLocked(bool count);
     /// Recorder thread: no run of the second owner is open after its own leave items.
     bool FirstHoldsTurn() const noexcept {
-        return !split || b_ended.load(std::memory_order_acquire) >= a_left_local;
+        if (!split) return true;
+        for (u32 o = 1; o < owner_count; ++o) { // free52: every other owner's runs before
+            if (lanes[o].ended.load(std::memory_order_acquire) < lanes[o].left_local) return false;
+        }
+        return true;
     }
     void WaitTurn(u32 me, u64 number);
-    /// Under mutex: no run of the second owner is open or waiting to end.
+    /// Under mutex: no run of another owner is open or waiting to end.
     bool SecondEnded() const noexcept {
-        return !split || (!b_open && b_ended.load(std::memory_order_acquire) >= b_ends_queued);
+        if (!split) return true;
+        for (u32 o = 1; o < owner_count; ++o) { // free52: by index
+            const Lane& lane = lanes[o];
+            if (lane.open || lane.ended.load(std::memory_order_acquire) < lane.ends_queued) return false;
+        }
+        return true;
     }
     struct SplitCounts {
-        std::array<LineAtomic<u64>, 2> taken{}, waits{}, wait_us{}, wait_max_us{}, mark_short{}; // free45: a line each
+        std::array<LineAtomic<u64>, MaxOwners> taken{}, waits{}, wait_us{}, wait_max_us{}, mark_short{}; // free45: a line each
         std::atomic<u64> leaves{}, gc_ends{}, self_ends{}, catch_ups{}, idle_deferred{}, urgent_deferred{};
     } split_counts;
     std::jthread recorder;

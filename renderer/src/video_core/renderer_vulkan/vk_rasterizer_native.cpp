@@ -1043,6 +1043,9 @@ NativeRenderer::~NativeRenderer() {
     ClearTemporalPictures();
     main_record_context.retired_pipeline_owners.ClearAfterGpuIdle();
     if (b_record_context) b_record_context->retired_pipeline_owners.ClearAfterGpuIdle();
+    for (auto& c : more_contexts) { // FEAT-SGT-079 (free52): owners 2 on (none below 3)
+        if (c) c->retired_pipeline_owners.ClearAfterGpuIdle();
+    }
     Ctx().stream.writeback_plan_leases.clear();
     retired_writeback_plans.ClearAfterGpuIdle();
     if (auto* direct = r.buffer_cache.GetDirectMemory()) {

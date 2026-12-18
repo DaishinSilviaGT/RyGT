@@ -229,7 +229,12 @@ bool NativeRenderer::Downstream() const {
 }
 
 int NativeRenderer::ThreadOwner() {
-    return AmdGpu::Liverpool::OnSecondRecorder() ? 1 : AmdGpu::Liverpool::OnFirstRecorder() ? 0 : -1;
+    // FEAT-SGT-079 (free52): a recorder past the first by its owner index (the second: 1, as before).
+    return AmdGpu::Liverpool::OnSecondRecorder() ? int(RecorderSlotHere()) : AmdGpu::Liverpool::OnFirstRecorder() ? 0 : -1;
+}
+
+u32 NativeRenderer::RecorderSlotHere() {
+    return AmdGpu::Liverpool::OnSecondRecorder() ? std::max(1u, AmdGpu::Liverpool::RecorderOwner()) : 0u;
 }
 
 void NativeRenderer::NoteTurnWord(bool write) {
@@ -265,7 +270,7 @@ void NativeRenderer::CtxCheckOwner(u32 site, RecordContext* mine) {
     if (AmdGpu::DrawPipe::JobNumber() == 0 || AmdGpu::DrawPipe::JobItem()) {
         return;
     }
-    RecordContext* owner = OwnContext(AmdGpu::DrawPipe::JobWork() == 2 ? 1 : 0);
+    RecordContext* owner = OwnContext(AmdGpu::DrawPipe::JobOwnerOf(AmdGpu::DrawPipe::JobNumber())); // free52: by index
     if (owner && mine != owner) {
         ctx_differs[site].fetch_add(1, std::memory_order_relaxed);
     }
@@ -971,6 +976,15 @@ void NativeRenderer::LeaveToOwner(bool second) {
     }
 }
 
+NativeRenderer::RecordContext* NativeRenderer::DealtContext() {
+    // FEAT-SGT-079 (free52): a work dealt past the first owner goes to the context of the owner its tag names
+    // (bits 3-7, owners 2 on); with two owners, or with no such context, the second's.
+    if (const u32 owner = AmdGpu::Liverpool::OwnerOfTag(AmdGpu::Liverpool::ChunkTag()); owner >= 2) {
+        if (RecordContext* own = OwnContext(owner)) return own;
+    }
+    return b_record_context.get();
+}
+
 bool NativeRenderer::SecondOwnerHere() const {
     return AmdGpu::Liverpool::OnSecondRecorder() && r.liverpool->SecondQueueOn();
 }
@@ -987,7 +1001,15 @@ void NativeRenderer::MakeSecondContext() {
     Native::LockTime::Lock lock{mutex, Native::LockTime::SiteOther}; // FEAT-SGT-079 (LOCKTIME)
     if (b_record_context) return;
     const u32 chunk = RecorderBChunk();
-    b_record_context = std::make_unique<RecordContext>();
+    // FEAT-SGT-079 (free52, SHADGT_RECORDER_COUNT=3): every other owner's context, made with the second's and
+    // before it is published (a thread that sees b_record_context sees them).
+    for (u32 k = 2; k < std::min<u32>(AmdGpu::DrawPipe::OwnerCount(), ContextsMax); ++k) {
+        more_contexts[k] = std::make_unique<RecordContext>();
+        more_contexts[k]->index = u8(k);
+    }
+    auto second = std::make_unique<RecordContext>();
+    second->index = 1;
+    b_record_context = std::move(second);
     LOG_WARNING(Render_Vulkan, "FEAT-SGT-079: {} are recorded in a second context{}",
                 chunk != 0 ? fmt::format("chunks of {} draws inside passes", chunk)
                            : std::string{"runs of passes"},
@@ -1256,6 +1278,7 @@ void NativeRenderer::GateWorkStart() {
     // FEAT-SGT-079 (R1): this owner's own list ends before another owner's jobs; this work's
     // job begins the next one, which the command thread places after them.
     gate_check.closed.fetch_add(1, std::memory_order_relaxed);
+    Native::LockTime::PreambleTake(Native::LockTime::PreGateSplice); // FEAT-SGT-079 (free50): an early draw's list end
     Splice();
 }
 
@@ -1330,6 +1353,7 @@ void NativeRenderer::AheadWorkStart(bool display) {
     if (!ahead_books) {
         return;
     }
+    Native::LockTime::PreambleTake(Native::LockTime::PreAheadBooks); // FEAT-SGT-079 (free50): shared books
     // FEAT-SGT-079: AheadSites itself only enters the job; the waits known at the start follow.
     AheadNote(AheadSites);
     if (!t_ahead.job_counted) {
@@ -1342,7 +1366,7 @@ void NativeRenderer::AheadWorkStart(bool display) {
         mirrors = !pending_mirrors.empty();
     }
     if (mirrors) AheadNote(AheadMirrorsPending);
-    if (occlusion && occlusion->book.IsOpen()) AheadNote(AheadQueryOpen);
+    if (occlusion && OcclusionSeqLevel() < 2 && occlusion->book.IsOpen()) AheadNote(AheadQueryOpen); // free59
     if (temporal.hud_batch_open) AheadNote(AheadHudOpen);
 }
 
@@ -1388,13 +1412,16 @@ void NativeRenderer::TagWritebackSlow(const Native::ImageEntry* entry, bool defe
 }
 
 u32 NativeRenderer::OwnerHere() {
-    return AmdGpu::Liverpool::OnSecondRecorder() ? 1u : 0u; // the two threads there are today
+    return RecorderSlotHere(); // FEAT-SGT-079 (free52): by index (the second: 1, as before)
 }
 
 void NativeRenderer::EraseQueuedWriteback(const Native::ImageEntry* entry) {
     std::erase(writebacks, entry);
     std::erase(main_record_context.writebacks, entry);
     if (b_record_context) std::erase(b_record_context->writebacks, entry);
+    for (auto& c : more_contexts) { // free52
+        if (c) std::erase(c->writebacks, entry);
+    }
     writeback_tags.erase(entry);
 }
 
@@ -1437,6 +1464,7 @@ void NativeRenderer::GateWritebacks(std::vector<Native::ImageEntry*>& held) {
             return ctx && ctx != &list_ctx && !ctx->writebacks.empty();
         };
         differs |= left_full(&main_record_context) || left_full(b_record_context.get());
+        for (auto& c : more_contexts) differs |= left_full(c.get()); // free52
     }
     GateNoteOwn(GateSite::Writebacks, differs, held.size());
 }
@@ -1664,6 +1692,13 @@ void NativeRenderer::RecorderBDeal(bool dispatch, const AmdGpu::Regs& regs) {
     } ctx_set{*this};
     // FEAT-SGT-079: with chunks dealt to two contexts, what one chunk gives up is freed only
     // after the chunk beside it was published (and at the latest two frames on).
+    // FEAT-SGT-079 (free50, OPEN_EARLY): an early draw (no `mutex`) takes it at each step below that writes the
+    // renderer's shared deal state; with DEAL_LEAN and a tag, once the frame's retire rotation is done, none.
+    const auto shared_step = [](Native::LockTime::PreambleStep step) { Native::LockTime::PreambleTake(step); };
+    if (RecorderBChunk() != 0 && (!std::atomic_ref<bool>{retires_held}.load(std::memory_order_acquire) ||
+                                  std::atomic_ref<u64>{retire_rotated_frame}.load(std::memory_order_acquire) != frame)) {
+        shared_step(Native::LockTime::PreDealRetires);
+    }
     if (RecorderBChunk() != 0) {
         if (!retires_held) {
             retires_held = true;
@@ -1680,6 +1715,7 @@ void NativeRenderer::RecorderBDeal(bool dispatch, const AmdGpu::Regs& regs) {
         }
     }
     if (ChunkGateWanted()) { // FEAT-SGT-079: the gate's books
+        shared_step(Native::LockTime::PreDealGate); // free50
         auto& g = chunk_gate;
         ++g.works[current_context != &main_record_context];
         if (g.bound.size() >= ChunkGate::Cap || g.changes.size() >= ChunkGate::Cap ||
@@ -1708,11 +1744,13 @@ void NativeRenderer::RecorderBDeal(bool dispatch, const AmdGpu::Regs& regs) {
     if (lean_second && RecorderBOn() && !ParallelRecordingRequested() && !SnapshotLease::Requested()) {
         if (*lean_second) {
             if (!b_record_context) {
+                shared_step(Native::LockTime::PreDealContext); // free50
                 MakeSecondContext();
             }
-            want = b_record_context.get();
+            want = DealtContext(); // free52: the tag's owner (the second with two owners)
         }
     } else if (RecorderBOn() && !ParallelRecordingRequested() && !SnapshotLease::Requested()) {
+        shared_step(Native::LockTime::PreDealRule); // free50: b_deal, chunk_tag_check
         u64 key = 1;
         if (!dispatch) {
             key = XXH3_64bits(&regs.color_buffers, sizeof(regs.color_buffers));
@@ -1788,7 +1826,7 @@ void NativeRenderer::RecorderBDeal(bool dispatch, const AmdGpu::Regs& regs) {
             if (!b_record_context) {
                 MakeSecondContext();
             }
-            want = b_record_context.get();
+            want = DealtContext(); // free52: the tag's owner (the second with two owners)
         }
     }
     if (Downstream()) {
@@ -1799,6 +1837,7 @@ void NativeRenderer::RecorderBDeal(bool dispatch, const AmdGpu::Regs& regs) {
         }
         return;
     }
+    shared_step(Native::LockTime::PreDealLeave); // free50: the hand-over between contexts (not downstream)
     const bool on_second = AmdGpu::Liverpool::OnSecondRecorder();
     if (want == current_context) {
         chunk_tag_check.second_thread_in_main += on_second && want == &main_record_context;
@@ -1825,29 +1864,30 @@ bool NativeRenderer::AcquireList(Stream& s, bool free_begin) {
     }
     // FEAT-SGT-079 (free27): only into the context of this thread's own recorder slot (a list begun in another
     // slot's context, the fallback when the turn was not its own, takes `mutex`).
-    if (free_begin && ContextIndex() != (AmdGpu::Liverpool::OnSecondRecorder() ? 1u : 0u)) {
+    if (free_begin && ContextIndex() != RecorderSlotHere()) { // free52: by index (two owners: as before)
         FreeBeginTake(Native::LockTime::BeginOther);
         free_begin = false;
     }
     if (S3()) NoteListBegun(s); // FEAT-SGT-079 (S3): open from here, for retire marks
-    // FEAT-SGT-079 (free27): without `mutex` only the first two contexts' own rings (one recorder each;
-    // a third context would share b_ring), once made.
-    if (free_begin && (ContextIndex() > 1 || !(ContextIndex() == 0 ? a_ring : b_ring))) {
+    // FEAT-SGT-079 (free27): without `mutex` only a context's own ring (one recorder each), once made.
+    // free52: each owner's context has its own (owners 2 on: more_rings), so by index.
+    if (free_begin && !OwnRingSlot(ContextIndex())) {
         FreeBeginTake(Native::LockTime::BeginRing);
         free_begin = false;
     }
     if (ContextIndex() != 0 && RecorderBOwnRing() && RingEnabled() &&
         r.scheduler.CommandThreadRing() && !Native::GpuCheckpoints::Requested() &&
         !Scheduler::ThreadRing()) { // FEAT-SGT-079
-        if (!b_ring) {
-            b_ring = r.scheduler.NewWorkerRing();
+        std::unique_ptr<CommandRing>& own_ring = OwnRingSlot(ContextIndex()); // free52: b_ring for the second
+        if (!own_ring) {
+            own_ring = r.scheduler.NewWorkerRing();
             // FEAT-SGT-079 (views2, SHADGT_RECORDER_B_LOCKTIME=1): commands recorded in a job, counted
-            if (Native::LockTime::Timed()) b_ring->SetEmitWatch(&Native::LockTime::NoteEmit);
+            if (Native::LockTime::Timed()) own_ring->SetEmitWatch(&Native::LockTime::NoteEmit);
         }
-        if (auto* list = device->AcquireDeferredCommandList(b_ring.get())) {
+        if (auto* list = device->AcquireDeferredCommandList(own_ring.get())) {
             s.list = list;
             list->Begin();
-            s.cmd = CmdBuf{b_ring.get(),
+            s.cmd = CmdBuf{own_ring.get(),
                            reinterpret_cast<const vk::CommandBuffer*>(list->NativeHandleSlot())};
             return free_begin;
         }
@@ -1954,7 +1994,7 @@ NativeRenderer::Stream& NativeRenderer::Begin() {
         };
         // The full barrier's EndRendering has work only with a parallel-recording sidecar or occlusion pending.
         if (r.instance.IsIntel() || GpuTimeOn() || FindParallelRuntime(this) ||
-            (occlusion && occlusion->book.HasPending())) {
+            (occlusion && OcclusionSeqLevel() < 2 && occlusion->book.HasPending())) { // free59: =2 reads no book
             take(L::BeginOther);
         } else if (wb_shared_hint || Ctx().wb_own_hint || writebacks_due) {
             take(L::BeginWritebacks);
@@ -2664,7 +2704,16 @@ void NativeRenderer::EndRendering(u32 reason, [[maybe_unused]] std::source_locat
         Ctx().stream.cmd.endRendering();
         Ctx().stream.rendering = false;
     }
-    if (occlusion && occlusion->book.HasPending()) {
+    if (occlusion && OcclusionSeqLevel() >= 2) {
+        // FEAT-SGT-079 (free59): the book is the replay side's; a take entry when a ZPASS event was recorded since
+        // this thread's last one (a hint only: SetPredication takes too).
+        static thread_local u64 seen = 0;
+        const u64 now = occlusion->events_recorded.load(std::memory_order_relaxed);
+        if (now != seen && Ctx().stream.list && !Ctx().stream.hud) {
+            seen = now;
+            RecordOcclusionTake();
+        }
+    } else if (occlusion && occlusion->book.HasPending()) {
         Native::LockTime::FreeTakeAt(Native::LockTime::PointOcclusion); // FEAT-SGT-079 (free21): `mutex`'s
         FlushOcclusion(); // FIX-SGT-314
     }
@@ -2694,6 +2743,17 @@ bool NativeRenderer::OcclusionPredicationOn() {
 }
 
 void NativeRenderer::OnZpassDone(VAddr address) {
+    if (occlusion && OcclusionSeqLevel() >= 2) {
+        // FEAT-SGT-079 (free59): an entry the replay side runs in GPU order, in a list (Begin opens one).
+        Begin();
+        occlusion->events_recorded.fetch_add(1, std::memory_order_relaxed);
+        Ctx().stream.cmd.Invoke([o = occlusion.get(), address](vk::CommandBuffer) {
+            std::scoped_lock lock{o->seq_mutex};
+            Native::LockTime::SkipCount(Native::LockTime::OccEvents);
+            o->book.Event(address);
+        });
+        return;
+    }
     if (occlusion) {
         occlusion->book.Event(address);
     }
@@ -2701,6 +2761,51 @@ void NativeRenderer::OnZpassDone(VAddr address) {
 
 void NativeRenderer::SetPredication(const GuestPredication& predication) {
     if (!occlusion) {
+        return;
+    }
+    if (OcclusionSeqLevel() >= 2) {
+        // FEAT-SGT-079 (free59): predicate and inverted are the replay side's. A ZPASS predication ends the pass
+        // whatever the book holds (the record side does not read it), so the replay side can flush the query's
+        // count outside a pass before the draws that read it.
+        const bool zpass = predication.op == 1 && !predication.continued;
+        if (zpass) {
+            Begin();
+            EndRendering();
+        } else {
+            Begin();
+        }
+        const Stream& s = Ctx().stream;
+        namespace L = Native::LockTime;
+        // A HUD list still current (its batch kept open for a display draw): the entry goes into it, replayed where
+        // that list is; counted (the risk: a clear or set late for the scene's draws between).
+        if (s.hud) L::SkipCount(L::OccPredHud);
+        const bool can_flush = zpass && s.list && !s.rendering && !s.hud;
+        s.cmd.Invoke([o = occlusion.get(), zpass, can_flush, into_list = s.cmd.IntoList(),
+                      address = predication.address,
+                      inverted = !predication.draw_if_visible](vk::CommandBuffer c) {
+            std::scoped_lock lock{o->seq_mutex};
+            o->predicate = OcclusionQueryBook::NoSlot;
+            if (!zpass) return;
+            const auto found = o->book.Find(address);
+            if (found.slot == OcclusionQueryBook::NoSlot) {
+                L::SkipCount(L::OccPredNoSlot);
+                return;
+            }
+            if (found.pending) {
+                if (!can_flush) { // drawn as before
+                    L::SkipCount(L::OccPredNotFlushed);
+                    return;
+                }
+                OcclusionReplayTake(*o, c, into_list);
+                if (o->book.Find(address).pending) {
+                    L::SkipCount(L::OccPredNotFlushed);
+                    return;
+                }
+            }
+            L::SkipCount(L::OccPredSet);
+            o->predicate = found.slot;
+            o->inverted = inverted;
+        });
         return;
     }
     auto& o = *occlusion;
@@ -2735,6 +2840,10 @@ void NativeRenderer::FlushOcclusion() {
     o.book.TakePending(o.flushes);
     const CmdBuf cmd{s.cmd};
     const vk::Buffer words{Handle<VkBuffer_T>(o.words->NativeHandle())};
+    if (OcclusionSeqOn() && !o.flushes.empty()) {
+        FlushOcclusionSeq(cmd, words);
+        return;
+    }
     const auto barrier = [&](vk::PipelineStageFlags2 src_stage, vk::AccessFlags2 src_access,
                              vk::PipelineStageFlags2 dst_stage, vk::AccessFlags2 dst_access) {
         const vk::MemoryBarrier2 memory{.srcStageMask = src_stage,
@@ -2779,6 +2888,120 @@ void NativeRenderer::FlushOcclusion() {
             vk::AccessFlagBits2::eConditionalRenderingReadEXT);
 }
 
+// FEAT-SGT-079 (free58, SHADGT_OCCLUSION_SEQ=1): the flush is one entry the sequencer runs where the list is
+// replayed, in the order the GPU runs the lists. The book (record side) still says which slots are flushed and
+// whether a slot's fill is its query; the replay side copies a query (with WAIT) only if the use the book flushes
+// was begun and ended there, in this command buffer or (for a flush into a recorder's list) in one replayed
+// before it, which the GPU runs first: never a wait on a query whose end is in a list not run yet. Any other
+// slot's word is filled with 1 (visible: drawn, as before FIX-SGT-314). A slot ended there, by whichever use, is
+// reset after the copies, so its next begin finds it reset.
+void NativeRenderer::FlushOcclusionSeq(const CmdBuf& cmd, vk::Buffer words) {
+    auto& o = *occlusion;
+    using Flush = OcclusionPredication::SeqFlush;
+    o.seq_flushes.clear();
+    for (const auto& f : o.flushes) {
+        o.seq_flushes.push_back(Flush{f.slot, o.uses[f.slot], f.fill == OcclusionQueryBook::Fill::Query ? 1u : 0u});
+    }
+    const u32 first = o.seq_flushes.front().slot, last = o.seq_flushes.back().slot; // TakePending sorts them
+    const vk::QueryPool pool = o.pool;
+    const bool into_list = cmd.IntoList();
+    const std::array<u64, 6> note{reinterpret_cast<u64>(static_cast<VkQueryPool>(pool)), first, last - first + 1,
+                                  reinterpret_cast<u64>(static_cast<VkBuffer>(words)), u64(first) * sizeof(u32), 0};
+    cmd.InvokeQueryItems<Flush>(note, o.seq_flushes.data(), u32(o.seq_flushes.size()),
+                                [op = &o, into_list](vk::CommandBuffer c, u32 n, const Flush* items) {
+        std::scoped_lock lock{op->seq_mutex};
+        OcclusionReplayFlush(*op, c, into_list, n, items);
+    });
+}
+
+void NativeRenderer::OcclusionReplayFlush(OcclusionPredication& o, vk::CommandBuffer c, bool into_list, u32 n,
+                                          const OcclusionPredication::SeqFlush* items) {
+    namespace L = Native::LockTime;
+    using Flush = OcclusionPredication::SeqFlush;
+    const vk::QueryPool pool = o.pool;
+    const vk::Buffer words{Handle<VkBuffer_T>(o.words->NativeHandle())};
+    L::SkipCount(L::OccFlushes);
+    const auto barrier = [&](vk::PipelineStageFlags2 src_stage, vk::AccessFlags2 src_access,
+                             vk::PipelineStageFlags2 dst_stage, vk::AccessFlags2 dst_access) {
+        const vk::MemoryBarrier2 memory{.srcStageMask = src_stage,
+                                        .srcAccessMask = src_access,
+                                        .dstStageMask = dst_stage,
+                                        .dstAccessMask = dst_access};
+        c.pipelineBarrier2(vk::DependencyInfo{.memoryBarrierCount = 1, .pMemoryBarriers = &memory});
+    };
+    // free59: a slot ended in another command buffer than a flush outside a recorder's list is neither copied nor
+    // reset there; the slot's next flush into a list resets it (until then its begins are left out: visible).
+    const auto trusted = [&](const OcclusionPredication::SeqSlot& slot) {
+        return into_list || slot.ended_in == static_cast<VkCommandBuffer>(c);
+    };
+    const auto copied = [&](const Flush& f) {
+        const auto& slot = o.seq[f.slot];
+        return f.query != 0 && slot.begun == f.use && slot.ended == f.use && trusted(slot);
+    };
+    const auto ended_here = [&](const Flush& f) {
+        const auto& slot = o.seq[f.slot];
+        return slot.begun != 0 && slot.ended == slot.begun && trusted(slot);
+    };
+    const auto runs = [&](auto wanted, auto&& record) {
+        for (u32 i = 0; i < n;) {
+            if (!wanted(items[i])) {
+                ++i;
+                continue;
+            }
+            u32 end = i + 1;
+            while (end < n && wanted(items[end]) && items[end].slot == items[end - 1].slot + 1) ++end;
+            record(items[i].slot, end - i);
+            i = end;
+        }
+    };
+    barrier(vk::PipelineStageFlagBits2::eConditionalRenderingEXT, vk::AccessFlagBits2::eConditionalRenderingReadEXT,
+            vk::PipelineStageFlagBits2::eTransfer, vk::AccessFlagBits2::eTransferWrite);
+    for (u32 i = 0; i < n; ++i) {
+        if (copied(items[i])) L::SkipCount(L::OccCopied);
+        else if (items[i].query != 0) L::SkipCount(L::OccVisible);
+        if (ended_here(items[i]) && o.seq[items[i].slot].begun != items[i].use) L::SkipCount(L::OccOtherUseReset);
+    }
+    runs(copied, [&](u32 at, u32 count) {
+        c.copyQueryPoolResults(pool, at, count, words, u64(at) * sizeof(u32), sizeof(u32),
+                               vk::QueryResultFlagBits::eWait);
+    });
+    runs([&](const Flush& f) { return !copied(f); }, [&](u32 at, u32 count) {
+        c.fillBuffer(words, u64(at) * sizeof(u32), u64(count) * sizeof(u32), 1);
+    });
+    runs(ended_here, [&](u32 at, u32 count) {
+        c.resetQueryPool(pool, at, count);
+        for (u32 k = 0; k < count; ++k) o.seq[at + k] = {};
+    });
+    barrier(vk::PipelineStageFlagBits2::eTransfer, vk::AccessFlagBits2::eTransferWrite,
+            vk::PipelineStageFlagBits2::eConditionalRenderingEXT, vk::AccessFlagBits2::eConditionalRenderingReadEXT);
+}
+
+// FEAT-SGT-079 (free59, SHADGT_OCCLUSION_SEQ=2): the book itself runs where the commands are replayed: its slots
+// taken (and flushed) in GPU order, the uses counted there.
+void NativeRenderer::OcclusionReplayTake(OcclusionPredication& o, vk::CommandBuffer c, bool into_list) {
+    if (!o.book.HasPending()) return;
+    o.book.TakePending(o.replay_flushes);
+    o.replay_items.clear();
+    for (const auto& f : o.replay_flushes) {
+        o.replay_items.push_back(OcclusionPredication::SeqFlush{
+            f.slot, o.uses[f.slot], f.fill == OcclusionQueryBook::Fill::Query ? 1u : 0u});
+    }
+    OcclusionReplayFlush(o, c, into_list, u32(o.replay_items.size()), o.replay_items.data());
+}
+
+void NativeRenderer::RecordOcclusionTake() {
+    const Stream& s = Ctx().stream;
+    if (!occlusion || !s.list || s.rendering || s.hud) return;
+    // A checkpointed entry (a query copy with no queries of its own: the stall book names it).
+    const u32 none = 0;
+    const std::array<u64, 6> note{reinterpret_cast<u64>(static_cast<VkQueryPool>(occlusion->pool)), 0, 0, 0, 0, 0};
+    s.cmd.InvokeQueryItems<u32>(note, &none, 1,
+                                [o = occlusion.get(), into_list = s.cmd.IntoList()](vk::CommandBuffer c, u32,
+                                                                                    const u32*) {
+        std::scoped_lock lock{o->seq_mutex};
+        OcclusionReplayTake(*o, c, into_list);
+    });
+}
 bool NativeRenderer::ContinueSmallParallelPass(const RenderState& target,u32 reason,bool safe) {
     auto* sidecar=FindParallelRuntime(this);
     if(!sidecar || !sidecar->active || sidecar->draw_stream)return false;

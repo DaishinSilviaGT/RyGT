@@ -2202,6 +2202,20 @@ inline bool InPlaceDmaWritebackKept() {
 inline std::array<std::atomic<u64>, 5> g_fault_part_ns{};
 inline std::atomic<u64> g_fault_count{};
 
+// FEAT-SGT-079 (free58): SHADGT_OCCLUSION_SEQ=1 (opt-in, off by default): the occlusion queries' begin, end, copy
+// and reset are decided where the commands are replayed (the sequencer), in GPU order (OcclusionPredication::seq).
+// free59: =2 also gives the book, the predicate and the conditional rendering's word to the replay side.
+inline u32 OcclusionSeqLevel() {
+    static const u32 level = [] {
+        const char* env = std::getenv("SHADGT_OCCLUSION_SEQ");
+        return env && (env[0] == '1' || env[0] == '2') ? u32(env[0] - '0') : 0u;
+    }();
+    return level;
+}
+inline bool OcclusionSeqOn() {
+    return OcclusionSeqLevel() == 1;
+}
+
 // FIX-SGT-314: one issue of a draw in the scene's list: a Vulkan occlusion query around it when
 // an open guest query counts it, conditional rendering when it is predicated. Defined here
 // as the other nested types (_draw issues it).
@@ -2214,6 +2228,44 @@ public:
             return;
         }
         cmd = s.cmd;
+        if (OcclusionSeqLevel() >= 2) {
+            // FEAT-SGT-079 (free59): every draw gets a begin and an end entry; the replay side decides there, in
+            // GPU order, whether the open query counts it and whether it is predicated. No book read here.
+            constexpr u32 DbCountControl = AmdGpu::Regs::ContextRegWordOffset + 1;
+            replay = o;
+            cmd.Invoke([o, count_ok = (regs.reg_array[DbCountControl] & 1) == 0,
+                        rendering = s.rendering](vk::CommandBuffer c) {
+                std::scoped_lock lock{o->seq_mutex};
+                auto& scope = o->scope;
+                scope = {};
+                if (count_ok && o->book.IsOpen()) {
+                    const u32 q = o->book.CountDraw(rendering);
+                    if (q != OcclusionQueryBook::NoSlot) {
+                        u32 u = ++o->uses[q];
+                        if (u == 0) u = ++o->uses[q];
+                        auto& slot = o->seq[q];
+                        if (slot.begun == 0) {
+                            slot.begun = u;
+                            scope.query = q;
+                            scope.use = u;
+                            c.beginQuery(o->pool, q, {});
+                        } else {
+                            Native::LockTime::SkipCount(Native::LockTime::OccBeginSkipped);
+                        }
+                    }
+                }
+                if (o->predicate != OcclusionQueryBook::NoSlot) {
+                    Native::LockTime::SkipCount(Native::LockTime::OccDrawsPredicated);
+                    scope.predicated = true;
+                    c.beginConditionalRenderingEXT(vk::ConditionalRenderingBeginInfoEXT{
+                        .buffer = vk::Buffer{Handle<VkBuffer_T>(o->words->NativeHandle())},
+                        .offset = u64(o->predicate) * sizeof(u32),
+                        .flags = o->inverted ? vk::ConditionalRenderingFlagBitsEXT::eInverted
+                                             : vk::ConditionalRenderingFlagsEXT{}});
+                }
+            });
+            return;
+        }
         // FEAT-SGT-079 (free21): the book is `mutex`'s: a draw without it takes it before using one.
         if (o->book.IsOpen() || o->predicate != OcclusionQueryBook::NoSlot) {
             Native::LockTime::FreeTakeAt(Native::LockTime::PointOcclusion);
@@ -2225,7 +2277,24 @@ public:
             query = o->book.CountDraw(s.rendering);
             if (query != OcclusionQueryBook::NoSlot) {
                 pool = o->pool;
-                cmd.beginQuery(pool, query);
+                if (OcclusionSeqOn()) {
+                    // FEAT-SGT-079 (free58): begun where replayed, only if the slot is reset there.
+                    seq = o;
+                    use = ++o->uses[query];
+                    if (use == 0) use = ++o->uses[query]; // 0 means reset on the replay side
+                    cmd.Invoke([o, q = query, u = use, p = pool](vk::CommandBuffer c) {
+                        std::scoped_lock lock{o->seq_mutex};
+                        auto& slot = o->seq[q];
+                        if (slot.begun != 0) {
+                            Native::LockTime::SkipCount(Native::LockTime::OccBeginSkipped);
+                            return;
+                        }
+                        slot.begun = u;
+                        c.beginQuery(p, q, {});
+                    });
+                } else {
+                    cmd.beginQuery(pool, query);
+                }
             }
         }
         if (o->predicate != OcclusionQueryBook::NoSlot) {
@@ -2238,10 +2307,33 @@ public:
         }
     }
     ~OcclusionScope() {
+        if (replay) { // FEAT-SGT-079 (free59): ends what the replay side began for this draw
+            cmd.Invoke([o = replay](vk::CommandBuffer c) {
+                std::scoped_lock lock{o->seq_mutex};
+                const auto scope = std::exchange(o->scope, {});
+                if (scope.predicated) c.endConditionalRenderingEXT();
+                if (scope.query != OcclusionQueryBook::NoSlot) {
+                    auto& slot = o->seq[scope.query];
+                    slot.ended = scope.use;
+                    slot.ended_in = static_cast<VkCommandBuffer>(c);
+                    c.endQuery(o->pool, scope.query);
+                }
+            });
+            return;
+        }
         if (predicated) {
             cmd.endConditionalRenderingEXT();
         }
-        if (query != OcclusionQueryBook::NoSlot) {
+        if (query != OcclusionQueryBook::NoSlot && seq) { // FEAT-SGT-079 (free58): ended only if its begin was
+            cmd.Invoke([o = seq, q = query, u = use, p = pool](vk::CommandBuffer c) {
+                std::scoped_lock lock{o->seq_mutex};
+                auto& slot = o->seq[q];
+                if (slot.begun != u || slot.ended == u) return;
+                slot.ended = u;
+                slot.ended_in = static_cast<VkCommandBuffer>(c);
+                c.endQuery(p, q);
+            });
+        } else if (query != OcclusionQueryBook::NoSlot) {
             cmd.endQuery(pool, query);
         }
     }
@@ -2253,6 +2345,9 @@ private:
     vk::QueryPool pool{};
     u32 query = OcclusionQueryBook::NoSlot;
     bool predicated = false;
+    OcclusionPredication* seq = nullptr; ///< FEAT-SGT-079 (free58): SHADGT_OCCLUSION_SEQ's
+    OcclusionPredication* replay = nullptr; ///< FEAT-SGT-079 (free59): SHADGT_OCCLUSION_SEQ=2's
+    u32 use = 0;
 };
 
 } // namespace Vulkan

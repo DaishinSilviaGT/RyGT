@@ -485,6 +485,89 @@ struct alignas(64) GcTime {
     std::atomic<std::uint64_t> memo_hits{0}, memo_misses{0};
 };
 inline GcTime g_gc{};
+inline thread_local bool t_gc_thread = false; ///< set by the GC thread on itself (timed only)
+inline void GcAdd(std::atomic<std::uint64_t>& c, std::uint64_t v) { // single writer: no locked add
+    c.store(c.load(std::memory_order_relaxed) + v, std::memory_order_relaxed);
+}
+/// FEAT-SGT-079 (free56, SHADGT_RECORDER_B_LOCKTIME=1 only): where the GC thread's pipeline selection goes. Written by
+/// the GC thread alone (GcAdd), inside a selection only (t_sel_timing, set by the selection on the GC thread: the
+/// recorders run the same functions untimed). Parts nest: the report prints each part's own time (its children taken
+/// out) and what no part holds. Ticks are Ticks().
+enum SelPart : std::uint32_t {
+    SelDraw,        ///< a draw's whole selection (SelectPipelineAhead past its filter)
+    SelDispatch,    ///< a dispatch's whole selection (SelectComputePipelineAhead)
+    SelLockWait,    ///< taking the lookup lock (exclusive) at a selection's start
+    SelLookup,      ///< GetGraphicsPipelineUnlocked / GetComputePipeline (inside the lock)
+    SelKey,         ///< RefreshGraphicsKey / RefreshComputeKey
+    SelProgram,     ///< GetProgram (a stage's translation search)
+    SelWalk,        ///< RefreshFlatBuf (the walker's reads of game memory)
+    SelCompare,     ///< the specialization compare (packed or full) and TryMatchingSpecialization
+    SelVertexFmt,   ///< the vertex formats from the fetch shader's V#s (key)
+    SelMap,         ///< PipelineForCurrentKey (memo, map, install)
+    SelKeepAlive,   ///< KeepAlive
+    SelStageCopy,   ///< CopySelectedStages / CopyComputeStage
+    SelRuntime,     ///< FEAT-SGT-079 (free57): BuildRuntimeInfo inside GetProgram
+    SelParts
+};
+/// FEAT-SGT-079 (free57): the same-search skip and the occlusion entries, counted by outcome with
+/// SHADGT_RECORDER_B_LOCKTIME=1 only (SkipCount). Relaxed adds: the search runs on the GC thread and on the threads that
+/// look pipelines up under the exclusive lock; the occlusion entries on the sequencer.
+enum SkipKind : std::uint32_t {
+    // free57 SHADGT_GC_SAME_SKIP=1: the stage's search was the same as its last (program, runtime info, program
+    // table, permutations): straight to the last match's check, the search's own setup skipped.
+    SameHit, SameNoRecord, SameIneligible, SameHash, SameRuntime, SameTable, SameModules, SameJobs, SameLastFailed,
+    SameChecked, SameDisagree,
+    // FEAT-SGT-079 (free58) SHADGT_OCCLUSION_SEQ=1: the occlusion flushes the sequencer ran, the queries it copied
+    // (ended by the flush's own use, in a list spliced before), the ones it filled visible instead, the begins it
+    // left out (the slot not reset yet) and the resets of a slot ended by another use than the flush's.
+    OccFlushes, OccCopied, OccVisible, OccBeginSkipped, OccOtherUseReset,
+    // free59 SHADGT_OCCLUSION_SEQ=2: ZPASS events the replay side ran, ZPASS predications it set, found no slot for,
+    // could not flush (drawn as before), predications recorded while a HUD list was current, draws it predicated.
+    OccEvents, OccPredSet, OccPredNoSlot, OccPredNotFlushed, OccPredHud, OccDrawsPredicated,
+    SkipKinds
+};
+inline std::array<std::atomic<std::uint64_t>, SkipKinds> g_skip{};
+inline void SkipCount(SkipKind k) {
+    if (Timed()) g_skip[k].fetch_add(1, std::memory_order_relaxed);
+}
+struct alignas(64) SelTime {
+    std::array<std::atomic<std::uint64_t>, SelParts> ticks{}, n{};
+    std::atomic<std::uint64_t> draws{0}, indirect{0}, quads{0}, dispatches{0};
+};
+inline SelTime g_sel{};
+inline thread_local bool t_sel_timing = false;
+/// Times one part of a GC-thread selection (nothing outside one).
+class SelScope {
+public:
+    explicit SelScope(SelPart which) {
+        if (!t_sel_timing) return;
+        at = which;
+        from = Ticks();
+    }
+    ~SelScope() {
+        if (!from) return;
+        GcAdd(g_sel.ticks[at], Ticks() - from);
+        GcAdd(g_sel.n[at], 1);
+    }
+    SelScope(const SelScope&) = delete;
+    SelScope& operator=(const SelScope&) = delete;
+
+private:
+    std::uint64_t from = 0;
+    SelPart at = SelDraw;
+};
+/// Turns the part timers on for a GC-thread selection (the GC thread with LOCKTIME only).
+struct SelTiming {
+    const bool before = t_sel_timing;
+    SelTiming() {
+        t_sel_timing = t_gc_thread && Timed();
+    }
+    ~SelTiming() {
+        t_sel_timing = before;
+    }
+    SelTiming(const SelTiming&) = delete;
+    SelTiming& operator=(const SelTiming&) = delete;
+};
 /// FEAT-SGT-079 (free44, timed only): a recorder's turn waits by the kind of the job it waited for (the
 /// command thread's job books: 0 unknown, 1 and 2 draws, 3 a dispatch, 4 a label write, 5 a copy, 6 another
 /// record, 7 a safe record, 8 a command from another thread), per recorder slot (0 the first owner).
@@ -492,11 +575,8 @@ inline constexpr std::uint32_t kTurnKinds = 9;
 struct alignas(64) TurnByKind {
     std::array<std::atomic<std::uint64_t>, kTurnKinds> ticks{}, waits{};
 };
-inline std::array<TurnByKind, 2> g_turn_kind{}; ///< free45: a recorder's own lines
-inline thread_local bool t_gc_thread = false; ///< set by the GC thread on itself (timed only)
-inline void GcAdd(std::atomic<std::uint64_t>& c, std::uint64_t v) { // single writer: no locked add
-    c.store(c.load(std::memory_order_relaxed) + v, std::memory_order_relaxed);
-}
+inline constexpr std::uint32_t kTurnRecorders = 8; ///< free50: as kFreeRecorders (declared below)
+inline std::array<TurnByKind, kTurnRecorders> g_turn_kind{}; ///< free45: a recorder's own lines; free50: by slot (N)
 /// Times a GC-thread wait (nothing when not timed or not the GC thread).
 class GcWaitScope {
 public:
@@ -755,6 +835,8 @@ enum FreeRead : std::uint8_t {
     FreeMapWrite,      ///< buffer_map_mutex taken exclusively (a region or mirror index change: work)
     FreeRareWork,      ///< rare work not audited free: DepthStandIn's picture, a depth twin's sync, a hi-res UI display
     FreeBindTail,      ///< the draw past its bindings (vertices, HUD batch, prepare, pass, emit: not free yet)
+    // free50: take point (FreeTake), as free6's
+    FreePreamble,      ///< OPEN_EARLY: a preamble step that needs `mutex` (shared deal, filters, prepared draw...)
     FreeReads
 };
 static_assert(FreeReads <= 64);
@@ -765,7 +847,8 @@ inline constexpr std::array<std::uint8_t, FreeReads> kFreeBatch{
     2, 0, 0, 0, 0, 0, 0,                   // picture written .. S8 way back (batch 3's are work now)
     0, 4, 4, 4, 0, 0, 4, 0, 0, 4, 0,       // layer check .. write-back read
     0, 0,                                  // free6: one-off, draw tail (take points)
-    0, 0, 0, 0, 0};                        // free7: indirect .. bind tail (take points)
+    0, 0, 0, 0, 0,                         // free7: indirect .. bind tail (take points)
+    0};                                    // free50: preamble (take point)
 /// The marks of batches 1 to k ([k]). The sites left in kMutexOnlySites are all work: never left out.
 inline constexpr std::array<std::uint64_t, 5> kFreeBatchMask = [] {
     std::array<std::uint64_t, 5> m{};
@@ -820,6 +903,27 @@ inline std::uint32_t FreeConfigured() {
         return c == '2' ? 2u : c == '3' ? 3u : 1u;
     }();
     return level;
+}
+/// FEAT-SGT-079 (free50, SHADGT_RECORDER_B_DUE_OPS=1; off by default): at level 3 configured, a recorder's draw
+/// or dispatch in a job no longer runs the scheduler's due operations (PopPendingOperations: frees and other
+/// callbacks whose GPU tick is done) in its preamble; every submit still runs them, after its sessions.
+inline bool DueOpsAtSubmitOn() {
+    static const bool on = [] {
+        const char* env = std::getenv("SHADGT_RECORDER_B_DUE_OPS");
+        return env && env[0] == '1';
+    }();
+    return on;
+}
+/// FEAT-SGT-079 (free50, SHADGT_RECORDER_B_OPEN_EARLY=1; off by default): a level-3 draw in a recorder's job
+/// does not take `mutex` for its preamble: it is opened from its start (FreeLock's early form), and each
+/// preamble step that needs `mutex` takes it there (FreeTake(FreePreamble)) and keeps it, as any take point.
+/// A draw that then turns out not to open (prepared, UI class, given-back draws pending) takes it at that test.
+inline bool OpenEarlyOn() {
+    static const bool on = [] {
+        const char* env = std::getenv("SHADGT_RECORDER_B_OPEN_EARLY");
+        return env && env[0] == '1';
+    }();
+    return on;
 }
 /// free4: set by the renderer once its prerequisites hold (logged there); until then 2 and 3 act as 1.
 inline std::atomic<bool> g_free_allowed{false};
@@ -879,6 +983,7 @@ struct FreeHold {
 };
 /// free6: the recorder slots the phase line counts by (slots past it count in the last).
 inline constexpr std::uint32_t kFreeRecorders = 8;
+static_assert(kTurnRecorders == kFreeRecorders); // FEAT-SGT-079 (free50)
 /// free6: the phase line's counts, taken (exchanged) by FreeFrame at each phase's end. cls: took
 /// `mutex` at a mark / hard ordered bit / mutex-only site / main-ring command; by_*: the mark or
 /// take point, the first hard bit, the site; per recorder slot: draws opened, their ticks without
@@ -1187,6 +1292,66 @@ inline std::array<std::atomic<std::uint64_t>, 10> g_free_esc{};
 /// then waits for the count.
 inline std::atomic<std::uint32_t> g_free_running{0};
 inline std::atomic<std::uint32_t> g_free_gate{0};
+/// FEAT-SGT-079 (free49, SHADGT_RECORDER_B_RUNNING_SLOTS=1; off by default): the draws running without `mutex`
+/// counted per recorder slot, each on a line of its own, not in g_free_running (one line every recorder wrote
+/// twice a draw). Counters, not flags: threads past the last slot share it. The gate sums the slots; both sides
+/// stay seq_cst (a draw counts itself, then looks at the gate; a gate is raised, then reads every slot).
+inline bool RunningSlotsOn() {
+    static const bool on = [] {
+        const char* env = std::getenv("SHADGT_RECORDER_B_RUNNING_SLOTS");
+        return env && env[0] == '1';
+    }();
+    return on;
+}
+struct alignas(64) RunningSlot {
+    std::atomic<std::uint32_t> n{0};
+};
+inline std::array<RunningSlot, kFreeRecorders> g_free_running_slots{};
+inline void FreeRunningAdd(std::uint32_t slot) {
+    if (RunningSlotsOn()) {
+        g_free_running_slots[slot].n.fetch_add(1);
+    } else {
+        g_free_running.fetch_add(1);
+    }
+}
+inline void FreeRunningSub(std::uint32_t slot) {
+    if (RunningSlotsOn()) {
+        g_free_running_slots[slot].n.fetch_sub(1);
+    } else {
+        g_free_running.fetch_sub(1);
+    }
+}
+/// FEAT-SGT-079 (free49, LOCKTIME=1 only): an opened draw's preamble (from its take of `mutex` to Open), by
+/// recorder slot: the take every level-3 draw still makes.
+struct alignas(64) PreambleTime {
+    std::atomic<std::uint64_t> ticks{0}, draws{0};
+};
+inline std::array<PreambleTime, kFreeRecorders> g_preamble{};
+/// FEAT-SGT-079 (free50, OPEN_EARLY): this thread's draw was opened at its start and has not reached the Open
+/// point yet: only then does a preamble step take `mutex` (PreambleTake).
+inline thread_local bool t_free_early = false;
+/// free50 (LOCKTIME=1 only): the early draws' preamble takes by step (PreambleStep).
+enum PreambleStep : std::uint8_t {
+    PreArena, PreSidecar, PreDueOps, PreFilter, PrePrepared, PreBacklog, PreNotOpened, PreDealRetires,
+    PreDealGate, PreDealContext, PreDealRule, PreDealLeave, PreGateSplice, PreAheadBooks, PreambleSteps
+};
+inline std::array<std::atomic<std::uint64_t>, PreambleSteps> g_preamble_take{};
+/// FEAT-SGT-079 (free49, LOCKTIME=1 only): a recorder's graphics pipeline by the way it was found: [0] the
+/// command thread's selection (no lookup lock), [1] the shared lookup of built pipelines (the lookup lock
+/// shared), [2] the full lookup (exclusive); the deal's affinity, chunks: [3] its owner was the cost's pick,
+/// [4] kept on its owner against the cost's pick, [5] moved (its owner too far ahead), [6] no earlier entry.
+inline std::array<std::atomic<std::uint64_t>, 7> g_pipe_path{};
+/// FEAT-SGT-079 (free51, LOCKTIME=1 only): the deal's affinity, why a chunk found no entry: the slot empty,
+/// another tag in it, an entry of this frame, or one too old.
+enum AffinityMiss : std::uint8_t { AffinityEmpty, AffinityOtherTag, AffinitySameFrame, AffinityOld, AffinityMisses };
+inline std::array<std::atomic<std::uint64_t>, AffinityMisses> g_affinity_miss{};
+/// The draws running without `mutex` now (either way of counting).
+inline std::uint32_t FreeRunning() {
+    if (!RunningSlotsOn()) return g_free_running.load();
+    std::uint32_t sum = 0;
+    for (const auto& s : g_free_running_slots) sum += s.n.load();
+    return sum;
+}
 /// free4: the levels the frames of a LOCKTIME window ran at (bit per level; the report takes it).
 inline std::atomic<std::uint32_t> g_free_levels_seen{0};
 /// free4: the draw on this thread takes `mutex` now and keeps it to its end. free7: it waits as
@@ -1294,10 +1459,10 @@ public:
         on = true;
         g_free_gate.fetch_add(1);
         const std::uint32_t own = t_free_open ? 1u : 0u; // a draw that comes here itself is not waited for
-        if (g_free_running.load() <= own) return;
+        if (FreeRunning() <= own) return; // free49: summed over the slots with RUNNING_SLOTS
         WhereScope where{AtGateWait}; // FEAT-SGT-079 (free19)
         const auto until = std::chrono::steady_clock::now() + std::chrono::seconds{1};
-        while (g_free_running.load() > own) {
+        while (FreeRunning() > own) {
             if (std::chrono::steady_clock::now() >= until) {
                 g_free_esc[9].fetch_add(1, std::memory_order_relaxed);
                 timed_out = true; // free8
@@ -1420,6 +1585,13 @@ inline void NoteFreeRead(FreeRead what) {
 /// a free1 mark). Nothing else is held there: FreeEscalate's 1 s try must not wait behind a leaf lock.
 inline void FreeTake(FreeRead what) {
     if (t_free.m && !t_free.held) [[unlikely]] FreeEscalate(0, what);
+}
+/// FEAT-SGT-079 (free50): an early-opened draw's preamble step that needs `mutex` takes it here (a take point,
+/// FreePreamble); counted by step when timed. Nothing for any other draw (the step runs under `mutex` there).
+inline void PreambleTake(PreambleStep step) {
+    if (!t_free_early || !t_free.m || t_free.held) return;
+    if (Timed()) g_preamble_take[step].fetch_add(1, std::memory_order_relaxed);
+    FreeEscalate(0, FreePreamble);
 }
 /// free21: a draw in its stretch without `mutex` takes it at a tail point of its own (counted by point).
 inline void FreeTakeAt(FreeTailPoint point) {
@@ -1826,18 +1998,48 @@ class FreeLock {
 public:
     FreeLock(std::recursive_mutex& mutex, Site site) : m{mutex} {
         lock.emplace(mutex, site);
+        if (Timed()) locked_at = Ticks(); // free49: the preamble's hold
+    }
+    /// FEAT-SGT-079 (free50, OPEN_EARLY): opened from the start when `early` (the caller's test: level 3, a draw
+    /// in a job), unless an outer draw is open on this thread or a gate is raised: then taken as above.
+    FreeLock(std::recursive_mutex& mutex, Site site, bool early, std::uint32_t rec) : m{mutex} {
+        if (early && !t_free.m) {
+            const std::uint32_t slot = rec < kFreeRecorders ? rec : kFreeRecorders - 1;
+            FreeRunningAdd(slot);
+            if (g_free_gate.load() == 0) {
+                t_free = FreeHold{&m, false, slot, Timed() ? Ticks() : 0};
+                t_free_open = true;
+                opened = true;
+                opened_at = t_free.from;
+                if (Timed()) {
+                    g_free_esc[0].fetch_add(1, std::memory_order_relaxed);
+                    g_free_phase.opened[slot].fetch_add(1, std::memory_order_relaxed);
+                    g_preamble[slot].draws.fetch_add(1, std::memory_order_relaxed); // no time under `mutex`
+                }
+                t_free_early = true;
+                return;
+            }
+            FreeRunningSub(slot);
+            if (Timed()) g_free_esc[7].fetch_add(1, std::memory_order_relaxed);
+        }
+        lock.emplace(mutex, site);
+        if (Timed()) locked_at = Ticks();
     }
     /// free6: `rec`, the calling recorder's slot, for the phase line's per-recorder counts.
     void Open(std::uint32_t rec) {
         if (!lock || t_free.m) return; // a draw inside a draw keeps the outer one's state
-        g_free_running.fetch_add(1);
+        const std::uint32_t slot = rec < kFreeRecorders ? rec : kFreeRecorders - 1;
+        FreeRunningAdd(slot); // free49
         if (g_free_gate.load() != 0) {
-            g_free_running.fetch_sub(1);
+            FreeRunningSub(slot);
             if (Timed()) g_free_esc[7].fetch_add(1, std::memory_order_relaxed);
             return;
         }
+        if (locked_at != 0) { // FEAT-SGT-079 (free49, LOCKTIME=1): the preamble under `mutex`, by slot
+            g_preamble[slot].ticks.fetch_add(Ticks() - locked_at, std::memory_order_relaxed);
+            g_preamble[slot].draws.fetch_add(1, std::memory_order_relaxed);
+        }
         lock.reset();
-        const std::uint32_t slot = rec < kFreeRecorders ? rec : kFreeRecorders - 1;
         t_free = FreeHold{&m, false, slot, Timed() ? Ticks() : 0}; // free30: the clock only when timed
         t_free_open = true;
         opened = true;
@@ -1846,6 +2048,31 @@ public:
             g_free_esc[0].fetch_add(1, std::memory_order_relaxed);
             g_free_phase.opened[slot].fetch_add(1, std::memory_order_relaxed);
         }
+    }
+    /// FEAT-SGT-079 (free50): the Open point of a draw opened early. A preamble step that took `mutex` gives it
+    /// back here, as Open ends today's preamble hold, unless a gate is raised (then the draw keeps it, as a draw
+    /// Open leaves locked). `keep`: the draw is not opened (it keeps `mutex` to its end).
+    void EarlyOpenPoint(bool keep) {
+        if (!t_free_early) return;
+        t_free_early = false;
+        FreeHold& h = t_free;
+        if (keep || !h.held || !h.m) return;
+        if (g_free_gate.load() != 0) return;
+        ThreadState& s = t_state;
+        if (s.depth != 0 && --s.depth == 0) {
+            if (Timed()) {
+                const std::uint64_t now = Ticks();
+                g_holder_kind.store(Kinds, std::memory_order_relaxed);
+                if (Slot* me = s.slot) {
+                    Add(me->hold[s.in_job][s.hold_site], now - s.hold_start);
+                    Add(me->holds, 1);
+                }
+                s.phase_last = now;
+            }
+        }
+        h.held = false;
+        h.from = Timed() ? Ticks() : 0;
+        h.m->unlock();
     }
     /// Whether the draw runs without `mutex` now.
     static bool Unlocked() {
@@ -1882,9 +2109,11 @@ public:
         } else if (h.m && Timed()) {
             g_free_esc[5].fetch_add(1, std::memory_order_relaxed);
         }
+        const std::uint32_t slot = h.rec; // free49: the slot Open counted in (rec, as clamped there)
+        t_free_early = false;             // free50
         t_free = FreeHold{};
         t_free_open = false;
-        g_free_running.fetch_sub(1);
+        FreeRunningSub(slot);
         SetWhere(AtJob); // FEAT-SGT-079 (free19): the draw's end
     }
     FreeLock(const FreeLock&) = delete;
@@ -1895,6 +2124,7 @@ private:
     std::optional<Lock> lock;
     bool opened = false;
     std::uint64_t opened_at = 0; ///< free6
+    std::uint64_t locked_at = 0; ///< free49 (timed only)
 };
 
 /// A DIAG-SGT-023 scope entered or left: while `mutex` is held, time goes to the innermost scope's

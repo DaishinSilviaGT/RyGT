@@ -120,11 +120,13 @@ public:
     /// FEAT-SGT-079 (SHADGT_RECORDER_B_REGS): the recorder thread reads the second copy of the
     /// draw registers while it records into the second record context, the first otherwise.
     /// Both are brought up to date by every job. Nothing on other threads or without the copy.
-    void SelectRecorderCopy(bool second) {
+    /// FEAT-SGT-079 (free50): by the record context's index (0 the first). Two copies exist today (the tag
+    /// carries one owner bit): every index past 0 reads the second. A third recorder needs a copy per owner.
+    void SelectRecorderCopy(u32 context) {
         // With a second recorder thread each thread reads its own copy, whatever the context.
         if (recorder_b && !second_recorder &&
             (recorder_state == recorder.get() || recorder_state == recorder_b.get())) {
-            recorder_state = second ? recorder_b.get() : recorder.get();
+            recorder_state = context != 0 ? recorder_b.get() : recorder.get();
         }
     }
 
@@ -445,7 +447,10 @@ private:
     /// other job stay the first owner's and are charged to it. Cost: fixed class weights (hundredths of a
     /// draw on the first owner), SHADGT_RECORDER_B_EVEN_WEIGHTS=draw first owner,draw other owner,dispatch,other
     /// job (default 100,115,130,35). Command thread only.
-    static constexpr u32 EvenOwners = 2; ///< owners dealt to (the tag carries one owner bit today)
+    /// free52: the most owners dealt to (the tag carries bit 1 "not the first owner" and, from the third owner
+    /// on, the owner index in bits 3-7); even_owners is how many are dealt to (2 unless SHADGT_RECORDER_COUNT=3).
+    static constexpr u32 EvenOwners = 4;
+    u32 even_owners = 2;
     u32 even_deal = 0;
     std::array<u32, 4> even_weights{100, 115, 130, 35};
     std::array<u64, EvenOwners> even_account{};
@@ -453,6 +458,40 @@ private:
     u64 even_frames = 0; ///< flips queued (the GC thread's own count)
     u64 even_pushed = 0; ///< jobs queued at the last draw/dispatch (the ones between are other jobs)
     u32 even_owner = 0;  ///< the current chunk's owner
+    /// FEAT-SGT-079 (free49, SHADGT_RECORDER_B_AFFINITY=1): a chunk's last owner by (pass key, chunk index),
+    /// 4096 entries (a collision overwrites: a chunk then goes by cost alone). Command thread only.
+    struct AffinityEntry {
+        u64 tag = 0;
+        u64 frame = 0;
+        u32 owner = ~0u;
+    };
+    static constexpr size_t AffinityEntries = 4096;
+    bool even_affinity = false;
+    u32 even_run = 0; ///< free49: runs of passes started this frame (free51: of this pass's key)
+    std::unique_ptr<AffinityEntry[]> even_affinity_table;
+    /// FEAT-SGT-079 (free51, AFFINITY): the runs each pass key started this frame. free49 numbered the runs of
+    /// all passes in the frame together, so one dispatch placed otherwise early in a frame renumbered every
+    /// later pass's chunks and their entries were never found again; a pass's own count only moves with its
+    /// own runs. 512 slots, 8 probes; a frame's pass with no slot gets run ~0.
+    struct PassRun {
+        u64 key = 0;
+        u64 frame = 0; ///< the frame + 1 it was counted in (0: never)
+        u32 runs = 0;
+    };
+    static constexpr size_t PassRunSlots = 512;
+    std::unique_ptr<PassRun[]> even_pass_runs;
+    u32 NextPassRun(u64 key, u64 frame) {
+        const size_t home = size_t((key * 0x9E3779B97F4A7C15ull) >> 55);
+        for (size_t probe = 0; probe < 8; ++probe) {
+            PassRun& run = even_pass_runs[(home + probe) & (PassRunSlots - 1)];
+            if (run.frame != frame + 1) {
+                run = PassRun{key, frame + 1, 1};
+                return 1;
+            }
+            if (run.key == key) return ++run.runs;
+        }
+        return ~0u;
+    }
     /// FEAT-SGT-079 (SHADGT_RECORDER_B_NUMBERS=1, count only): the command thread notes each draw
     /// job's tag under the number it queues the job with; the recorder looks its own count of
     /// the jobs up there. They agree when the recorder's count is the command thread's number.
@@ -466,8 +505,9 @@ private:
     bool own_lists = false;
     u64 own_list_trips = 0; ///< recorder thread: times the second thread was asked to leave
     static inline thread_local u32 t_chunk_tag = 0;
-    static inline thread_local bool t_second_recorder_thread = false;
+    static inline thread_local bool t_second_recorder_thread = false; ///< any recorder past the first (free52)
     static inline thread_local bool t_first_recorder_thread = false; ///< FEAT-SGT-079
+    static inline thread_local u32 t_recorder_owner = 0; ///< FEAT-SGT-079 (free52): this recorder thread's owner index
     /// FEAT-SGT-079 (SHADGT_RECORDER_B_DOWNSTREAM=1): early-fence windows end by each owner's own
     /// count of jobs done, not by the total.
     bool downstream = false;
@@ -509,8 +549,40 @@ private:
     u64 second_recorder_jobs = 0;
     u64 second_recorder_kept = 0; ///< second-owner draws the recorder kept (the hand-over would be refused)
     std::chrono::steady_clock::time_point second_recorder_reported{};
+    /// FEAT-SGT-079 (free52, SHADGT_RECORDER_COUNT=3): recorder threads (owners) in all, and what owners 2 on
+    /// have of their own: a register copy, the blocks written since their last job, the compute program for
+    /// their next job, their threads. Owner 1 keeps recorder_b, regs_pending_b and cs_for_b.
+    u32 recorder_count = 2;
+    std::array<std::unique_ptr<RecorderState>, EvenOwners> recorder_more;
+    std::array<RegsDelta<Regs::NumRegs>, EvenOwners> regs_pending_more;
+    std::array<std::optional<ComputeProgram>, EvenOwners> cs_for_more;
+    std::array<std::jthread, EvenOwners> more_threads;
+    RecorderState* OwnerState(u32 owner) {
+        return owner == 0 ? recorder.get() : owner == 1 ? recorder_b.get() : recorder_more[owner].get();
+    }
+    RegsDelta<Regs::NumRegs>& PendingOf(u32 owner) {
+        return owner == 1 ? regs_pending_b : regs_pending_more[owner];
+    }
+    std::optional<ComputeProgram>& CsFor(u32 owner) {
+        return owner == 1 ? cs_for_b : cs_for_more[owner];
+    }
 
 public:
+    /// FEAT-SGT-079 (free52): the owner a chunk tag names: 0 without bit 1; else bits 3-7 when they name an
+    /// owner from 2 on, else 1 (two owners: always 1, the tag as before).
+    static u32 OwnerOfTag(u32 tag) {
+        if ((tag & 2) == 0) return 0;
+        const u32 index = (tag >> 3) & 31;
+        return index >= 2 ? index : 1;
+    }
+    /// FEAT-SGT-079 (free52): the calling recorder thread's owner index (0 on the first and on other threads).
+    static u32 RecorderOwner() {
+        return t_recorder_owner;
+    }
+    /// FEAT-SGT-079 (free52): recorder threads (owners) in all.
+    u32 RecorderCount() const {
+        return recorder_count;
+    }
     /// FEAT-SGT-079: the tag of the job the calling thread is running: 0 none; else bit 0 set,
     /// bit 1 the second recorder's, bit 2 a dispatch, bits 8 up the place in the pass.
     static u32 ChunkTag() {

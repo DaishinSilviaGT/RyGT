@@ -305,11 +305,19 @@ std::optional<DmabufImport> ImportDmabuf(const Vulkan::Instance& instance, VAddr
     VkFence fence{};
     d.vkCreateFence(device, &fence_info, nullptr, &fence);
     VkResult bound;
+    u64 booked = 0; // FEAT-SGT-079 (free55, SHADGT_STALL_BOOK): in the stall book's queue order
     {
         std::scoped_lock queue_lock{Vulkan::Scheduler::submit_mutex};
         bound = d.vkQueueBindSparse(instance.GetGraphicsQueue(), 1, &bind_info, fence);
+        booked = Vulkan::LostBook::NoteQueueOp(
+            Vulkan::LostBook::OpDmabufBind, reinterpret_cast<u64>(static_cast<VkQueue>(instance.GetGraphicsQueue())),
+            s32(bound), 1, reinterpret_cast<u64>(fence), {}, {});
     }
-    if (bound == VK_SUCCESS) bound = d.vkWaitForFences(device, 1, &fence, VK_TRUE, ~u64{0});
+    if (bound == VK_SUCCESS) {
+        Vulkan::LostBook::QueueOpFence(booked, false);
+        bound = d.vkWaitForFences(device, 1, &fence, VK_TRUE, ~u64{0});
+        Vulkan::LostBook::QueueOpFence(booked, true, s32(bound));
+    }
     d.vkDestroyFence(device, fence, nullptr);
     if (bound != VK_SUCCESS) {
         d.vkDestroyBuffer(device, buffer, nullptr);

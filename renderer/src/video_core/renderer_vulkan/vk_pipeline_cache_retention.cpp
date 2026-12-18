@@ -305,6 +305,7 @@ void PipelineCache::ReleasePrewarmModules() {
     // use. Translations find programs by hash, and pipelines destroyed later never read their
     // stage metadata, so a draw that needs one lists it from the store again (GetProgram).
     size_t dropped_programs = 0;
+    program_table_gen.fetch_add(1, std::memory_order_relaxed); // FEAT-SGT-079 (free57): programs may go
     for (const u64 pgm_hash : prewarm_programs) {
         const auto it = program_cache.find(pgm_hash);
         if (it == program_cache.end() || !it->second) continue;
@@ -338,6 +339,7 @@ void PipelineCache::ReleasePrewarmModules() {
 // it reads it again, PERF-032), once the pipelines and builds made from it are gone. Lookup mutex
 // held.
 void PipelineCache::ReleaseIdleStoredModules() {
+    program_table_gen.fetch_add(1, std::memory_order_relaxed); // FEAT-SGT-079 (free57): modules and programs may go
     std::unordered_set<const Shader::Info*> in_use;
     const auto add = [&](const auto& pipeline) {
         if (!pipeline) return;

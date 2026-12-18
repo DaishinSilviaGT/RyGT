@@ -511,13 +511,19 @@ public:
     /// decide or decides otherwise, the list next in `seq` runs and that is counted.
     struct MergeFollow {
         static constexpr u64 Size = 1024;
-        /// FEAT-SGT-079 (S2): owners the requests are kept for (the list merge still takes two heads).
-        static constexpr u32 Owners = 2;
+        /// FEAT-SGT-079 (S2): owners the queues, requests and stamps have room for (free52: 4, as
+        /// DrawPipe::MaxOwners); `owners` is how many there are (2, or 3 with SHADGT_RECORDER_COUNT=3).
+        /// Loops go by `owners`. Two owners: the two-head merge as before; more: the N-way pick.
+        static constexpr u32 Owners = 4;
+        u32 owners = 2; ///< set once, before the first run
         struct Entry {
             CommandRing* ring = nullptr;
             u64 start = 0, end = 0;
             const vk::CommandBuffer* list = nullptr;
+            /// need: the other owner's jobs queued before `first` (two owners); needs[p]: each other owner's
+            /// (free52, more than two owners; the own owner's 0).
             u64 key = 0, need = 0, seq = 0, first = 0, last = 0;
+            std::array<u64, Owners> needs{};
             u64 guess = 0; ///< the submit the publishing thread expects to carry the list
             u32 tags = 0;  ///< FEAT-SGT-079 (free15): TagHud
         };
@@ -532,17 +538,17 @@ public:
         /// FEAT-SGT-079 (free17): per owner, how many of its jobs a lone list of another owner went
         /// ahead on (its mark taken as \"published\"; command thread only), and lists of the owner met
         /// afterwards holding one of those jobs (a mark that lied; must be 0).
-        std::array<u64, 2> relied{};
-        std::array<std::atomic<u64>, 2> mark_lies{};
+        std::array<u64, Owners> relied{};
+        std::array<std::atomic<u64>, Owners> mark_lies{};
         struct Queue {
             std::unique_ptr<Entry[]> table;
             std::atomic<u64> head{0}; ///< lists published (the owner's thread)
             std::atomic<u64> tail{0}; ///< lists run (the command thread)
         };
-        std::array<Queue, 2> queue;
-        /// Where a run ends: both queues' heads when it was closed.
+        std::array<Queue, Owners> queue; ///< free52: [owners..) unused (no table)
+        /// Where a run ends: every queue's head when it was closed.
         struct Stop {
-            std::atomic<u64> at0{0}, at1{0};
+            std::array<std::atomic<u64>, Owners> at{}; ///< free52: at[0], at[1] were at0, at1
             std::array<std::atomic<u64>, Owners> rq_at{}; ///< FEAT-SGT-079 (S2): the request queues' heads
             std::atomic<u32> set{0};
             std::atomic<u64> opened_ns{0}; ///< FEAT-SGT-079 (S3): when the run was opened (steady clock)
@@ -608,7 +614,7 @@ public:
             std::atomic<u64> stamped{0}; ///< lists whose submit is known
             u64 executed = 0;            ///< lists run (the command thread)
         };
-        std::array<Stamps, 2> stamps;
+        std::array<Stamps, Owners> stamps; ///< free52: [owners..) without a signal table
         /// FEAT-SGT-079 (SHADGT_RECORDER_B_DOWNSTREAM=2, S2): requests. A small record an owner's
         /// thread writes into a queue of its own beside its lists, for the command thread to do at
         /// its place in job order. `key`: the job it goes with (an owner's keys only go up);
@@ -728,7 +734,7 @@ public:
         void CheckCpuRead(const std::array<u64, Owners>& written, bool fenced) {
             s5_cpu_submits[0].fetch_add(1, std::memory_order_relaxed);
             if (fenced) s5_cpu_submits[1].fetch_add(1, std::memory_order_relaxed);
-            for (u32 o = 0; o < Owners; ++o) {
+            for (u32 o = 0; o < owners; ++o) { // free52: the owners there are
                 if (s5_wb_ran[o].load(std::memory_order_relaxed) < written[o]) { // a copy not in this submit
                     s5_cpu_early[0].fetch_add(1, std::memory_order_relaxed);
                     if (fenced) s5_cpu_early[1].fetch_add(1, std::memory_order_relaxed);
@@ -739,7 +745,8 @@ public:
         std::vector<u64> pending_guess; ///< command thread
         std::atomic<u64> guess_same{0}, guess_later{0}, guess_earlier{0};
         void Stamp(u64 signal) {
-            for (Stamps& s : stamps) {
+            for (u32 o = 0; o < owners; ++o) { // free52: the owners there are
+                Stamps& s = stamps[o];
                 u64 n = s.stamped.load(std::memory_order_relaxed);
                 if (!s.signal || n == s.executed) {
                     continue;
@@ -762,6 +769,8 @@ public:
     MergeFollow* follow_stamps = nullptr; ///< set once, before the first list is published
     MergeFollow* follow_requests = nullptr; ///< FEAT-SGT-079 (S2): set once, before the first run
     void ReplayMerged(MergeFollow& m, u64 run);
+    /// FEAT-SGT-079 (free52): ReplayMerged for more than two owners (the N-way pick).
+    void ReplayMergedN(MergeFollow& m, u64 run);
     /// FEAT-SGT-079 (S2): the command thread does a request at its place.
     void RunRequest(MergeFollow& m, u32 owner, const MergeFollow::Request& request, u64 list_tail,
                     u64 run_opened_ns, u64 run);

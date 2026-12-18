@@ -562,6 +562,10 @@ bool Swapchain::Present(u64 anti_lag_frame) {
         result = instance.GetPresentQueue().presentKHR(&present_info);
 #endif
     }
+    // FEAT-SGT-079 (free55, SHADGT_STALL_BOOK): in the stall book's queue order (its wait is binary).
+    LostBook::NoteQueueOp(LostBook::OpPresent, reinterpret_cast<u64>(static_cast<VkQueue>(instance.GetPresentQueue())),
+                          s32(result), 1, 0,
+                          {{reinterpret_cast<u64>(static_cast<VkSemaphore>(present_ready[image_index])), 0}}, {});
     // FIX-218: a lost surface or exclusive fullscreen (Alt+Tab) recreates the swapchain too,
     // instead of stopping the game; a lost surface is replaced as well.
     if (RecoverSwapchainTimeout(result, "presentation")) {

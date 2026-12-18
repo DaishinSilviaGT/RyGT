@@ -17,7 +17,10 @@ namespace Vulkan {
 
 namespace {
 using MapPipe = AmdGpu::DrawPipe;
-constexpr u32 MapOwnersMax = 2;     // owners the books are kept for (DrawPipe::OwnerCount today)
+// FEAT-SGT-079 (free52): 3, the most recorders built (MaxRecorders; SHADGT_RECORDER_COUNT=3). Each page
+// stamp slot grows by one owner's job, index and flags (about 2 MB more over the 2^17 slots, made only
+// with the map books on); the checks loop over the owners that run (MapReader::owners).
+constexpr u32 MapOwnersMax = 3;     // owners the books are kept for
 constexpr u64 MapReadCap = 256;     // pages one read looks at; the rest are counted as clipped
 constexpr u64 MapStampCap = 4096;   // pages a cleared range stamps
 constexpr size_t MapLogSize = 1024; // structure changes kept for the read checks
@@ -30,7 +33,7 @@ thread_local u8 t_map_route = 0;
 
 /// The deal's owner of a job: a second owner's draw is the second's, everything else the first's.
 u8 MapDealOwner(u64 job) {
-    return (MapPipe::JobInfoOf(job) & 0xff) == 2 ? 1 : 0;
+    return u8(MapPipe::JobOwnerOf(job)); // FEAT-SGT-079 (free52): by index (two owners: as before)
 }
 
 /// A recorder thread's job, when it could start before other owners' jobs: for each other owner,
@@ -42,6 +45,7 @@ struct MapReader {
     u64 job = 0;
     bool ahead = false, sampled = false;
     u8 me = 0;
+    u8 owners = 2; ///< free52: the owners that run (at most MapOwnersMax)
     std::array<u64, MapOwnersMax> before{}, upper{}, low{};
 };
 thread_local MapReader t_map_reader;
@@ -902,9 +906,10 @@ struct NativeRenderer::MapBooks {
             } else if (ahead != 0) {
                 r.ahead = true;
                 r.me = MapDealOwner(job);
+                r.owners = u8(std::min<u32>(MapPipe::OwnerCount(), MapOwnersMax)); // free52
                 r.sampled = true;
                 const u64 run = MapPipe::JobInfoOf(job) >> 8;
-                for (u32 o = 0; o < MapOwnersMax; ++o) {
+                for (u32 o = 0; o < r.owners; ++o) {
                     const u64 before = MapPipe::OwnerJobsBefore(o, job);
                     r.before[o] = before;
                     r.upper[o] = before - std::min(before, ahead);
@@ -969,7 +974,7 @@ struct NativeRenderer::MapBooks {
         }
     }
     bool PageWritten(const MapReader& r, u8 book) const {
-        for (u32 o = 0; o < MapOwnersMax; ++o) {
+        for (u32 o = 0; o < r.owners; ++o) {
             if (o != r.me && page_last[book][o].load(std::memory_order_relaxed) > r.upper[o]) {
                 return true;
             }
@@ -981,7 +986,7 @@ struct NativeRenderer::MapBooks {
         Slot& s = slots[SlotOf(key)];
         if (s.key.load(std::memory_order_relaxed) != key) return;
         const u8 last = s.last.load(std::memory_order_relaxed);
-        for (u8 o = 0; o < MapOwnersMax; ++o) {
+        for (u8 o = 0; o < r.owners; ++o) {
             const u64 job = s.job[o].load(std::memory_order_relaxed);
             const u32 c = MapConflict(r, o, job, s.idx[o].load(std::memory_order_relaxed));
             if (c == 0) continue;
@@ -1009,14 +1014,14 @@ struct NativeRenderer::MapBooks {
     }
     void ReadStructure(const MapReader& r, VAddr begin, VAddr end, u8 use) {
         bool written = false;
-        for (u32 o = 0; o < MapOwnersMax; ++o) {
+        for (u32 o = 0; o < r.owners; ++o) {
             written |= o != r.me && log_last[o].load(std::memory_order_relaxed) > r.upper[o];
         }
         if (!written || begin >= end) return;
         std::scoped_lock lock{log_mutex};
         bool newest = true;
         u32 left = 0; // other owners whose older changes all lie before the anchor
-        for (u32 o = 0; o < MapOwnersMax; ++o) left += o != r.me;
+        for (u32 o = 0; o < r.owners; ++o) left += o != r.me;
         std::array<bool, MapOwnersMax> passed{};
         const u64 n = std::min<u64>(log_count, MapLogSize);
         for (u64 i = 0; i < n && left != 0; ++i) {
@@ -1579,7 +1584,7 @@ u64 NativeRenderer::NextClearSerial() {
 void NativeRenderer::NoteClearedMetaDownstream(VAddr address, bool from_dispatch) {
     Stream* const s = t_ctx ? &t_ctx->stream : nullptr;
     CommandRing* const ring = s && s->list ? s->cmd.Ring() : nullptr;
-    if (ring && (ring == a_ring.get() || ring == b_ring.get())) {
+    if (IsOwnRing(ring)) {
         // A pass still open into the cleared target ends here: the next draw begins one, whose
         // replay takes the clear (a recorder-side take made the state differ, to the same end).
         if (s->rendering) {
@@ -1615,7 +1620,8 @@ std::atomic<NativeRenderer*> g_handles_owner{nullptr}; ///< FEAT-SGT-079 (free14
 
 void NativeRenderer::HandlesCheckStart(NativeRenderer* renderer) {
     // FEAT-SGT-079 (free25, SHADGT_LOST_CHECKPOINTS=1): the command checkpoints' job and recorder.
-    if (LostBook::CommandsOn()) {
+    // FEAT-SGT-079 (free54): also for the stall book's size watch (SHADGT_STALL_BOOK=1 or 2), set below.
+    if (LostBook::CommandsOn() || LostBook::StallBookRequested()) {
         LostBook::job_of.store(+[]() -> u64 { return t_ctx && !MapPipe::JobItem() ? MapPipe::JobNumber() : 0; },
                                std::memory_order_release);
         LostBook::owner_of.store(+[]() -> u32 { return u32(ThreadOwner()); }, std::memory_order_release);
@@ -1669,6 +1675,39 @@ void NativeRenderer::HandlesCheckStart(NativeRenderer* renderer) {
     const char* book_env = std::getenv("SHADGT_RECORDER_B_LOST_BOOK");
     const bool book = book_env && *book_env ? book_env[0] == '1' : level == 2 || level == 3;
     LostBook::on.store(book, std::memory_order_release);
+    // FEAT-SGT-079 (free54): with the stall book, each draw's and dispatch's size is watched at record time.
+    LostBook::size_watch.store(book && LostBook::StallBookRequested(), std::memory_order_release);
+    // FEAT-SGT-079 (free55): with the stall book, every queue operation outside the scheduler's submits is booked.
+    LostBook::queue_ops_on.store(LostBook::StallBookRequested(), std::memory_order_release);
+    // FEAT-SGT-079 (free55): the device's per-axis dispatch limit, for the size watch and the guard.
+    if (renderer) {
+        const auto& limits = renderer->r.instance.GetImageLimits();
+        for (u32 axis = 0; axis < 3; ++axis) {
+            LostBook::max_groups[axis].store(limits.maxComputeWorkGroupCount[axis], std::memory_order_relaxed);
+        }
+        if (LostBook::StallBookRequested()) {
+            LOG_WARNING(Render_Vulkan, "FEAT-SGT-079 free55: this device's maxComputeWorkGroupCount {} x {} x {}; "
+                                       "guest dispatches go to vkCmdDispatch as they are (neither split nor clamped)",
+                        limits.maxComputeWorkGroupCount[0], limits.maxComputeWorkGroupCount[1],
+                        limits.maxComputeWorkGroupCount[2]);
+        }
+        // FEAT-SGT-079 (free56): with the stall book, each list's life is checked (begin, end, run, pass depth) and,
+        // with SHADGT_STALL_LOCATOR=N and the full book, the stuck-command locator's stamps are made.
+        if (LostBook::StallBookRequested()) {
+            LostBook::book_device = static_cast<VkDevice>(renderer->r.instance.GetDevice());
+            LostBook::list_checks.store(true, std::memory_order_release);
+            LostBook::LocatorStart(LostBook::book_device);
+            LOG_WARNING(Render_Vulkan, "FEAT-SGT-079 free56: list life checks on (stall book){}",
+                        LostBook::locator_on.load(std::memory_order_relaxed) ? "; stuck-command locator on"
+                        : LostBook::LocatorEvery() != 0 && !LostBook::StallBookFull()
+                            ? "; SHADGT_STALL_LOCATOR needs SHADGT_STALL_BOOK=1"
+                            : "");
+            if (LostBook::locator_on.load(std::memory_order_relaxed) && !book) {
+                LOG_WARNING(Render_Vulkan, "FEAT-SGT-079 free56: the lost book is off (set SHADGT_RECORDER_B_LOST_BOOK=1 "
+                                           "below FREE 2): no submits are sealed, so the locator has nothing to print");
+            }
+        }
+    }
     LOG_WARNING(Render_Vulkan, "FEAT-SGT-079 free15: lost book {}, sequencer checkpoints {}, mark floor {}, "
                                "HUD layer clears by the sequencer {}", book ? "on" : "off",
                 LostBook::checkpoints.load(std::memory_order_relaxed) ? "on" : "off", MarkFloorOn() ? "on" : "off",
@@ -1708,7 +1747,7 @@ void NativeRenderer::HandlesCheckStart(NativeRenderer* renderer) {
         +[] {
             namespace L = Native::LockTime;
             std::fprintf(stderr, "[FEAT-SGT-079 free19]   draws without mutex running %u, gates up %u, jobs taken %llu\n",
-                         L::g_free_running.load(), L::g_free_gate.load(),
+                         L::FreeRunning(), L::g_free_gate.load(),
                          static_cast<unsigned long long>(MapPipe::JobsTaken()));
             for (u32 o = 0; o < MapPipe::OwnerCount(); ++o) { // every owner, however many
                 std::fprintf(stderr,
@@ -1995,7 +2034,7 @@ void NativeRenderer::MapEmit(std::shared_ptr<MapEvent> event) {
     if (event->seq == 0) event->seq = MapSeq();
     Stream* const s = t_ctx ? &t_ctx->stream : nullptr;
     CommandRing* const ring = s && s->list ? s->cmd.Ring() : nullptr;
-    if (ring && (ring == a_ring.get() || ring == b_ring.get())) {
+    if (IsOwnRing(ring)) {
         MapBooks::Add(b.events_marked);
         const u64 before = ring->Recorded();
         ring->RecordMarker([books = &b, e = std::move(event)](Scheduler&) { books->Run(e); });
@@ -2095,7 +2134,7 @@ bool NativeRenderer::S9Here() {
         return false;
     }
     CommandRing* const ring = s.cmd.Ring();
-    return ring && (ring == a_ring.get() || ring == b_ring.get());
+    return IsOwnRing(ring);
 }
 
 void NativeRenderer::S9Slot(Stream& s, std::unique_ptr<MapTakeNote> note,
@@ -2155,7 +2194,7 @@ void NativeRenderer::ValNote(u8 kind, VAddr address, u64 size, const void* answe
     }
     Stream& s = t_ctx->stream;
     CommandRing* const ring = s.list && &Ctx().stream == &s ? s.cmd.Ring() : nullptr;
-    if (!ring || (ring != a_ring.get() && ring != b_ring.get())) {
+    if (!IsOwnRing(ring)) {
         MapBooks::Add(b.val_no_ring);
         return;
     }
@@ -2379,7 +2418,7 @@ void NativeRenderer::S10Emit() {
     t_s10_pending.clear();
     Stream* const s = t_ctx ? &t_ctx->stream : nullptr;
     CommandRing* const ring = s && s->list ? s->cmd.Ring() : nullptr;
-    const bool in_ring = ring && (ring == a_ring.get() || ring == b_ring.get()); // as MapEmit decides
+    const bool in_ring = IsOwnRing(ring); // as MapEmit decides
     for (auto& in : pending) {
         in->in_ring = in_ring; // (read by the sequencer only, after the marker is published)
         auto e = std::make_shared<MapEvent>();
@@ -3279,7 +3318,7 @@ void NativeRenderer::V1Emit() {
     t_v1_pending.clear();
     Stream* const s = t_ctx ? &t_ctx->stream : nullptr;
     CommandRing* const ring = s && s->list ? s->cmd.Ring() : nullptr;
-    const bool in_ring = ring && (ring == a_ring.get() || ring == b_ring.get()); // as MapEmit decides
+    const bool in_ring = IsOwnRing(ring); // as MapEmit decides
     MapBooks::Add(Map().v1_emitted[in_ring ? 0 : 1], pending.size());
     for (auto& in : pending) {
         in->in_ring = in_ring; // (read by the sequencer only, after the marker is published)
@@ -3906,10 +3945,17 @@ void NativeRenderer::ReportMap() {
         return fmt::format("{}/{}", sum(0, MapRegions, MapBooksAll, 0, 2, rep, rep + 1),
                            sum(1, MapRegions, MapBooksAll, 0, 2, rep, rep + 1));
     };
+    // FEAT-SGT-079 (free52): by owner, every owner the books keep ("a/b" at two, "a/b/c" at three).
+    std::string jobs_by_owner, reads_by_owner;
+    const u32 book_owners = std::min<u32>(MapPipe::OwnerCount(), MapOwnersMax);
+    for (u32 o = 0; o < std::max(book_owners, 2u); ++o) {
+        jobs_by_owner += fmt::format("{}{}", o ? "/" : "", B::Take(b.jobs_checked[o]));
+        reads_by_owner += fmt::format("{}{}", o ? "/" : "", B::Take(b.reads_checked[o]));
+    }
     LOG_WARNING(Render_Vulkan,
                 "FEAT-SGT-079 map in 10 s: ahead and the sequencer's shadow: jobs that could start "
-                "ahead and read the map {}/{} (first/second owner), {} with no run-start sample; "
-                "reads checked {}/{}, clipped at {} pages {}; reads meeting an entry last written by "
+                "ahead and read the map {} (first/second owner), {} with no run-start sample; "
+                "reads checked {}, clipped at {} pages {}; reads meeting an entry last written by "
                 "another owner's lower job after the reader's anchor / and not recorded at the "
                 "run's start (events (distinct entries)): {}; by use: value {}, shape {}, books {}; "
                 "repair for value and shape reads: none needed {}, a copy between lists {}, not "
@@ -3924,8 +3970,8 @@ void NativeRenderer::ReportMap() {
                 "past the lowest job's next step {}, with no job while a higher job ran (may be filed "
                 "before that job's take though written after it) {} (both must be 0 for job order to "
                 "be exact); sequencer time {} us",
-                B::Take(b.jobs_checked[0]), B::Take(b.jobs_checked[1]), B::Take(b.jobs_unsampled),
-                B::Take(b.reads_checked[0]), B::Take(b.reads_checked[1]), MapReadCap,
+                jobs_by_owner, B::Take(b.jobs_unsampled),
+                reads_by_owner, MapReadCap,
                 B::Take(b.reads_clipped), by_book, both(0, 1, 0, 4), both(1, 2, 0, 4),
                 both(2, 3, 0, 4), both(0, 2, 0, 1), both(0, 2, 1, 2), both(0, 2, 2, 3), both_s(0),
                 both_s(1), both_s(2), by_writes, distinct_over, B::Take(b.events_marked),

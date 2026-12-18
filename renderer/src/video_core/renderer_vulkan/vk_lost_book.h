@@ -6,9 +6,16 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <chrono>
 #include <cstdlib>
+#include <initializer_list>
 #include <memory>
+#include <mutex>
+#include <sstream>
 #include <string>
+#include <thread>
+#include <unordered_map>
+#include <utility>
 #include <vector>
 #include <fmt/format.h>
 #include "common/logging/log.h"
@@ -53,6 +60,8 @@ enum Count : u32 {
     NullOther,
     Requests,        ///< downstream requests run by the sequencer
     RequestWaits,    ///< of them after a 50 ms mark wait
+    IndirectDraws,   ///< FEAT-SGT-079 (free54, stall book): indirect draws and dispatches recorded (record time)
+    LargeCmds,       ///< free54: draws or dispatches over the large bound (SizeWatch)
     CountN,
 };
 inline constexpr const char* kCount[CountN] = {
@@ -60,7 +69,7 @@ inline constexpr const char* kCount[CountN] = {
     "by mark", "clears set", "clears set with no ring", "pass begins clear", "pass begins load",
     "pages unmapped", "re-binds", "null uniform buffer", "null storage buffer", "null sampled image",
     "null storage image", "null uniform texel", "null storage texel", "null other", "requests",
-    "request mark waits"};
+    "request mark waits", "indirect draws and dispatches", "large draws or dispatches"};
 
 struct ListNote {
     u64 first = 0, last = 0, key = 0;
@@ -76,7 +85,112 @@ struct Submit {
     /// FEAT-SGT-079 (free35, SHADGT_STALL_BOOK=1): the semaphores it waits on and signals, with their values.
     u32 waits = 0, signals = 0;
     std::array<u64, 4> wait_sem{}, wait_val{}, signal_sem{}, signal_val{};
+    /// FEAT-SGT-079 (free53): written after vkQueueSubmit returned (NoteQueued): 0 not (yet) returned, 1 returned.
+    /// With the result and the submitting thread, it tells "never queued" from "queued, never finished".
+    std::atomic<u32> queued{0};
+    std::atomic<s32> result{0};
+    std::atomic<u32> thread{0};
+    std::atomic<u64> call_ns{0}; ///< time inside the submit call (lock wait and the call)
+    std::atomic<u64> qseq{0};    ///< free55: its place in queue order (queue_seq), with the other queue operations
+    Submit() = default;
+    Submit(const Submit& o) { *this = o; }
+    Submit& operator=(const Submit& o) {
+        serial = o.serial, tick = o.tick, gpu_done = o.gpu_done, job_lo = o.job_lo, job_hi = o.job_hi;
+        owners = o.owners, level = o.level, split = o.split, notes = o.notes, switched = o.switched;
+        compiled_from = o.compiled_from, compiled_to = o.compiled_to, n = o.n, list = o.list;
+        waits = o.waits, signals = o.signals, wait_sem = o.wait_sem, wait_val = o.wait_val;
+        signal_sem = o.signal_sem, signal_val = o.signal_val;
+        queued.store(o.queued.load(std::memory_order_relaxed), std::memory_order_relaxed);
+        result.store(o.result.load(std::memory_order_relaxed), std::memory_order_relaxed);
+        thread.store(o.thread.load(std::memory_order_relaxed), std::memory_order_relaxed);
+        call_ns.store(o.call_ns.load(std::memory_order_relaxed), std::memory_order_relaxed);
+        qseq.store(o.qseq.load(std::memory_order_relaxed), std::memory_order_relaxed);
+        return *this;
+    }
 };
+/// FEAT-SGT-079 (free53): the thread holding the scheduler's submit_mutex now (0: none) and since when (ns).
+inline std::atomic<u32> submit_holder{0};
+inline std::atomic<u64> submit_holder_since_ns{0};
+/// FEAT-SGT-079 (free55): every queue operation's place in queue order (scheduler submits at NoteQueued, the others
+/// at NoteQueueOp), and the last scheduler submit queued (its book serial).
+inline std::atomic<u64> queue_seq{0};
+inline std::atomic<u64> last_queued_serial{0};
+/// free55: a queue operation outside the scheduler's submits (SHADGT_STALL_BOOK): sparse binds and unbinds, the
+/// overlay's submit, presents. Written by the calling thread; read by the stall dump.
+enum QueueOpKind : u32 { OpArenaBind = 1, OpArenaUnbind, OpDmabufBind, OpOverlaySubmit, OpPresent, OpKinds };
+inline constexpr std::array<const char*, OpKinds> kQueueOpNames{
+    "?", "sparse bind (arena, at a scheduler submit)", "sparse UNBIND (arena release, waits its fence)",
+    "sparse bind (dmabuf import, waits its fence)", "overlay submit (then a queue idle wait under submit_mutex)",
+    "present"};
+struct QueueOp {
+    std::atomic<u64> id{0}; ///< 0: free or being written; else its number (published last)
+    u64 seq = 0, after = 0, ns = 0, binds = 0, queue = 0, fence = 0;
+    u32 kind = 0, thread = 0, waits = 0, signals = 0;
+    s32 result = 0;
+    std::array<u64, 2> wait_sem{}, wait_val{}, signal_sem{}, signal_val{};
+    std::atomic<u32> fence_state{0}; ///< 0 no fence wait, 1 waiting, 2 returned
+    std::atomic<s32> fence_result{0};
+    std::atomic<u64> fence_wait_ns{0};
+};
+/// Sparse binds and unbinds in [0, 32), the last 8 presents and overlay submits in [32, 40) (so presents, 60 or more a
+/// second, never push a sparse operation out of the book); numbers are kept apart by the top bit.
+inline std::array<QueueOp, 40> queue_ops{};
+inline std::atomic<u64> queue_ops_n{0}, queue_ops_other_n{0};
+inline constexpr u64 kOtherOps = u64{1} << 63;
+inline QueueOp& QueueOpSlot(u64 number) noexcept {
+    return (number & kOtherOps) ? queue_ops[32 + (number & ~kOtherOps) % 8] : queue_ops[number % 32];
+}
+inline std::atomic<bool> queue_ops_on{false}; ///< set at start with the stall book
+inline u32 ThreadNo() noexcept {
+    static thread_local const u32 id = [] {
+        std::ostringstream os;
+        os << std::this_thread::get_id();
+        return u32(std::strtoul(os.str().c_str(), nullptr, 10));
+    }();
+    return id;
+}
+inline u64 NowNsBook() noexcept {
+    return u64(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                   std::chrono::steady_clock::now().time_since_epoch()).count());
+}
+/// free55: after the call that queued it (under submit_mutex where the caller holds it). Returns the op's number for
+/// FenceWait/FenceDone (0: the book is off). Binary semaphores are given with value 0.
+inline u64 NoteQueueOp(QueueOpKind kind, u64 queue, s32 result, u64 binds, u64 fence,
+                       std::initializer_list<std::pair<u64, u64>> waits,
+                       std::initializer_list<std::pair<u64, u64>> signals) noexcept {
+    if (!queue_ops_on.load(std::memory_order_relaxed)) return 0;
+    const bool sparse = kind == OpArenaBind || kind == OpArenaUnbind || kind == OpDmabufBind;
+    const u64 number = sparse ? queue_ops_n.fetch_add(1, std::memory_order_relaxed) + 1
+                              : (queue_ops_other_n.fetch_add(1, std::memory_order_relaxed) + 1) | kOtherOps;
+    QueueOp& op = QueueOpSlot(number);
+    op.id.store(0, std::memory_order_relaxed);
+    op.seq = queue_seq.fetch_add(1, std::memory_order_acq_rel) + 1;
+    op.after = last_queued_serial.load(std::memory_order_acquire);
+    op.ns = NowNsBook(), op.binds = binds, op.queue = queue, op.fence = fence;
+    op.kind = kind, op.thread = ThreadNo(), op.result = result;
+    op.waits = 0, op.signals = 0;
+    for (const auto& [sem, val] : waits) {
+        if (op.waits < 2) op.wait_sem[op.waits] = sem, op.wait_val[op.waits++] = val;
+    }
+    for (const auto& [sem, val] : signals) {
+        if (op.signals < 2) op.signal_sem[op.signals] = sem, op.signal_val[op.signals++] = val;
+    }
+    op.fence_state.store(0, std::memory_order_relaxed);
+    op.fence_result.store(0, std::memory_order_relaxed);
+    op.fence_wait_ns.store(0, std::memory_order_relaxed);
+    op.id.store(number, std::memory_order_release);
+    return number;
+}
+inline void QueueOpFence(u64 number, bool returned, s32 result = 0) noexcept {
+    if (number == 0) return;
+    QueueOp& op = QueueOpSlot(number);
+    if (op.id.load(std::memory_order_acquire) != number) return;
+    if (returned) {
+        op.fence_result.store(result, std::memory_order_relaxed);
+        op.fence_wait_ns.store(NowNsBook() - op.ns, std::memory_order_relaxed);
+    }
+    op.fence_state.store(returned ? 2 : 1, std::memory_order_release);
+}
 inline constexpr u32 Ring = 64; ///< FEAT-SGT-079 (free35): 64 kept (the stall book's reach); Dump prints DumpShown
 inline constexpr u32 DumpShown = 16;
 
@@ -86,6 +200,10 @@ inline std::array<std::atomic<u64>, CountN> pending{}; ///< added by any thread,
 inline Submit current{};
 inline std::array<Submit, Ring> ring{};
 inline std::atomic<u64> sealed{0};
+/// FEAT-SGT-079 (free56): each sealed submit's tick (by serial, 4096 kept) and the GPU tick known done at the last seal
+/// (the stuck-command locator's slot reuse).
+inline std::array<std::atomic<u64>, 4096> seal_serial{}, seal_tick{};
+inline std::atomic<u64> seal_gpu_done{0};
 inline u32 last_level = 0; ///< FEAT-SGT-079 (free18): the last non-zero level sealed
 
 // FEAT-SGT-079 (free18): pipelines compiled (any thread), the last 64 kept; a submit keeps the range
@@ -157,8 +275,8 @@ inline void NoteList(u32 owner, u32 how, u32 tags, u64 first, u64 last, u64 key)
 }
 
 /// At each queue submit, before it is made: the summary of what it carries.
-inline void Seal(u64 tick, u64 gpu_done, u32 level, bool split) noexcept {
-    if (!on.load(std::memory_order_relaxed)) return;
+inline u64 Seal(u64 tick, u64 gpu_done, u32 level, bool split) noexcept {
+    if (!on.load(std::memory_order_relaxed)) return 0;
     Submit& s = current;
     for (u32 i = 0; i < CountN; ++i) s.n[i] = pending[i].exchange(0, std::memory_order_relaxed);
     s.tick = tick;
@@ -173,8 +291,25 @@ inline void Seal(u64 tick, u64 gpu_done, u32 level, bool split) noexcept {
     s.compiled_to = compiled_n.load(std::memory_order_acquire);
     s.serial = at + 1;
     ring[at % Ring] = s;
+    seal_tick[(at + 1) % seal_serial.size()].store(tick, std::memory_order_relaxed); // free56
+    seal_serial[(at + 1) % seal_serial.size()].store(at + 1, std::memory_order_release);
+    if (gpu_done > seal_gpu_done.load(std::memory_order_relaxed)) seal_gpu_done.store(gpu_done, std::memory_order_relaxed);
     sealed.store(at + 1, std::memory_order_release);
     current = {};
+    return at + 1;
+}
+
+/// FEAT-SGT-079 (free53): after vkQueueSubmit returned for sealed submit `serial` (Seal's number; 0: none).
+inline void NoteQueued(u64 serial, s32 result, u32 thread, u64 call_ns) noexcept {
+    if (serial == 0) return;
+    Submit& s = ring[(serial - 1) % Ring];
+    if (s.serial != serial) return;
+    s.result.store(result, std::memory_order_relaxed);
+    s.thread.store(thread, std::memory_order_relaxed);
+    s.call_ns.store(call_ns, std::memory_order_relaxed);
+    s.qseq.store(queue_seq.fetch_add(1, std::memory_order_acq_rel) + 1, std::memory_order_relaxed); // free55
+    last_queued_serial.store(serial, std::memory_order_release);
+    s.queued.store(1, std::memory_order_release);
 }
 
 // FEAT-SGT-079 (free35, SHADGT_STALL_BOOK=1, opt-in, off by default): for a stall (the watchdog's 10 s with the device
@@ -353,6 +488,74 @@ inline std::atomic<u32 (*)()> owner_of{nullptr};
 inline bool CommandsOn() noexcept {
     return records.load(std::memory_order_relaxed); // FEAT-SGT-079 (free35): checkpoints or the stall book
 }
+
+// FEAT-SGT-079 (free54, SHADGT_STALL_BOOK=1 or 2): the size of each draw and dispatch at record time, for a stall whose
+// batch waits on nothing and never ends. Large ones (a draw of 4M vertices x instances or more, a dispatch of 1M
+// groups or more or any side over 65535) go to a ring with their job, owner and the thread's last bound pipeline,
+// printed by the stall dump for the unfinished submits' jobs; past the sane bound (256M vertices x instances; a
+// dispatch beyond the device's per-axis limit or of 2^30 groups, free55) they are logged at once (the first 16).
+// Off: one relaxed load per draw.
+inline std::atomic<bool> size_watch{false};
+inline thread_local u64 t_bound_pipeline = 0; ///< the thread's last bindPipeline handle (size watch on only)
+struct LargeCmd {
+    std::atomic<u64> id{0};
+    u64 job = 0, size = 0, pipeline = 0;
+    u32 kind = 0, owner = 0;
+    std::array<u64, 3> a{};
+};
+inline std::array<LargeCmd, 256> large_cmds{};
+inline std::atomic<u64> large_n{0};
+inline constexpr u64 kLargeDraw = u64{1} << 22, kSaneDraw = u64{1} << 28;
+inline constexpr u64 kLargeGroups = u64{1} << 20; ///< free55: the dispatch's sane bound is WatchDispatch's
+inline void NoteLargeCmd(u32 kind, u64 size, bool insane, const std::array<u64, 3>& a) noexcept {
+    const auto job_fn = job_of.load(std::memory_order_relaxed);
+    const auto owner_fn = owner_of.load(std::memory_order_relaxed);
+    const u64 job = job_fn ? job_fn() : 0;
+    const u32 owner = owner_fn ? owner_fn() : 0;
+    const u64 id = large_n.fetch_add(1, std::memory_order_relaxed) + 1;
+    LargeCmd& c = large_cmds[id % large_cmds.size()];
+    c.id.store(0, std::memory_order_relaxed);
+    c.job = job, c.size = size, c.pipeline = t_bound_pipeline, c.kind = kind, c.owner = owner, c.a = a;
+    c.id.store(id, std::memory_order_release);
+    Add(LargeCmds);
+    if (!insane) return;
+    static std::atomic<u32> logged{0};
+    if (logged.fetch_add(1, std::memory_order_relaxed) < 16) {
+        LOG_ERROR(Render_Vulkan,
+                  "FEAT-SGT-079 free54: a {} past the sane bound at record: {} {} x {} x {} (size {}), job {}, owner {}, "
+                  "pipeline {:#x}",
+                  kind == 0 ? "draw" : "dispatch", kind == 0 ? "count x instances" : "groups", a[0], a[1], a[2], size,
+                  job, owner, t_bound_pipeline);
+    }
+}
+inline void WatchDraw(u32 kind, u64 count, u64 instances) noexcept {
+    if (!size_watch.load(std::memory_order_relaxed)) [[likely]] return;
+    const u64 size = count * std::max<u64>(instances, 1);
+    const bool insane = size >= kSaneDraw;
+    if (size >= kLargeDraw) NoteLargeCmd(kind, size, insane, {count, instances, 0});
+}
+/// FEAT-SGT-079 (free55): the device's maxComputeWorkGroupCount per axis (set at start; until then no axis limit).
+/// free54 took 65535 for every side and skipped the game's 1D dispatches (x up to 139264); this device's limit is
+/// printed at start with the stall book or the guard.
+inline std::array<std::atomic<u64>, 3> max_groups{0xffffffffu, 0xffffffffu, 0xffffffffu}; ///< unknown: never past
+/// free55: a dispatch is past the sane bound only beyond the device's limit on an axis (undefined behaviour in Vulkan)
+/// or with 2^30 groups or more in all; the large-command ring keeps 1M groups or more, as before.
+inline constexpr u64 kSaneGroupsTotal = u64{1} << 30;
+inline void WatchDispatch(u32 kind, u64 x, u64 y, u64 z) noexcept {
+    if (!size_watch.load(std::memory_order_relaxed)) [[likely]] return;
+    const u64 groups = x * y * z;
+    const bool over_limit = x > max_groups[0].load(std::memory_order_relaxed) ||
+                            y > max_groups[1].load(std::memory_order_relaxed) ||
+                            z > max_groups[2].load(std::memory_order_relaxed);
+    const bool insane = over_limit || groups >= kSaneGroupsTotal;
+    if (groups >= kLargeGroups || insane) NoteLargeCmd(kind, groups, insane, {x, y, z});
+}
+inline void WatchIndirect() noexcept {
+    if (size_watch.load(std::memory_order_relaxed)) [[unlikely]] Add(IndirectDraws);
+}
+inline void WatchPipeline(u64 pipeline) noexcept {
+    if (size_watch.load(std::memory_order_relaxed)) [[unlikely]] t_bound_pipeline = pipeline;
+}
 /// At a draw or dispatch, before it is recorded: its pipeline, programs and guest indices.
 inline void NotePipe(u64 pipe, u64 stage0, u64 stage1, u64 index_guest = 0, u64 index_bytes = 0) noexcept {
     if (!CommandsOn()) return;
@@ -471,6 +674,211 @@ inline std::string HandleState(u64 value, int kind) {
                        info.site ? info.site : "a site with no label", info.thread, info.job, info.taken, unlink);
 }
 
+/// FEAT-SGT-079 (free56): the device the stall book reads semaphores and queries with (set at start with the book).
+inline VkDevice book_device = VK_NULL_HANDLE;
+
+// FEAT-SGT-079 (free56, SHADGT_STALL_BOOK=1 with SHADGT_STALL_LOCATOR=N, opt-in, off by default): the stuck-command
+// locator. A timestamp (bottom of pipe: written once every command before it has finished) before every Nth command
+// replayed into the session's list or a recorder's list (SetCommandCheckpoint, so the full book only), and before and
+// after each list the sequencer runs in the primary. At give-up the stamps of the unfinished submits are read without
+// waiting: the last one available and the first one not bracket where the GPU stopped. Upload-buffer commands and
+// commands recorded directly (no ring) get none: their place in the GPU's order is not known here. Off: one relaxed
+// load per command record (records exist only with the full book or the checkpoints).
+inline u32 LocatorEvery() {
+    static const u32 every = [] {
+        const char* env = std::getenv("SHADGT_STALL_LOCATOR");
+        if (!env || !*env) return 0u;
+        return u32(std::strtoul(env, nullptr, 10));
+    }();
+    return every;
+}
+inline std::atomic<bool> locator_on{false};
+inline std::atomic<bool> locator_frozen{false}; ///< set by the dump: no more resets or stamps
+inline VkQueryPool loc_pool = VK_NULL_HANDLE;
+inline constexpr u64 LocSlots = u64{1} << 16;
+enum LocKind : u32 { LocCommand, LocListStart, LocListEnd };
+struct LocSlot {
+    std::atomic<u64> id{0};
+    u64 cmd = 0;    ///< the command record (cmd_slots) the stamp precedes, or the first record after it
+    u64 submit = 0; ///< the lost book's number of the submit it went into
+    u64 order = 0;  ///< its place in the submit's GPU order: list << 40 | phase << 32 | n
+    u64 first = 0, last = 0;
+    u64 cb = 0;     ///< the command buffer it was written into (stamps are in GPU order within one, by id)
+    u32 owner = 0;  ///< owner + 1 (0: no list the sequencer picked)
+    u32 list_no = 0, cmd_n = 0, kind = 0;
+};
+inline std::unique_ptr<LocSlot[]> loc_slots;
+inline std::atomic<u64> loc_next{0};
+inline std::atomic<u64> loc_skipped{0}; ///< stamps not made: the slot's last stamp's submit not known done
+/// free56: a slot's query is reset by the host only once the submit of its last stamp is known done (or 4096 old).
+inline bool SubmitKnownDone(u64 serial) noexcept {
+    const auto at = serial % seal_serial.size();
+    if (seal_serial[at].load(std::memory_order_acquire) != serial) return serial + seal_serial.size() <= sealed.load();
+    return seal_tick[at].load(std::memory_order_relaxed) <= seal_gpu_done.load(std::memory_order_relaxed);
+}
+inline thread_local u64 t_loc_list_key = 0;    ///< the sequencer's: the list (or primary stretch) being counted
+inline thread_local u32 t_loc_n = 0;           ///< its commands so far
+inline thread_local u64 t_loc_list_first_cmd = 0; ///< the first record number of the list being replayed
+inline void LocatorStart(VkDevice device) {
+    if (!StallBookFull() || LocatorEvery() == 0 || !device || loc_pool) return;
+    const auto create = VULKAN_HPP_DEFAULT_DISPATCHER.vkCreateQueryPool;
+    const auto reset = VULKAN_HPP_DEFAULT_DISPATCHER.vkResetQueryPool;
+    if (!create || !reset || !VULKAN_HPP_DEFAULT_DISPATCHER.vkCmdWriteTimestamp ||
+        !VULKAN_HPP_DEFAULT_DISPATCHER.vkGetQueryPoolResults) {
+        LOG_ERROR(Render_Vulkan, "FEAT-SGT-079 free56: SHADGT_STALL_LOCATOR asked, but the query functions are not loaded");
+        return;
+    }
+    VkQueryPoolCreateInfo info{};
+    info.sType = VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO;
+    info.queryType = VK_QUERY_TYPE_TIMESTAMP;
+    info.queryCount = u32(LocSlots);
+    VkQueryPool pool = VK_NULL_HANDLE;
+    if (create(device, &info, nullptr, &pool) != VK_SUCCESS) {
+        LOG_ERROR(Render_Vulkan, "FEAT-SGT-079 free56: SHADGT_STALL_LOCATOR: the query pool could not be made");
+        return;
+    }
+    reset(device, pool, 0, u32(LocSlots));
+    loc_slots = std::make_unique<LocSlot[]>(LocSlots);
+    loc_pool = pool;
+    locator_on.store(true, std::memory_order_release);
+    LOG_WARNING(Render_Vulkan, "FEAT-SGT-079 free56 (SHADGT_STALL_LOCATOR={}): a timestamp before every {} commands "
+                               "replayed into a list and around each list the sequencer runs; read at a stall",
+                LocatorEvery(), LocatorEvery());
+}
+inline void LocStamp(VkCommandBuffer cmd, u32 kind, u64 cmd_id, u32 owner1, u64 first, u64 last, u32 list_no,
+                     u32 phase, u32 n) noexcept {
+    if (!cmd || locator_frozen.load(std::memory_order_relaxed)) return;
+    const u64 submit = sealed.load(std::memory_order_relaxed) + 1;
+    const u64 id = loc_next.fetch_add(1, std::memory_order_relaxed) + 1;
+    LocSlot& s = loc_slots[id % LocSlots];
+    // The slot's query is reset by the host: only once the submit of its last stamp is known done.
+    if (s.id.load(std::memory_order_acquire) != 0 && (s.submit >= submit || !SubmitKnownDone(s.submit))) {
+        loc_skipped.fetch_add(1, std::memory_order_relaxed);
+        return;
+    }
+    const u32 query = u32(id % LocSlots);
+    s.id.store(0, std::memory_order_relaxed);
+    VULKAN_HPP_DEFAULT_DISPATCHER.vkResetQueryPool(book_device, loc_pool, query, 1);
+    s.cmd = cmd_id, s.submit = submit, s.first = first, s.last = last, s.owner = owner1, s.cb = u64(uintptr_t(cmd));
+    s.list_no = list_no, s.cmd_n = n, s.kind = kind;
+    s.order = u64(list_no) << 40 | u64(phase) << 32 | n;
+    s.id.store(id, std::memory_order_release);
+    VULKAN_HPP_DEFAULT_DISPATCHER.vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, loc_pool, query);
+}
+/// The sequencer, before it replays a list's chunk (ReplayChunk): where the list's records start.
+inline void LocBeforeList() noexcept {
+    if (locator_on.load(std::memory_order_relaxed)) t_loc_list_first_cmd = marker_next.load(std::memory_order_relaxed) + 1;
+}
+/// The sequencer, in the primary, right before (start) and after (end) it runs a list.
+inline void LocList(vk::CommandBuffer primary, bool start, u32 owner, u64 first, u64 last) noexcept {
+    if (!locator_on.load(std::memory_order_relaxed)) [[likely]] return;
+    const u32 list_no = on.load(std::memory_order_relaxed) ? current.notes : 0;
+    LocStamp(static_cast<VkCommandBuffer>(primary), start ? LocListStart : LocListEnd,
+             start ? t_loc_list_first_cmd : marker_next.load(std::memory_order_relaxed) + 1, owner + 1, first, last,
+             list_no, start ? 1 : 3, 0);
+}
+
+// FEAT-SGT-079 (free56, SHADGT_STALL_BOOK=1 or 2): each list's life, checked where it is begun, ended and run.
+// A list (a secondary command buffer) counts a generation at each begin. Faults, counted and the first 16 logged:
+// begun again while the submit that last ran it is not done (or not even sealed), run twice in one generation, run
+// before its end, run without a begin seen, and (full book: the pass begin and end records) a pass begun inside a
+// pass, ended outside one, a list ended or run with its pass open, a list run inside the primary's pass. The pass
+// begins and ends of raw command buffers outside CmdBuf (the RHI's parallel pass recording) are not seen. Off: one
+// relaxed load where a list is begun, ended and run.
+inline std::atomic<bool> list_checks{false};
+struct ListLife {
+    u64 gen = 0, ended = 0, ran = 0, ran_submit = 0;
+    s32 depth = 0;
+};
+inline std::mutex life_mutex;
+inline std::unordered_map<u64, ListLife> life;
+enum LifeFaultKind : u32 {
+    FaultResetPending, FaultResetUnsealed, FaultRunTwice, FaultRunUnended, FaultRunUntracked, FaultBeginInPass,
+    FaultEndNoPass, FaultEndInPass, FaultRunListOpen, FaultRunInPass, LifeFaults
+};
+inline constexpr std::array<const char*, LifeFaults> kLifeFault{
+    "BEGUN AGAIN WHILE ITS LAST SUBMIT IS NOT DONE", "BEGUN AGAIN BEFORE ITS LAST SUBMIT WAS SEALED",
+    "RUN TWICE IN ONE GENERATION", "RUN BEFORE ITS END", "run with no begin seen (not an RHI list)",
+    "PASS BEGUN INSIDE A PASS", "PASS ENDED WITH NONE OPEN", "LIST ENDED WITH ITS PASS OPEN",
+    "LIST RUN WITH ITS PASS OPEN", "LIST RUN INSIDE THE PRIMARY'S PASS"};
+inline std::array<std::atomic<u64>, LifeFaults> life_faults{};
+inline std::atomic<u64> life_begins{0}, life_runs{0};
+inline u64 Handle64(VkCommandBuffer cmd) noexcept {
+    return reinterpret_cast<u64>(cmd);
+}
+inline void NoteLifeFault(u32 fault, u64 handle, u64 a = 0, u64 b = 0) noexcept {
+    life_faults[fault].fetch_add(1, std::memory_order_relaxed);
+    static std::atomic<u32> logged{0};
+    if (fault != FaultRunUntracked && logged.fetch_add(1, std::memory_order_relaxed) < 16) {
+        LOG_ERROR(Render_Vulkan, "FEAT-SGT-079 free56 list life: {} (command buffer {:#x}; {} {}; submit being made #{})",
+                  kLifeFault[fault], handle, a, b, sealed.load(std::memory_order_relaxed) + 1);
+    }
+}
+/// Where a secondary list is begun (the RHI's BeginHere; for a ring list, where the ring is replayed).
+inline void ListBegun(VkCommandBuffer cmd) noexcept {
+    if (!list_checks.load(std::memory_order_relaxed)) [[likely]] return;
+    const u64 h = Handle64(cmd);
+    std::scoped_lock lock{life_mutex};
+    ListLife& l = life[h];
+    life_begins.fetch_add(1, std::memory_order_relaxed);
+    if (l.ran_submit != 0 && l.ran == l.gen) {
+        const u64 sealed_now = sealed.load(std::memory_order_acquire);
+        if (l.ran_submit > sealed_now) {
+            NoteLifeFault(FaultResetUnsealed, h, l.ran_submit, sealed_now);
+        } else if (const Submit& s = ring[(l.ran_submit - 1) % Ring];
+                   s.serial == l.ran_submit && s.signals != 0 && book_device) {
+            const auto get = VULKAN_HPP_DEFAULT_DISPATCHER.vkGetSemaphoreCounterValue;
+            u64 value = 0;
+            if (get && get(book_device, reinterpret_cast<VkSemaphore>(uintptr_t(s.signal_sem[0])), &value) == VK_SUCCESS &&
+                value < s.signal_val[0]) {
+                NoteLifeFault(FaultResetPending, h, l.ran_submit, s.signal_val[0] - value);
+            }
+        }
+    }
+    ++l.gen;
+    l.depth = 0;
+}
+/// Where a list's end is replayed (CmdBuf::end).
+inline void ListEnded(VkCommandBuffer cmd) noexcept {
+    const u64 h = Handle64(cmd);
+    std::scoped_lock lock{life_mutex};
+    ListLife& l = life[h];
+    if (l.depth != 0) NoteLifeFault(FaultEndInPass, h, l.gen, u64(l.depth));
+    l.ended = l.gen;
+}
+/// Where a list is run in another command buffer (executeCommands replayed).
+inline void ListRun(VkCommandBuffer list, VkCommandBuffer into) noexcept {
+    const u64 h = Handle64(list);
+    std::scoped_lock lock{life_mutex};
+    life_runs.fetch_add(1, std::memory_order_relaxed);
+    ListLife& l = life[h];
+    if (l.gen == 0) {
+        NoteLifeFault(FaultRunUntracked, h);
+    } else {
+        if (l.ended != l.gen) NoteLifeFault(FaultRunUnended, h, l.gen, l.ended);
+        if (l.ran == l.gen) NoteLifeFault(FaultRunTwice, h, l.gen, l.ran_submit);
+        if (l.depth != 0) NoteLifeFault(FaultRunListOpen, h, l.gen, u64(l.depth));
+    }
+    if (const auto it = life.find(Handle64(into)); it != life.end() && it->second.depth != 0) {
+        NoteLifeFault(FaultRunInPass, Handle64(into), h, u64(it->second.depth));
+    }
+    l.ran = l.gen;
+    l.ran_submit = sealed.load(std::memory_order_relaxed) + 1;
+}
+/// A pass begin or end replayed (from the command records: the full book only).
+inline void LifePass(VkCommandBuffer cmd, bool begin) noexcept {
+    const u64 h = Handle64(cmd);
+    std::scoped_lock lock{life_mutex};
+    ListLife& l = life[h];
+    if (begin) {
+        if (l.depth != 0) NoteLifeFault(FaultBeginInPass, h, l.gen, u64(l.depth));
+        l.depth = 1;
+    } else {
+        if (l.depth == 0) NoteLifeFault(FaultEndNoPass, h, l.gen);
+        l.depth = 0;
+    }
+}
+
 /// Where the command is replayed, before it: its number, its record kept, the checkpoint set.
 inline void SetCommandCheckpoint(vk::CommandBuffer cmd, u64 serial) noexcept {
     const auto set = VULKAN_HPP_DEFAULT_DISPATCHER.vkCmdSetCheckpointNV;
@@ -492,6 +900,25 @@ inline void SetCommandCheckpoint(vk::CommandBuffer cmd, u64 serial) noexcept {
     s.submit = sealed.load(std::memory_order_relaxed) + 1; // FEAT-SGT-079 (free35): the sequencer's next seal
     s.id.store(id, std::memory_order_release);
     if (marks) set(static_cast<VkCommandBuffer>(cmd), reinterpret_cast<const void*>(uintptr_t(id)));
+    // FEAT-SGT-079 (free56): the list's pass depth, and the locator's stamp before every Nth command.
+    const VkCommandBuffer raw = static_cast<VkCommandBuffer>(cmd);
+    if (list_checks.load(std::memory_order_relaxed) && (s.note.kind == CkPassBegin || s.note.kind == CkPassEnd) &&
+        s.note.where != 4) {
+        LifePass(raw, s.note.kind == CkPassBegin);
+    }
+    if (locator_on.load(std::memory_order_relaxed) && (s.note.where == 0 || s.note.where == 2)) {
+        const bool in_list = s.note.where == 2 && t_list_owner != ~0u;
+        const u32 list_no = on.load(std::memory_order_relaxed) ? current.notes : 0;
+        // phase: 0 the primary's commands in a list's chunk (before its start stamp), 2 the list's, 4 the primary's
+        // after the last list
+        const u32 phase = in_list ? 2 : t_list_owner != ~0u ? 0 : 4;
+        const u64 key = u64(list_no) << 8 | phase;
+        if (key != t_loc_list_key) t_loc_list_key = key, t_loc_n = 0;
+        ++t_loc_n;
+        if ((t_loc_n - 1) % LocatorEvery() == 0) {
+            LocStamp(raw, LocCommand, id, s.list_owner, s.list_first, s.list_last, list_no, phase, t_loc_n);
+        }
+    }
 }
 inline std::string CommandText(u64 id, const CmdSlot& s) {
     const CmdNote& n = s.note;
@@ -795,11 +1222,128 @@ inline void StallDump(VkDevice device) {
             LOG_CRITICAL(Render_Vulkan, "FEAT-SGT-079 free35 stall book: the oldest kept submit is unfinished: older ones "
                                         "are off the book (the blocking one may be among them)");
         }
+        // free53: whether vkQueueSubmit returned for it, its result and thread (a failed submit queues nothing).
+        const bool queued = s.queued.load(std::memory_order_acquire) != 0;
+        const std::string call =
+            queued ? fmt::format("queued: call returned {} ({}) on thread {} after {} us", s.result.load(std::memory_order_relaxed),
+                                 s.result.load(std::memory_order_relaxed) == 0 ? "success" : "FAILED: nothing queued",
+                                 s.thread.load(std::memory_order_relaxed), s.call_ns.load(std::memory_order_relaxed) / 1000)
+                   : std::string{"queued: NO RETURN NOTED (the call not made or not returned)"};
         LOG_CRITICAL(Render_Vulkan, "FEAT-SGT-079 free35 stall book: submit #{} {} tick {} jobs {}-{} level {}, {}: waits [{}] "
-                                    "signals [{}]",
+                                    "signals [{}]; {}; free55: queue order {}",
                      s.serial, s.split ? "split" : "real", s.tick, s.job_lo, s.job_hi, s.level,
                      done ? "done" : s.signals == 0 ? "signals nothing (done unknown)" : "UNFINISHED",
-                     waits.empty() ? "none" : waits, signals.empty() ? "none" : signals);
+                     waits.empty() ? "none" : waits, signals.empty() ? "none" : signals, call,
+                     s.qseq.load(std::memory_order_relaxed));
+    }
+    // FEAT-SGT-079 (free55): the queue operations outside the scheduler's submits (sparse binds and unbinds, the
+    // overlay's submit, presents), the last 32, in queue order, each with the scheduler submit queued just before it.
+    {
+        std::vector<const QueueOp*> ops;
+        for (const QueueOp& op : queue_ops) {
+            if (op.id.load(std::memory_order_acquire) != 0) ops.push_back(&op);
+        }
+        std::ranges::sort(ops, [](const QueueOp* x, const QueueOp* y) { return x->seq < y->seq; });
+        const u64 first_kept = n > Ring ? n - Ring + 1 : 1;
+        LOG_CRITICAL(Render_Vulkan, "FEAT-SGT-079 free55 stall book: {} queue operations outside the scheduler's submits "
+                                    "kept{}",
+                     ops.size(), ops.empty() ? " (none since the start)" : ", in queue order:");
+        const u64 now_ns = NowNsBook();
+        for (const QueueOp* op : ops) {
+            std::string waits, signals;
+            for (u32 i = 0; i < op->waits; ++i) {
+                u64 now = 0;
+                const bool timeline = op->wait_val[i] != 0;
+                const bool read = timeline && now_of(op->wait_sem[i], now);
+                waits += fmt::format("{}{} {:#x} {}", waits.empty() ? "" : "; ", SemaphoreName(op->wait_sem[i]),
+                                     op->wait_sem[i],
+                                     !timeline ? std::string{"(binary: unread)"}
+                                     : !read   ? fmt::format("awaits {} now unread", op->wait_val[i])
+                                               : fmt::format("awaits {} now {} {}", op->wait_val[i], now,
+                                                             now >= op->wait_val[i] ? "(met)" : "(NOT MET)"));
+            }
+            for (u32 i = 0; i < op->signals; ++i) {
+                u64 now = 0;
+                const bool timeline = op->signal_val[i] != 0;
+                const bool read = timeline && now_of(op->signal_sem[i], now);
+                signals += fmt::format("{}{} {:#x} {}", signals.empty() ? "" : "; ", SemaphoreName(op->signal_sem[i]),
+                                       op->signal_sem[i],
+                                       !timeline ? std::string{"(binary)"}
+                                       : !read   ? fmt::format("to {} now unread", op->signal_val[i])
+                                                 : fmt::format("to {} now {} {}", op->signal_val[i], now,
+                                                               now >= op->signal_val[i] ? "(signalled)" : "(NOT SIGNALLED)"));
+            }
+            const u32 fence_state = op->fence_state.load(std::memory_order_acquire);
+            const std::string fence =
+                op->fence == 0 ? std::string{"no fence"}
+                : fence_state == 2
+                    ? fmt::format("fence wait returned {} after {} ms", op->fence_result.load(std::memory_order_relaxed),
+                                  op->fence_wait_ns.load(std::memory_order_relaxed) / 1000000)
+                : fence_state == 1 ? fmt::format("fence wait NOT RETURNED (its thread waits, {} ms so far)",
+                                                 now_ns > op->ns ? (now_ns - op->ns) / 1000000 : 0)
+                                   : std::string{"fence not waited yet"};
+            LOG_CRITICAL(Render_Vulkan,
+                         "FEAT-SGT-079 free55 stall book: queue order {}: {} ({} bind infos) on queue {:#x}, after "
+                         "submit #{}{}, {} ms ago, thread {}, call returned {} ({}): waits [{}] signals [{}]; {}",
+                         op->seq, kQueueOpNames[op->kind < OpKinds ? op->kind : 0], op->binds, op->queue, op->after,
+                         op->after != 0 && op->after < first_kept ? " (off the book)" : "",
+                         now_ns > op->ns ? (now_ns - op->ns) / 1000000 : 0, op->thread, op->result,
+                         op->result == 0 ? "success" : "FAILED: nothing queued", waits.empty() ? "none" : waits,
+                         signals.empty() ? "none" : signals, fence);
+        }
+    }
+    if (const u32 holder = submit_holder.load(std::memory_order_acquire); holder != 0) {
+        const u64 since = submit_holder_since_ns.load(std::memory_order_relaxed);
+        const u64 now_ns = u64(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                   std::chrono::steady_clock::now().time_since_epoch()).count());
+        LOG_CRITICAL(Render_Vulkan, "FEAT-SGT-079 free53 stall book: submit_mutex held by thread {} for {} ms", holder,
+                     now_ns > since ? (now_ns - since) / 1000000 : 0);
+    } else {
+        LOG_CRITICAL(Render_Vulkan, "FEAT-SGT-079 free53 stall book: submit_mutex free");
+    }
+    // FEAT-SGT-079 (free54): per unfinished submit (the oldest two), its counts of indirect and large commands and the
+    // large draws and dispatches (size watch) recorded for its jobs, largest first.
+    for (size_t k = 0; k < unfinished.size() && k < 2 && size_watch.load(std::memory_order_relaxed); ++k) {
+        const u64 serial = unfinished[k];
+        const Submit& s = ring[(serial - 1) % Ring];
+        if (s.serial != serial) continue;
+        struct Found {
+            u64 size, job, pipeline;
+            u32 kind, owner;
+            std::array<u64, 3> a;
+        };
+        std::vector<Found> found;
+        for (const LargeCmd& c : large_cmds) {
+            if (c.id.load(std::memory_order_acquire) == 0) continue;
+            if (c.job != 0 && c.job >= s.job_lo && c.job <= s.job_hi) {
+                found.push_back({c.size, c.job, c.pipeline, c.kind, c.owner, c.a});
+            }
+        }
+        std::ranges::sort(found, [](const Found& x, const Found& y) { return x.size > y.size; });
+        std::string text;
+        for (size_t i = 0; i < found.size() && i < 8; ++i) {
+            const Found& f = found[i];
+            text += fmt::format("{}[{} {} x {} x {} = {}, job {}, owner {}, pipeline {:#x}]", text.empty() ? "" : " ",
+                                f.kind == 0 ? "draw" : "dispatch", f.a[0], f.a[1], f.a[2], f.size, f.job, f.owner,
+                                f.pipeline);
+        }
+        LOG_CRITICAL(Render_Vulkan,
+                     "FEAT-SGT-079 free54 stall book: unfinished submit #{} jobs {}-{}: indirect draws and dispatches "
+                     "{} and large ones {} (counted at record, taken at the seal), large commands of its jobs kept "
+                     "{}: {}",
+                     serial, s.job_lo, s.job_hi, s.n[IndirectDraws], s.n[LargeCmds], found.size(),
+                     text.empty() ? std::string{"none (no draw of 4M vertices x instances, no dispatch of 1M groups)"}
+                                  : text);
+    }
+    if (list_checks.load(std::memory_order_relaxed)) { // FEAT-SGT-079 (free56): the list life checks
+        std::string faults;
+        for (u32 f = 0; f < LifeFaults; ++f) {
+            faults += fmt::format("{}{} {}", f ? "; " : "", kLifeFault[f], life_faults[f].load(std::memory_order_relaxed));
+        }
+        LOG_CRITICAL(Render_Vulkan, "FEAT-SGT-079 free56 stall book: list life since the start: {} begins, {} runs; {}{}",
+                     life_begins.load(std::memory_order_relaxed), life_runs.load(std::memory_order_relaxed), faults,
+                     records.load(std::memory_order_relaxed) ? ""
+                                                             : " (pass checks off: they need the full book, SHADGT_STALL_BOOK=1)");
     }
     if (!records.load(std::memory_order_relaxed) || !notes) return;
     for (size_t k = 0; k < unfinished.size() && k < 2; ++k) {
@@ -817,6 +1361,141 @@ inline void StallDump(VkDevice device) {
             LOG_CRITICAL(Render_Vulkan, "FEAT-SGT-079 free35   {}", CommandText(ids[i], cmd_slots[ids[i] % CmdSlots]));
         }
     }
+    // FEAT-SGT-079 (free56, SHADGT_STALL_LOCATOR): how far the GPU got in the oldest unfinished submits.
+    if (!locator_on.load(std::memory_order_acquire) || !loc_slots) return;
+    locator_frozen.store(true, std::memory_order_release);
+    const auto get_results = VULKAN_HPP_DEFAULT_DISPATCHER.vkGetQueryPoolResults;
+    const auto stamp_text = [](const LocSlot& s) {
+        static constexpr const char* kKind[3] = {"before command", "before running list", "after running list"};
+        return fmt::format("{} {} of list {} of the batch ({}), stamp order {:#x}", kKind[std::min<u32>(s.kind, 2)],
+                           s.cmd_n, s.list_no,
+                           s.owner == 0 ? std::string{"the primary, no list"}
+                                        : fmt::format("owner {}, jobs {}-{}", s.owner - 1, s.first, s.last),
+                           s.order);
+    };
+    // The first draw or dispatch replayed at or after record `from` into submit `serial` (its pipeline and programs).
+    const auto work_after = [](u64 from, u64 serial) {
+        u64 best = 0;
+        for (const CmdSlot& slot : cmd_slots) {
+            const u64 at = slot.id.load(std::memory_order_acquire);
+            if (at >= from && slot.submit == serial && slot.note.kind <= CkDispatchIndirect && (best == 0 || at < best)) {
+                best = at;
+            }
+        }
+        return best ? CommandText(best, cmd_slots[best % CmdSlots])
+                    : std::string{"none kept (off the 16384-record ring or none after it)"};
+    };
+    const auto available_now = [&](const LocSlot& s) {
+        u64 data[2]{};
+        const VkResult r = get_results ? get_results(device, loc_pool, u32(s.id.load() % LocSlots), 1, sizeof(data), data,
+                                                     sizeof(data), VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WITH_AVAILABILITY_BIT)
+                                       : VK_ERROR_UNKNOWN;
+        return (r == VK_SUCCESS || r == VK_NOT_READY) && data[1] != 0;
+    };
+    // A submit's stamps by the command buffer they were written into: within one buffer the stamp numbers are the
+    // GPU's order; across buffers only the list start and end stamps (in the primary) order them.
+    const auto read_submit = [&](u64 serial, bool unfinished_one) {
+        std::vector<const LocSlot*> stamps;
+        for (u64 i = 0; i < LocSlots; ++i) {
+            const LocSlot& s = loc_slots[i];
+            if (s.id.load(std::memory_order_acquire) != 0 && s.submit == serial) stamps.push_back(&s);
+        }
+        std::ranges::sort(stamps, [](const LocSlot* x, const LocSlot* y) {
+            return x->cb != y->cb ? x->cb < y->cb : x->id.load() < y->id.load();
+        });
+        u64 available = 0, buffers = 0, all = 0, none = 0, partly = 0, out_of_order = 0;
+        std::vector<std::pair<const LocSlot*, const LocSlot*>> brackets; // (last available, first not) per partly one
+        for (size_t i = 0; i < stamps.size();) {
+            size_t end = i;
+            while (end < stamps.size() && stamps[end]->cb == stamps[i]->cb) ++end;
+            ++buffers;
+            const LocSlot* last_done = nullptr;
+            const LocSlot* first_not = nullptr;
+            u64 here = 0;
+            for (size_t j = i; j < end; ++j) {
+                if (available_now(*stamps[j])) {
+                    ++here;
+                    if (first_not) ++out_of_order;
+                    last_done = stamps[j];
+                } else if (!first_not) {
+                    first_not = stamps[j];
+                }
+            }
+            available += here;
+            if (here == end - i) ++all;
+            else if (here == 0) ++none;
+            else ++partly, brackets.push_back({last_done, first_not});
+            i = end;
+        }
+        LOG_CRITICAL(Render_Vulkan, "FEAT-SGT-079 free56 stall book: {} submit #{}: {} locator stamps in {} command buffers, "
+                                    "{} available; buffers all available {}, none {}, partly {}{} (stamps skipped since the "
+                                    "start: {})",
+                     unfinished_one ? "unfinished" : "control: done", serial, stamps.size(), buffers, available, all, none,
+                     partly, out_of_order ? fmt::format(", {} available after one not", out_of_order) : std::string{},
+                     loc_skipped.load(std::memory_order_relaxed));
+        if (!unfinished_one) return;
+        for (size_t b = 0; b < brackets.size() && b < 6; ++b) {
+            const auto [done, not_done] = brackets[b];
+            LOG_CRITICAL(Render_Vulkan, "FEAT-SGT-079 free56   command buffer {:#x}: the GPU got as far as {}; first not "
+                                        "reached {}", done->cb, stamp_text(*done), stamp_text(*not_done));
+            LOG_CRITICAL(Render_Vulkan, "FEAT-SGT-079 free56     the draw or dispatch after it: {}",
+                         work_after(done->cmd, serial));
+            // FEAT-SGT-079 (free57): the command at the last stamp reached itself, whatever its kind (a pass begin
+            // prints its attachments and their handles' state now), and the one at the first stamp not reached.
+            const auto own_text = [&](const LocSlot& at) {
+                if (at.kind != LocCommand) return std::string{"a list's start or end stamp (no command)"};
+                const CmdSlot& slot = cmd_slots[at.cmd % CmdSlots];
+                return slot.id.load(std::memory_order_acquire) == at.cmd
+                           ? CommandText(at.cmd, slot)
+                           : std::string{"off the 16384-record ring"};
+            };
+            LOG_CRITICAL(Render_Vulkan, "FEAT-SGT-079 free57     the command at the last stamp reached: {}",
+                         own_text(*done));
+            LOG_CRITICAL(Render_Vulkan, "FEAT-SGT-079 free57     the command at the first stamp not reached: {}",
+                         own_text(*not_done));
+            // FEAT-SGT-079 (free58): a copy of query results there: each query's availability now, read without
+            // waiting (VK_NOT_READY is an answer: not available). The first 64 of the copy's queries.
+            const auto query_states = [&](const LocSlot& at, const char* which) {
+                if (at.kind != LocCommand) return;
+                const CmdSlot& slot = cmd_slots[at.cmd % CmdSlots];
+                if (slot.id.load(std::memory_order_acquire) != at.cmd || slot.note.kind != CkQueryCopy) return;
+                const auto pool = reinterpret_cast<VkQueryPool>(uintptr_t(slot.note.a[0]));
+                const u64 first = slot.note.a[1], count = std::min<u64>(slot.note.a[2], 64);
+                std::string text;
+                u64 available = 0;
+                for (u64 q = 0; q < count; ++q) {
+                    u64 data[2]{};
+                    const VkResult r = get_results && pool
+                                           ? get_results(device, pool, u32(first + q), 1, sizeof(data), data, sizeof(data),
+                                                         VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WITH_AVAILABILITY_BIT)
+                                           : VK_ERROR_UNKNOWN;
+                    const bool ok = r == VK_SUCCESS || r == VK_NOT_READY;
+                    available += ok && data[1] != 0;
+                    text += fmt::format("{}{:#x} {}", q ? ", " : "", first + q,
+                                        !ok ? fmt::format("not read ({})", int(r))
+                                        : data[1] ? fmt::format("available ({} samples)", data[0])
+                                                  : std::string{"NOT available"});
+                }
+                LOG_CRITICAL(Render_Vulkan, "FEAT-SGT-079 free58     queries of the copy at the {}: {} of {} available "
+                                            "now: {}", which, available, count, text);
+            };
+            query_states(*done, "last stamp reached");
+            query_states(*not_done, "first stamp not reached");
+        }
+    };
+    u64 control = 0; // the newest submit known done: every stamp of it must read as available
+    {
+        const u64 n_now = sealed.load(std::memory_order_acquire);
+        for (u64 back = 0; back < std::min<u64>(n_now, Ring); ++back) {
+            const u64 serial = n_now - back;
+            if (std::ranges::find(unfinished, serial) == unfinished.end() && SubmitKnownDone(serial)) {
+                control = serial;
+                break;
+            }
+        }
+    }
+    if (control) read_submit(control, false);
+    for (size_t k = 0; k < unfinished.size() && k < 2; ++k) read_submit(unfinished[k], true);
 }
 
 } // namespace Vulkan::LostBook

@@ -865,7 +865,21 @@ void NativeRenderer::RecordDraw(bool is_indexed, u32 index_offset, const Indirec
     Native::OrderedTiming::Scope ordered_timing{Native::OrderedTiming::DrawTotal}; // DIAG-SGT-023
     Native::LockTime::NoteJobKind(Native::LockTime::JobDraw); // FEAT-SGT-079 (ordered1)
     YieldToMappingChanges(); // PERF-GTS-368
-    Native::LockTime::FreeLock lock{mutex, Native::LockTime::SiteDraw}; // FEAT-SGT-079 (LOCKTIME; free4: Open below)
+    // FEAT-SGT-079 (free50, SHADGT_RECORDER_B_OPEN_EARLY=1): a level-3 draw in a recorder's job is opened from
+    // here, its preamble without `mutex`; each step below that needs it takes it (FreePreamble), as a take point.
+    const bool early = [&] {
+        namespace L = Native::LockTime;
+        if (!L::OpenEarlyOn() || L::FreeConfigured() != 3 || !t_ctx || AmdGpu::DrawPipe::JobItem() ||
+            L::FreeUiLocked()) {
+            return false;
+        }
+        const u64 job = AmdGpu::DrawPipe::JobNumber();
+        return job != 0 && AmdGpu::DrawPipe::IsDrawJob(job) && L::FreeLevelOf(job) == 3;
+    }();
+    if (early) FreeThreadGasp();
+    Native::LockTime::FreeLock lock{mutex, Native::LockTime::SiteDraw, early, t_recorder_slot}; // FEAT-SGT-079 (LOCKTIME; free4: Open below)
+    namespace L50 = Native::LockTime; // FEAT-SGT-079 (free50): PreambleTake does nothing unless opened early
+    if (!std::atomic_ref<bool>{ahead_arena.tried}.load(std::memory_order_acquire)) L50::PreambleTake(L50::PreArena);
     EnsureAheadArena(); // PERF-GTS-377
     struct StreamUnwindGuard {
         NativeRenderer& renderer;
@@ -890,7 +904,8 @@ void NativeRenderer::RecordDraw(bool is_indexed, u32 index_offset, const Indirec
         const auto& cb0 = r.liverpool->DrawRegs().color_buffers[0];
         AheadWorkStart(cb0 && IsDisplayAddress(cb0.Address()));
     }
-    r.liverpool->SelectRecorderCopy(ContextIndex() != 0);
+    r.liverpool->SelectRecorderCopy(ContextIndex()); // free50: by index
+    if (ParallelRecordingRequested()) L50::PreambleTake(L50::PreSidecar); // free50: the sidecars are shared
     if (ParallelRecordingRequested() && !parallel_sidecar_init_failed.load(std::memory_order_relaxed) && RytyGtsInRace() && !r.instance.IsIntel() && !FindParallelRuntime(this)) {
         try {
             auto sidecar=std::make_unique<ParallelRuntime>();
@@ -1060,7 +1075,11 @@ void NativeRenderer::RecordDraw(bool is_indexed, u32 index_offset, const Indirec
     } timed{start, stats};
 
 #endif
-    r.scheduler.PopPendingOperations();
+    // FEAT-SGT-079 (free50, SHADGT_RECORDER_B_DUE_OPS=1): a recorder's job leaves the due operations to the submits.
+    if (!(Native::LockTime::DueOpsAtSubmitOn() && Native::LockTime::FreeConfigured() == 3 && t_ctx)) {
+        L50::PreambleTake(L50::PreDueOps);
+        r.scheduler.PopPendingOperations();
+    }
     // NAT-161: an indirect draw that returns before its draw command is counted as skipped.
     struct IndirectSkip {
         u64* skipped;
@@ -1076,6 +1095,8 @@ void NativeRenderer::RecordDraw(bool is_indexed, u32 index_offset, const Indirec
         }
     } indirect_skip{indirect ? &stats.indirect_skipped : nullptr};
     const auto& regs = r.liverpool->DrawRegs();
+    // free50: the filtered draws below record, write the shared books or count in the renderer's stats.
+    if (WriteHistoryOn() || Classify(regs) != Filter::Draw) L50::PreambleTake(L50::PreFilter);
     if (WriteHistoryOn()) {
         // DIAG-189 (diagnosis): every draw's targets as it comes in, drawn or skipped later
         // (the filter in the program field: 0 draw, 1 fast clear eliminate, 2 FMASK decompress,
@@ -1170,7 +1191,8 @@ void NativeRenderer::RecordDraw(bool is_indexed, u32 index_offset, const Indirec
     static const bool prepare = PrepareEnabled();
     PreparedDraw* prepared = nullptr;
     if (prepare && !indirect && !r.FrameDumpCollecting() && PrepareScope()) { // NAT-161: direct draws only
-        prepared = TakePrepared(Rasterizer::t_draw_packet);
+        prepared = TakePrepared(Rasterizer::t_draw_packet); // its own shard's lock (a leaf)
+        if (prepared) L50::PreambleTake(L50::PrePrepared); // free50: a prepared draw is not opened (and may be given back)
         // FIX-GTS-492: a prepared draw kept under this packet's address but made for another
         // draw (other programs, or the same ones with other user data: its own frame's tables)
         // is never installed. A cold GT Sport race lost the GPU device on a tessellated pipeline
@@ -1191,11 +1213,15 @@ void NativeRenderer::RecordDraw(bool is_indexed, u32 index_offset, const Indirec
         Native::OrderedTiming::NotePrepared(prepared ? Native::OrderedTiming::PreparedFound
                                                      : Native::OrderedTiming::PreparedMissing);
     }
-    if (!late_bound_done.empty()) { // PERF-GTS-398
+    // free50: the given-back draws, shared: looked at under `mutex` (an early draw takes it when some wait).
+    if (L50::t_free_early && prepared_backlog.load(std::memory_order_acquire) != 0) L50::PreambleTake(L50::PreBacklog);
+    const bool early_free = L50::t_free_early && Native::LockTime::FreeLock::Unlocked(); // none waited: not read
+    if (!early_free && !late_bound_done.empty()) { // PERF-GTS-398
         for (PreparedDraw* done : late_bound_done) FreePrepared(done);
         late_bound_done.clear();
+        NotePreparedBacklog(); // free50
     }
-    if (!binder_held.empty()) {
+    if (!early_free && !binder_held.empty()) {
         ReleaseBinderHeld(); // FEAT-SGT-022
     }
     struct GiveBack {
@@ -1217,7 +1243,7 @@ void NativeRenderer::RecordDraw(bool is_indexed, u32 index_offset, const Indirec
     // prepared draw (InstallPrepared, CommitPrepared: not audited free); the draw installs its
     // stages in its own recorder slot and takes `mutex` again past that (FreeDrawTail).
     if (Native::LockTime::FreeConfigured() == 3 && t_ctx && !AmdGpu::DrawPipe::JobItem() && !prepared &&
-        late_bound_done.empty() && binder_held.empty()) [[unlikely]] {
+        (early_free || (late_bound_done.empty() && binder_held.empty()))) [[unlikely]] {
         const u64 job = AmdGpu::DrawPipe::JobNumber();
         // free10 (SHADGT_RECORDER_B_FREE_UI=1, a bisect): a UI-class draw keeps `mutex` from here,
         // told from its first colour target's address and the DLSS switch alone.
@@ -1232,7 +1258,14 @@ void NativeRenderer::RecordDraw(bool is_indexed, u32 index_offset, const Indirec
             !ui_class()) {
             FreeThreadGasp(); // FEAT-SGT-079 (free5)
             lock.Open(t_recorder_slot);
+            lock.EarlyOpenPoint(false); // free50: a preamble take gives `mutex` back here
+        } else {
+            L50::PreambleTake(L50::PreNotOpened); // free50: an early draw that does not open keeps `mutex`
+            lock.EarlyOpenPoint(true);
         }
+    } else {
+        L50::PreambleTake(L50::PreNotOpened); // free50
+        lock.EarlyOpenPoint(true);
     }
     // OPT-012: when the command thread didn't select (it saw the prepared draw), the job
     // thread's selection is installed and trusted.
@@ -1389,7 +1422,13 @@ void NativeRenderer::RecordDraw(bool is_indexed, u32 index_offset, const Indirec
             const auto outputs = GetOneOffOutputs(regs);
             for (size_t i = 0; i < outputs.count; ++i) one_off_observer->Skipped(outputs.keys[i]);
         }
-        if (occlusion) {
+        if (occlusion && OcclusionSeqLevel() >= 2) { // FEAT-SGT-079 (free59): the replay side's book, in GPU order
+            // (no list open: nothing recorded, the query's count is taken as is)
+            if (Ctx().stream.list && !Ctx().stream.hud) Ctx().stream.cmd.Invoke([o = occlusion.get()](vk::CommandBuffer) {
+                std::scoped_lock lock{o->seq_mutex};
+                o->book.Uncounted();
+            });
+        } else if (occlusion) {
             occlusion->book.Uncounted(); // FIX-SGT-314: a guest query counting it is not known
         }
         NATIVE_DIAGNOSTIC(++stats.no_pipeline);
@@ -2297,17 +2336,18 @@ void NativeRenderer::RecordDraw(bool is_indexed, u32 index_offset, const Indirec
                 // FEAT-SGT-079 (free26): the positions a multi-sample depth is written with are kept by job
                 // (a draw with no job still goes to the tail: its write would be for every reader).
                 if (samples && (!L::Free26On() || ClearedMetaJob() == 0)) return L::TailSamples;
-                if (occlusion && (occlusion->book.IsOpen() || occlusion->book.HasPending() ||
+                // free59: with SHADGT_OCCLUSION_SEQ=2 the book is the replay side's (nothing here reads it)
+                if (occlusion && OcclusionSeqLevel() < 2 && (occlusion->book.IsOpen() || occlusion->book.HasPending() ||
                                   occlusion->predicate != OcclusionQueryBook::NoSlot))
                     return L::TailOcclusion;
                 return L::TailReasons;
             }();
             auto& ph = L::g_free_phase;
             if (reason < L::TailReasons) {
-                ph.tail_reason[reason].fetch_add(1, std::memory_order_relaxed);
+                L::Count(ph.tail_reason[reason]); // free49: counted when timed only (was every draw)
                 L::FreeTake(L::FreeBindTail);
             } else {
-                ph.tail_clean[std::min(L::t_free.rec, L::kFreeRecorders - 1)].fetch_add(1, std::memory_order_relaxed);
+                L::Count(ph.tail_clean[std::min(L::t_free.rec, L::kFreeRecorders - 1)]); // free49
             }
         }
     }

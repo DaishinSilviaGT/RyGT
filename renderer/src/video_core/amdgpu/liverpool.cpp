@@ -495,6 +495,13 @@ void Liverpool::StartDrawPipe() {
         if (const char* even = std::getenv("SHADGT_RECORDER_B_EVEN");
             chunk_tag_mode >= 2 && even && (even[0] == '1' || even[0] == '2')) {
             even_deal = u32(even[0] - '0');
+            if (const char* a = std::getenv("SHADGT_RECORDER_B_AFFINITY"); a && a[0] == '1') { // free49
+                even_affinity = true;
+                even_affinity_table = std::make_unique<AffinityEntry[]>(AffinityEntries);
+                even_pass_runs = std::make_unique<PassRun[]>(PassRunSlots); // free51
+                LOG_WARNING(Render, "FEAT-SGT-079 (SHADGT_RECORDER_B_AFFINITY=1): a chunk stays with the owner that "
+                                    "had it in the last two frames unless that owner is a chunk's cost ahead");
+            }
             if (const char* w = std::getenv("SHADGT_RECORDER_B_EVEN_WEIGHTS"); w && *w) {
                 char* end = nullptr;
                 for (u32 k = 0; k < even_weights.size() && *w; ++k) {
@@ -610,7 +617,40 @@ void Liverpool::StartDrawPipe() {
                     }
 #endif
                 };
-                draw_pipe->EnableSecondQueue(std::move(hooks));
+                // FEAT-SGT-079 (free52, SHADGT_RECORDER_COUNT=3; unset or 2: two owners, as before): a third
+                // recorder thread with a queue, a register copy and a turn lane of its own. Only where its draws
+                // never wait for a turn (FREE=3 configured, no FREE_TURN), with the even deal (which alone deals
+                // to it) and the sequencer's downstream order; a job is dealt to it only at level 3.
+                if (const char* count = std::getenv("SHADGT_RECORDER_COUNT"); count && count[0] == '3') {
+                    // free52: the renderer's half (each owner's context, ring and binder) and the sequencer's
+                    // N-way merge are built: three owners where the rest holds.
+                    constexpr u32 owners_built = 3;
+                    static_assert(owners_built <= Vulkan::MaxRecorders, "a recorder slot per owner");
+#ifdef RYTY_GPU
+                    const bool downstream_set = Vulkan::DownstreamEnvLevel() >= 4;
+#else
+                    const bool downstream_set = false;
+#endif
+                    const bool steady_free = Native::LockTime::FreeConfigured() == 3 && !Native::LockTime::FreeKeepsTurn();
+                    if (owners_built >= 3 && even_deal != 0 && steady_free && downstream_set && job_tags) {
+                        recorder_count = 3;
+                        LOG_WARNING(Render, "FEAT-SGT-079 (free52, SHADGT_RECORDER_COUNT=3): three recorder threads; "
+                                            "a chunk is dealt to the third only for a job at FREE level 3, and the "
+                                            "sequencer merges three owners' lists by job number");
+                    } else {
+                        LOG_WARNING(Render, "FEAT-SGT-079 (free52): SHADGT_RECORDER_COUNT=3 is treated as 2: {}",
+                                    owners_built < 3 ? "the renderer's and the sequencer's half for a third owner is not built yet"
+                                                     : "it needs SHADGT_RECORDER_B_EVEN, FREE=3 without FREE_TURN, "
+                                                       "DOWNSTREAM=4 or more and the job books");
+                    }
+                }
+                for (u32 o = 2; o < recorder_count; ++o) {
+                    recorder_more[o] = std::make_unique<RecorderState>(*recorder);
+                    regs_pending_more[o] = {};
+                    cs_for_more[o].reset();
+                }
+                even_owners = recorder_count;
+                draw_pipe->EnableSecondQueue(std::move(hooks), recorder_count);
                 // FEAT-SGT-079 (SHADGT_RECORDER_B_DOWNSTREAM=1, test): urgent work, the idle hook
                 // and the early-fence windows go by job numbers and each owner's own counts.
                 // One decider for both halves: the renderer's (it logs why it is off).
@@ -658,6 +698,7 @@ void Liverpool::StartDrawPipe() {
             // Its own copy of the draw registers and its own stages.
             recorder_state = recorder_b ? recorder_b.get() : recorder.get();
             t_second_recorder_thread = true;
+            t_recorder_owner = 1; // FEAT-SGT-079 (free52)
             Vulkan::Rasterizer::UseRecorderSlot(1); // free6: not through `rasterizer` (null this early)
             auto& s = *second_recorder;
             s.id.store(std::this_thread::get_id(), std::memory_order_release);
@@ -705,6 +746,26 @@ void Liverpool::StartDrawPipe() {
             std::this_thread::yield();
         }
         draw_pipe->SetSecondRecorder(second_recorder->id.load(std::memory_order_acquire));
+        // FEAT-SGT-079 (free52, SHADGT_RECORDER_COUNT=3): owners 2 on, each its own thread, queue and register copy.
+        for (u32 o = 2; second_queue && o < recorder_count; ++o) {
+            std::atomic<std::thread::id> id{};
+            more_threads[o] = std::jthread{[this, o, &id](std::stop_token) {
+                Common::SetCurrentThreadName(o == 2 ? "shadGT:GpuRecorderC" : "shadGT:GpuRecorderD");
+                VideoCore::BufferCache::MarkRecorderThread();
+                Common::SamplingProfiler::RegisterCurrentThread(o == 2 ? "GpuRecorderC" : "GpuRecorderD");
+                Common::GuestClock::MarkGpuCommandThread();
+                recorder_state = recorder_more[o].get();
+                t_second_recorder_thread = true; // past the first: as the second, by its own index below
+                t_recorder_owner = o;
+                Vulkan::Rasterizer::UseRecorderSlot(o);
+                id.store(std::this_thread::get_id(), std::memory_order_release);
+                draw_pipe->RunOwner(o); // its own queue, until the pipe stops
+            }};
+            while (id.load(std::memory_order_acquire) == std::thread::id{}) {
+                std::this_thread::yield();
+            }
+            draw_pipe->SetOwnerRecorder(o, id.load(std::memory_order_acquire));
+        }
         if (second_queue) {
             own_lists = true; // FEAT-SGT-079: each owner ends its own runs from its own queue
         } else if (const char* env = std::getenv("SHADGT_RECORDER_B_OWN_LISTS"); env && env[0] == '1' && job_tags) {
@@ -1189,27 +1250,71 @@ void Liverpool::RecordDraw(Common::UniqueFunction<void>&& draw, bool compute, bo
             if (frames != even_frame) {
                 even_frame = frames;
                 even_account = {};
+                even_run = 0; // free49
             } else if (pushed > even_pushed) { // the other jobs queued since the last one: the first owner's
                 even_account[0] += (pushed - even_pushed) * even_weights[3];
             }
             even_pushed = pushed + 1; // this job
             if (compute || chunk_tag_index == 0) {
                 even_owner = 0;
+                // free49: a run of a pass starts (the affinity's tag). free51: counted by its own key.
+                if (!compute) even_run = even_affinity ? NextPassRun(chunk_tag_key, frames) : even_run + 1;
             } else if ((chunk_tag_index - 1) % chunk_tag_size == 0) { // a chunk starts
                 const u32 chunk = (chunk_tag_index - 1) / chunk_tag_size;
                 u32 pick = 0;
+                // FEAT-SGT-079 (free52): owners from 2 on are dealt to only for a job that will run at level 3 without
+                // a turn (their draws never wait for one); otherwise the two owners, as before.
+                const u32 deal_owners = even_owners > 2 && (Native::LockTime::FreeLevelOf(pushed + 1) == 3 && !Native::LockTime::FreeKeepsTurn()) ? even_owners : 2;
                 if (even_deal == 2 || chunk != 0) {
-                    for (u32 o = 1; o < EvenOwners; ++o) {
+                    for (u32 o = 1; o < deal_owners; ++o) {
                         if (even_account[o] < even_account[pick]) pick = o;
+                    }
+                    // FEAT-SGT-079 (free49, SHADGT_RECORDER_B_AFFINITY=1, with EVEN): the chunk stays with the owner
+                    // that had it (this pass's targets, the frame's run of them, this chunk) in one of the last two
+                    // frames unless that owner is a chunk's cost or more ahead of the least: each recorder keeps
+                    // meeting its own ranges, its per-context memos and its cache's lines. Only an earlier frame's
+                    // entry is followed. Command thread only; owners by index (N-shaped).
+                    if (even_affinity) {
+                        const u64 tag = (chunk_tag_key ^ (u64(even_run) << 32 | (u64(chunk) + 1)) * 0x9E3779B97F4A7C15ull) | 1;
+                        AffinityEntry& e = even_affinity_table[size_t(tag >> 52)];
+                        u32 counted = 6; // no entry
+                        const bool usable = e.tag == tag && e.owner < deal_owners && e.frame < frames && frames - e.frame <= 2;
+                        if (!usable && Native::LockTime::Timed()) { // free51: why not
+                            namespace L = Native::LockTime;
+                            L::Count(L::g_affinity_miss[e.tag == 0              ? L::AffinityEmpty
+                                                        : e.tag != tag          ? L::AffinityOtherTag
+                                                        : e.frame >= frames     ? L::AffinitySameFrame
+                                                                                : L::AffinityOld]);
+                        }
+                        if (usable) {
+                            const u64 slack = u64(chunk_tag_size) * even_weights[0];
+                            if (e.owner == pick) {
+                                counted = 3; // the cost's pick agreed
+                            } else if (even_account[e.owner] <= even_account[pick] + slack) {
+                                pick = e.owner;
+                                counted = 4; // kept on its owner against the cost's pick
+                            } else {
+                                counted = 5; // moved: its owner too far ahead
+                            }
+                        }
+                        Native::LockTime::Count(Native::LockTime::g_pipe_path[counted]);
+                        e = AffinityEntry{tag, frames, pick};
                     }
                 }
                 even_owner = pick;
             }
+            // free52: a chunk of an owner from 2 on whose next job would not run at level 3 (a fall-back or a level
+            // switch since its start) goes on with owner 1.
+            if (even_owner >= 2 && !compute && chunk_tag_index != 0 && !(Native::LockTime::FreeLevelOf(pushed + 1) == 3 && !Native::LockTime::FreeKeepsTurn())) {
+                even_owner = 1;
+            }
             even_account[compute ? 0 : even_owner] +=
                 compute ? even_weights[2] : even_weights[even_owner == 0 ? 0 : 1];
-            second = even_owner != 0; // the tag's owner bit (owner 1 of two today)
+            second = even_owner != 0; // the tag's owner bit (not the first owner)
         }
-        chunk_tag = 1 | (second ? 2 : 0) | (compute ? 4 : 0) | (std::min<u32>(chunk_tag_index, 0xffffff) << 8);
+        // free52: an owner from 2 on is named in bits 3-7 (OwnerOfTag); owners 0 and 1 leave them clear, as before.
+        const u32 owner_bits = second && even_owner >= 2 ? (even_owner & 31) << 3 : 0;
+        chunk_tag = 1 | (second ? 2 : 0) | (compute ? 4 : 0) | owner_bits | (std::min<u32>(chunk_tag_index, 0xffffff) << 8);
     }
     // PERF-056: the delta vectors go back and forth between the threads with their capacity.
     std::vector<u32> delta = delta_recycler.Take();
@@ -1218,9 +1323,16 @@ void Liverpool::RecordDraw(Common::UniqueFunction<void>&& draw, bool compute, bo
     // second's job takes every block written since its last job; the first's job its own changes,
     // after the second's (queued before it as a catch-up).
     const bool to_second = second_queue && (chunk_tag & 2) != 0;
+    // FEAT-SGT-079 (free52): the owner by index (1 with two owners). Owners from 2 on get this job's blocks before
+    // owner `to_owner` takes its own pending ones; with two owners nothing more is done than before.
+    const u32 to_owner = to_second ? std::min(OwnerOfTag(chunk_tag), recorder_count - 1) : 0;
     if (second_queue) {
+        for (u32 o = 2; o < recorder_count; ++o) {
+            if (o != to_owner) regs_dirty.OrInto(regs_pending_more[o]);
+        }
         if (to_second) {
-            regs_dirty.Absorb(regs_pending_b);
+            if (to_owner != 1) regs_dirty.OrInto(regs_pending_b); // free52: a third owner's job, for the second
+            regs_dirty.Absorb(PendingOf(to_owner));
         } else {
             regs_dirty.OrInto(regs_pending_b);
         }
@@ -1229,7 +1341,10 @@ void Liverpool::RecordDraw(Common::UniqueFunction<void>&& draw, bool compute, bo
     std::optional<ComputeProgram> cs;
     if (compute) {
         cs = GetCsRegs();
-        if (second_queue) cs_for_b = cs; // FEAT-SGT-079
+        if (second_queue) {
+            cs_for_b = cs; // FEAT-SGT-079
+            for (u32 o = 2; o < recorder_count; ++o) cs_for_more[o] = cs; // free52
+        }
     }
     std::unique_ptr<Regs> expected;
     if (verify_interval != 0 && ++verify_count % verify_interval == 0) {
@@ -1239,9 +1354,9 @@ void Liverpool::RecordDraw(Common::UniqueFunction<void>&& draw, bool compute, bo
         first_catch_up.insert(first_catch_up.end(), delta.begin(), delta.end());
         catch_up_cb = last_cb_extent;
         catch_up_db = last_db_extent;
-        cs = std::exchange(cs_for_b, std::nullopt);
-        // The second copy against the registers as they are now, every so many of its jobs.
-        if (recorder_b_check && ++second_queue_pushed % recorder_b_check == 0 && !expected) {
+        cs = std::exchange(CsFor(to_owner), std::nullopt);
+        // The second copy against the registers as they are now, every so many of its jobs (free52: the second's only).
+        if (to_owner == 1 && recorder_b_check && ++second_queue_pushed % recorder_b_check == 0 && !expected) {
             expected = std::make_unique<Regs>(regs);
         }
     }
@@ -1402,7 +1517,7 @@ void Liverpool::RecordDraw(Common::UniqueFunction<void>&& draw, bool compute, bo
                      db_extent = last_db_extent, expected = std::move(expected),
                      selected = std::move(selected), draw = std::move(draw),
                      decode_epoch, capture = std::move(capture), staged, indirect_selected, ahead_sequence,
-                     chunk_tag, to_second
+                     chunk_tag, to_second, to_owner
 #ifndef NDEBUG
                      , trace_id, pair_token
 #endif
@@ -1447,7 +1562,7 @@ void Liverpool::RecordDraw(Common::UniqueFunction<void>&& draw, bool compute, bo
 #endif
         // FEAT-SGT-079 (SHADGT_RECORDER_B_QUEUE): a second owner's job runs on the second thread
         // and brings its own copy up to date.
-        auto& state = to_second ? *recorder_b : *recorder;
+        auto& state = to_second ? *OwnerState(to_owner) : *recorder; // free52: the owner's own copy, by index
         RegsDelta<Regs::NumRegs>::Apply(delta, std::span<u32, Regs::NumRegs>{state.regs.reg_array});
         if (cs) {
             state.cs = *cs;
@@ -1455,7 +1570,8 @@ void Liverpool::RecordDraw(Common::UniqueFunction<void>&& draw, bool compute, bo
         state.cb_extent = cb_extent;
         state.db_extent = db_extent;
         if (expected && to_second) {
-            if (std::memcmp(&state.regs, expected.get(), sizeof(Regs)) != 0) {
+            // free52: counted for the second owner's copy only (the count is that thread's).
+            if (to_owner == 1 && std::memcmp(&state.regs, expected.get(), sizeof(Regs)) != 0) {
                 ++second_recorder->differs; // the second copy against the command thread's registers
             }
         } else if (expected) {
@@ -1553,17 +1669,20 @@ void Liverpool::RecordDraw(Common::UniqueFunction<void>&& draw, bool compute, bo
             // FEAT-SGT-079 (SHADGT_RECORDER_B_QUEUE): on the second thread, from its own queue,
             // after its owner's turn came. A turn it does not hold (the second context not made
             // yet, or a refused hand-over) is counted; the deal then decides as before.
-            if (!rasterizer->SecondContextCurrent()) ++second_queue_not_own;
+            // free52: the counts are the second thread's; an owner's from 2 on records only.
+            if (to_owner == 1 && !rasterizer->SecondContextCurrent()) ++second_queue_not_own;
             record();
-            ++second_recorder_jobs;
-            auto& s = *second_recorder;
-            ++s.applied_jobs;
-            s.applied_words += delta.size();
+            if (to_owner == 1) {
+                ++second_recorder_jobs;
+                auto& s = *second_recorder;
+                ++s.applied_jobs;
+                s.applied_words += delta.size();
+            }
         } else {
             record();
             if (!second_queue && (chunk_tag & 2) != 0) DrawPipe::NoteOwnerJobKept(); // FEAT-SGT-079
         }
-        if (second_recorder && (!second_queue || to_second) && Native::LockTime::Timed()) { // free32: the 10 s lines only
+        if (second_recorder && (!second_queue || to_owner == 1) && Native::LockTime::Timed()) { // free32: the 10 s lines only; free52: the second thread's
             const auto now = std::chrono::steady_clock::now();
             if (now - second_recorder_reported >= std::chrono::seconds{10}) {
                 if (second_recorder_reported != std::chrono::steady_clock::time_point{}) {
@@ -1578,17 +1697,25 @@ void Liverpool::RecordDraw(Common::UniqueFunction<void>&& draw, bool compute, bo
                     s.applied_jobs = s.applied_words = s.differs = 0;
                     if (second_queue) {
                         const auto q = draw_pipe->TakeSplitStats();
+                        // FEAT-SGT-079 (free53): owners past the second, appended (nothing at two).
+                        std::string more_owners;
+                        for (u32 o = 2; o < std::min<u32>(DrawPipe::OwnerCount(), DrawPipe::MaxOwners); ++o) {
+                            more_owners += fmt::format("; owner {}: jobs taken {}, waits for another owner {} ({} us, "
+                                                       "longest {} us), another owner's mark short {}",
+                                                       o, q.taken[o], q.waits[o], q.wait_us[o], q.wait_max_us[o],
+                                                       q.mark_short[o]);
+                        }
                         LOG_WARNING(Render, "FEAT-SGT-079 second queue in 10 s: jobs taken by the recorder {}, by the "
                                             "second thread {}; waits for the other owner: recorder {} ({} us, longest "
                                             "{} us), second thread {} ({} us, longest {} us); runs ended by the "
                                             "recorder {}, by the second thread at an end item {} / when it ran dry {}; "
                                             "register catch-ups {}; the other owner's mark short: recorder {}, second "
                                             "thread {}; idle hook deferred {}, urgent work deferred {}; fallback: second "
-                                            "owner's draws recorded while the turn was not its context's {}",
+                                            "owner's draws recorded while the turn was not its context's {}{}",
                                     q.taken[0], q.taken[1], q.waits[0], q.wait_us[0], q.wait_max_us[0], q.waits[1],
                                     q.wait_us[1], q.wait_max_us[1], q.leaves, q.gc_ends, q.self_ends, q.catch_ups,
                                     q.mark_short[0], q.mark_short[1], q.idle_deferred, q.urgent_deferred,
-                                    second_queue_not_own);
+                                    second_queue_not_own, more_owners);
                         second_queue_not_own = 0;
                     }
                 }
@@ -1630,6 +1757,7 @@ void Liverpool::RecordDraw(Common::UniqueFunction<void>&& draw, bool compute, bo
         }
         DrawPipe::SetPushFirstInto(first);
     }    DrawPipe::SetPushWork(compute ? 3 : (chunk_tag & 2) != 0 ? 2 : 1); // FEAT-SGT-079
+    if (recorder_count > 2 && !compute && (chunk_tag & 2) != 0) DrawPipe::SetPushOwner(OwnerOfTag(chunk_tag)); // free52
     DrawPipe::SetPushPassFirst(!compute && chunk_tag != 0 && (chunk_tag >> 8) == 0); // FEAT-SGT-079
     if (job_tags) { // FEAT-SGT-079: this thread is the only one that queues jobs
         job_tags[(draw_pipe->PushedJobs() + 1) & (JobTagsSize - 1)].store(chunk_tag, std::memory_order_relaxed);

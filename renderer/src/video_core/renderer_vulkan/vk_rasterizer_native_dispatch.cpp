@@ -672,7 +672,7 @@ void NativeRenderer::DispatchDirect() {
     TurnWork turn_work{*this}; // FEAT-SGT-079
     RecorderBDeal(true, r.liverpool->DrawRegs()); // FEAT-SGT-079
     GateWorkStart(); // FEAT-SGT-079
-    r.liverpool->SelectRecorderCopy(ContextIndex() != 0);
+    r.liverpool->SelectRecorderCopy(ContextIndex()); // FEAT-SGT-079 (free50): by index
 #if !defined(NDEBUG)
     const auto start = std::chrono::steady_clock::now();
     struct Timed {
@@ -693,7 +693,10 @@ void NativeRenderer::DispatchDirect() {
 #if !defined(NDEBUG)
     t_timed = false; // OPT-001: the phase timers are the draws'
 #endif
-    r.scheduler.PopPendingOperations();
+    // FEAT-SGT-079 (free50, SHADGT_RECORDER_B_DUE_OPS=1): a recorder's job leaves the due operations to the submits.
+    if (!(Native::LockTime::DueOpsAtSubmitOn() && Native::LockTime::FreeConfigured() == 3 && t_ctx)) {
+        r.scheduler.PopPendingOperations();
+    }
     const auto& cs_program = r.liverpool->DrawCsRegs();
     const ComputePipeline* pipeline = r.AcquireComputePipeline();
     if (!pipeline) {
@@ -1175,11 +1178,14 @@ void NativeRenderer::DispatchIndirect(VAddr address, u32 offset, u32 size) {
     TurnWork turn_work{*this}; // FEAT-SGT-079
     RecorderBDeal(true, r.liverpool->DrawRegs()); // FEAT-SGT-079
     GateWorkStart(); // FEAT-SGT-079
-    r.liverpool->SelectRecorderCopy(ContextIndex() != 0);
+    r.liverpool->SelectRecorderCopy(ContextIndex()); // FEAT-SGT-079 (free50): by index
 #if !defined(NDEBUG)
     t_timed = false; // OPT-001
 #endif
-    r.scheduler.PopPendingOperations();
+    // FEAT-SGT-079 (free50, SHADGT_RECORDER_B_DUE_OPS=1): a recorder's job leaves the due operations to the submits.
+    if (!(Native::LockTime::DueOpsAtSubmitOn() && Native::LockTime::FreeConfigured() == 3 && t_ctx)) {
+        r.scheduler.PopPendingOperations();
+    }
     const ComputePipeline* pipeline = r.AcquireComputePipeline();
     if (!pipeline) {
         NATIVE_DIAGNOSTIC(++stats.no_pipeline);

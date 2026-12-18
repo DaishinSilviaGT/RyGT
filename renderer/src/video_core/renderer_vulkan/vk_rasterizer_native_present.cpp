@@ -102,10 +102,9 @@ u64 NativeRenderer::ListMark(u64 tick) {
     if (!ListMarksOn() || !f.stamps[0].signal) {
         return tick;
     }
-    std::array<u64, 2> need{};
-    for (u32 context = 0; context < 2; ++context) {
-        const RecordContext* ctx = context == 0 ? &main_record_context
-                                   : b_record_context ? &*b_record_context : nullptr;
+    std::array<u64, MarkOwners> need{};
+    for (u32 context = 0; context < f.owners; ++context) { // free52: every owner's context
+        const RecordContext* ctx = OwnContext(context);
         if (!ctx) {
             continue;
         }
@@ -119,7 +118,7 @@ u64 NativeRenderer::ListMark(u64 tick) {
         }
     }
     ListMarks& k = list_marks;
-    if (need[0] == 0 && need[1] == 0) {
+    if (std::ranges::all_of(need, [](u64 n) { return n == 0; })) {
         k.plain.fetch_add(1, std::memory_order_relaxed);
         return tick;
     }
@@ -162,7 +161,7 @@ bool NativeRenderer::MarkFree(u64 mark, u64 done) {
     ListMarks& k = list_marks;
     const u64 id = mark & ~ListMarkBit;
     u64 tick;
-    std::array<u64, 2> need;
+    std::array<u64, MarkOwners> need;
     {
         std::scoped_lock lock{k.mutex};
         const ListMarks::Entry& entry = k.table[id & (ListMarks::Size - 1)];
@@ -177,7 +176,7 @@ bool NativeRenderer::MarkFree(u64 mark, u64 done) {
     if (tick > done) {
         return false;
     }
-    for (u32 context = 0; context < 2; ++context) {
+    for (u32 context = 0; context < merge_follow.owners; ++context) { // free52: every owner's
         if (need[context] == 0) {
             continue;
         }
@@ -200,7 +199,7 @@ bool NativeRenderer::MarkFree(u64 mark, u64 done) {
 }
 
 bool NativeRenderer::StreamSlot(const Stream& s, u32& owner, u32& slot) const {
-    for (u32 o = 0; o < MarkOwners; ++o) { // FEAT-SGT-079: each owner's context by its index
+    for (u32 o = 0; o < merge_follow.owners; ++o) { // FEAT-SGT-079: each owner's context by its index
         const RecordContext* c = OwnContext(o);
         if (!c) continue;
         const Stream* streams[MarkStreams] = {&c->stream, &c->hud_stream, &c->hud_black_stream};
@@ -249,7 +248,7 @@ u64 NativeRenderer::TakeRetireMark() {
     // then the heads: a list seen published is in the head; one seen open is waited for.
     RetireMarks& k = retire_marks;
     RetireMarks::Entry e{};
-    for (u32 o = 0; o < MarkOwners; ++o) {
+    for (u32 o = 0; o < merge_follow.owners; ++o) {
         for (u32 i = 0; i < MarkStreams; ++i) {
             StreamPublishes& p = k.streams[o][i];
             const u64 published = p.published.load(std::memory_order_acquire);
@@ -257,7 +256,7 @@ u64 NativeRenderer::TakeRetireMark() {
             e.open[o][i] = begun > published ? published + 1 : 0;
         }
     }
-    for (u32 o = 0; o < MarkOwners; ++o) {
+    for (u32 o = 0; o < merge_follow.owners; ++o) {
         e.head[o] = merge_follow.queue[o].table ? merge_follow.queue[o].head.load(std::memory_order_acquire) : 0;
     }
     if (ThreadOwner() < 0) k.unowned.fetch_add(1, std::memory_order_relaxed);
@@ -301,7 +300,7 @@ void NativeRenderer::ResolveRetireMarks() {
                 tick = std::max(tick, signal);
                 return true;
             };
-            for (u32 o = 0; ready && o < MarkOwners; ++o) {
+            for (u32 o = 0; ready && o < merge_follow.owners; ++o) {
                 if (e.head[o] != 0) ready = need(o, e.head[o]);
                 for (u32 i = 0; ready && i < MarkStreams; ++i) {
                     const u64 number = e.open[o][i];
@@ -365,7 +364,7 @@ void NativeRenderer::ResolveParkedEnds(int owner, bool force) {
     // FEAT-SGT-079 (S3): each owner's in list order; the tick is the submit's that carried the
     // list (never below the one its publisher allotted).
     Native::LockTime::Lock lock{mutex, Native::LockTime::SiteLists}; // FEAT-SGT-079 (LOCKTIME)
-    for (u32 o = 0; o < MarkOwners; ++o) {
+    for (u32 o = 0; o < merge_follow.owners; ++o) {
         if (owner >= 0 && u32(owner) != o) continue;
         auto& q = parked_ends[o];
         while (!q.empty()) {
@@ -539,7 +538,8 @@ void NativeRenderer::MergeRun(u32 published_context, u64 published_seq) {
 void NativeRenderer::PublishOrdered(CommandRing* own, u64 start, u64 end,
                                     const vk::CommandBuffer* list, const Stream* s) {
     std::scoped_lock lock{order_mutex};
-    if (s && OrderNumbersOn()) { // counted only: the publish order stays the order
+    // FEAT-SGT-079 (free52): the counts and their two-owner shadow merge only with two owners (a check; off above).
+    if (s && OrderNumbersOn() && merge_follow.owners <= 2) { // counted only: the publish order stays the order
         OrderNumbers& o = order_numbers;
         if (s->job_first == 0) {
             ++o.unnumbered[std::min<u32>(AmdGpu::DrawPipe::JobWhere(), 5)];
@@ -611,7 +611,7 @@ void NativeRenderer::PublishOrdered(CommandRing* own, u64 start, u64 end,
             if (AmdGpu::Liverpool::OnSecondRecorder()) ++second_run_opens;
             OpenMergedRunLocked();
         }
-        const u32 context = own == b_ring.get() ? 1 : 0;
+        const u32 context = RingOwner(own); // FEAT-SGT-079 (free52): by index (b_ring 1, as before)
         if (Downstream()) { // FEAT-SGT-079: each list is published by its owner's thread
             const int owner = ThreadOwner();
             if (owner < 0) {
@@ -725,14 +725,16 @@ void NativeRenderer::PrepareOrderLocked() {
         using Follow = Scheduler::MergeFollow;
         Follow& f = merge_follow;
         if (!f.stops) {
-            f.queue[0].table = std::make_unique<Follow::Entry[]>(Follow::Size);
-            f.queue[1].table = std::make_unique<Follow::Entry[]>(Follow::Size);
+            // FEAT-SGT-079 (free52): a queue per owner (the draw pipe's count is set before any job).
+            f.owners = std::clamp<u32>(AmdGpu::DrawPipe::OwnerCount(), 2, Follow::Owners);
+            for (u32 o = 0; o < f.owners; ++o) f.queue[o].table = std::make_unique<Follow::Entry[]>(Follow::Size);
             f.stops = std::make_unique<Follow::Stop[]>(Follow::Size);
             f.free_runs = Native::LockTime::FreeConfigured() >= 2; // FEAT-SGT-079 (free4): before the first run
             if (ListMarksOn()) {
                 list_marks.table = std::make_unique<ListMarks::Entry[]>(ListMarks::Size);
-                f.stamps[1].signal = std::make_unique<std::atomic<u64>[]>(Follow::StampSize);
-                f.stamps[0].signal = std::make_unique<std::atomic<u64>[]>(Follow::StampSize);
+                for (u32 o = f.owners; o-- > 0;) { // free52: every owner's (the last first, as [1] then [0])
+                    f.stamps[o].signal = std::make_unique<std::atomic<u64>[]>(Follow::StampSize);
+                }
                 r.scheduler.follow_stamps = &f;
                 LOG_WARNING(Render_Vulkan, "FEAT-SGT-079: free marks name each context's open lists; "
                                            "the command thread notes the submit that carries each list");
@@ -741,7 +743,9 @@ void NativeRenderer::PrepareOrderLocked() {
                                        "job numbers (two queues, one per context)");
             if (DownstreamLevel() >= 2 && Downstream()) {
                 // FEAT-SGT-079 (S2): each owner's request queue beside its lists.
-                for (auto& q : f.requests) q.table = std::make_unique<Follow::Request[]>(Follow::Size);
+                for (u32 o = 0; o < f.owners; ++o) { // free52: every owner's
+                    f.requests[o].table = std::make_unique<Follow::Request[]>(Follow::Size);
+                }
                 f.requests_on = true;
                 r.scheduler.follow_requests = &f;
                 LOG_WARNING(Render_Vulkan, "FEAT-SGT-079: requests (S2): each owner writes requests beside "
@@ -751,7 +755,9 @@ void NativeRenderer::PrepareOrderLocked() {
                 // FEAT-SGT-079 (S3): the command thread notes the submit that carries each list,
                 // resolves retire marks there, and decides the feed again as a shadow.
                 if (!f.stamps[0].signal) {
-                    for (auto& s : f.stamps) s.signal = std::make_unique<std::atomic<u64>[]>(Follow::StampSize);
+                    for (u32 o = 0; o < f.owners; ++o) { // free52: every owner's
+                        f.stamps[o].signal = std::make_unique<std::atomic<u64>[]>(Follow::StampSize);
+                    }
                 }
                 r.scheduler.follow_stamps = &f;
                 f.on_stamp = [this] { ResolveRetireMarks(); };
@@ -859,7 +865,7 @@ void NativeRenderer::PushRequestLocked(u32 context, u32 kind, const std::array<u
     request.sub = key == q.prev_key ? ++q.sub : (q.sub = 0);
     q.prev_key = key;
     request.key = key;
-    for (u32 o = 0; o < Follow::Owners; ++o) {
+    for (u32 o = 0; o < f.owners; ++o) { // free52: the owners there are
         request.need[o] = o == context ? 0 : AmdGpu::DrawPipe::OwnerJobsBefore(o, key);
     }
     request.anchor = f.queue[context].head.load(std::memory_order_relaxed);
@@ -900,14 +906,31 @@ void NativeRenderer::PushMerged(u32 context, CommandRing* own, u64 start, u64 en
         f.phase_unnumbered.fetch_add(1, std::memory_order_relaxed);
     } else {
         if (first < merge_prev_key[context]) f.phase_raised.fetch_add(1, std::memory_order_relaxed);
-        if (last > first && AmdGpu::DrawPipe::OwnerJobsBefore(1 - context, last) >
-                                AmdGpu::DrawPipe::OwnerJobsBefore(1 - context, first)) {
-            f.phase_spans.fetch_add(1, std::memory_order_relaxed);
+        if (f.owners <= 2) {
+            if (last > first && AmdGpu::DrawPipe::OwnerJobsBefore(1 - context, last) >
+                                    AmdGpu::DrawPipe::OwnerJobsBefore(1 - context, first)) {
+                f.phase_spans.fetch_add(1, std::memory_order_relaxed);
+            }
+        } else if (last > first) { // free52: any other owner's jobs between its first and last
+            for (u32 o = 0; o < f.owners; ++o) {
+                if (o != context && AmdGpu::DrawPipe::OwnerJobsBefore(o, last) > AmdGpu::DrawPipe::OwnerJobsBefore(o, first)) {
+                    f.phase_spans.fetch_add(1, std::memory_order_relaxed);
+                    break;
+                }
+            }
         }
     }
     entry.key = std::max(first, merge_prev_key[context]);
     merge_prev_key[context] = entry.key;
-    entry.need = AmdGpu::DrawPipe::OwnerJobsBefore(1 - context, first);
+    if (f.owners <= 2) {
+        entry.need = AmdGpu::DrawPipe::OwnerJobsBefore(1 - context, first);
+    } else {
+        // FEAT-SGT-079 (free52): each other owner's jobs queued before this list's first (the N-way pick).
+        entry.need = 0;
+        for (u32 o = 0; o < f.owners; ++o) {
+            entry.needs[o] = o == context ? 0 : AmdGpu::DrawPipe::OwnerJobsBefore(o, first);
+        }
+    }
     entry.seq = merge_seq++;
     entry.guess = guess;
     entry.tags = hud ? Follow::TagHud : 0u; // FEAT-SGT-079 (free15)
@@ -933,7 +956,7 @@ bool NativeRenderer::OwnerHasOtherListOpen(u32 context, const Stream* except, bo
         const u32 level = Native::LockTime::FreeConfigured();
         return env && *env ? env[0] == '1' : level == 2 || level == 3;
     }();
-    RecordContext* const owner = context ? b_record_context.get() : &main_record_context;
+    RecordContext* const owner = OwnContext(context); // free52: by index
     if (!owner) return false;
     if (!hud) return main_counts && &owner->stream != except && owner->stream.list != nullptr;
     for (const Stream* open : {&owner->stream, &owner->hud_stream, &owner->hud_black_stream}) {
@@ -1105,7 +1128,7 @@ void NativeRenderer::RefreshOwnerMark(u32 context, const Stream* except, bool ma
     // in published lists (its jobs run in order on its one thread; a list's jobs are at or after
     // its first). Unknown (a list with no job number, the late-publish test's held list, or a job
     // past half the books' window): the mark stays where it is, as before.
-    RecordContext* const owner = context ? b_record_context.get() : &main_record_context;
+    RecordContext* const owner = OwnContext(context); // free52: by index
     if (!owner || (context == 1 && late_list.held) || !AmdGpu::DrawPipe::JobBooksOn()) return;
     static const bool hud = [] {
         const char* env = std::getenv("SHADGT_RECORDER_B_MARK_HUD");
@@ -1224,7 +1247,7 @@ void NativeRenderer::CloseOrderedRun(u32 trigger) {
         // The run ends at the lists published so far: later ones belong to the next run.
         Scheduler::MergeFollow& f = merge_follow;
         Scheduler::MergeFollow::Stop& stop = f.stops[merge_run & (Scheduler::MergeFollow::Size - 1)];
-        if (SubmitPositionsOn()) {
+        if (SubmitPositionsOn() && f.owners <= 2) { // free52: a two-owner check (off above two)
             NoteClosePosition(trigger, f.queue[0].head.load(std::memory_order_relaxed),
                               f.queue[1].head.load(std::memory_order_relaxed));
         }
@@ -1236,15 +1259,16 @@ void NativeRenderer::CloseOrderedRun(u32 trigger) {
             // in job order: in order, counted apart.
             using Pipe = AmdGpu::DrawPipe;
             u64 highest = 0;
-            for (const auto& q : f.queue) {
+            for (u32 o = 0; o < f.owners; ++o) { // free52: the owners there are
+                const auto& q = f.queue[o];
                 if (const u64 h = q.head.load(std::memory_order_relaxed); h != 0) {
                     highest = std::max(highest, q.table[(h - 1) & (Scheduler::MergeFollow::Size - 1)].last);
                 }
             }
             if (highest != 0) {
-                const u32 highest_owner = (Pipe::JobInfoOf(highest) & 0xff) == 2;
+                const u32 highest_owner = Pipe::JobOwnerOf(highest); // free52: by index (two owners: as before)
                 bool short_before = false;
-                for (u32 o = 0; o < f.queue.size(); ++o) {
+                for (u32 o = 0; o < f.owners; ++o) {
                     short_before |= Pipe::OwnerMark(o) < Pipe::OwnerJobsBefore(o, highest);
                 }
                 if (short_before) {
@@ -1254,9 +1278,10 @@ void NativeRenderer::CloseOrderedRun(u32 trigger) {
                 }
             }
         }
-        stop.at0.store(f.queue[0].head.load(std::memory_order_relaxed), std::memory_order_relaxed);
-        stop.at1.store(f.queue[1].head.load(std::memory_order_relaxed), std::memory_order_relaxed);
-        for (u32 o = 0; o < Scheduler::MergeFollow::Owners; ++o) {
+        for (u32 o = 0; o < f.owners; ++o) { // free52: every owner's head (at[0], at[1] were at0, at1)
+            stop.at[o].store(f.queue[o].head.load(std::memory_order_relaxed), std::memory_order_relaxed);
+        }
+        for (u32 o = 0; o < f.owners; ++o) {
             stop.rq_at[o].store(f.requests[o].head.load(std::memory_order_relaxed), std::memory_order_relaxed);
         }
         stop.set.store(1, std::memory_order_release);
@@ -1304,11 +1329,13 @@ void NativeRenderer::ExecuteList(const CmdBuf& list, const Stream* s) {
         }
     } book_note{s && BookKept() ? this : nullptr, s};
     if (publish_note.n) t_published_pos = 0;
-    if (CommandRing* own = list.Ring(); own && (own == b_ring.get() || own == a_ring.get())) {
+    if (CommandRing* own = list.Ring(); IsOwnRing(own)) {
         // FEAT-SGT-079: a context's own ring up to here (the list's commands, its binds'
         // placeholders and its end) goes into the command order first.
-        const bool second = own == b_ring.get();
-        u64& handed = second ? b_ring_handed : a_ring_handed;
+        // free52: by the ring's owner; the 10 s counts put owners 2 on with the second.
+        const u32 ring_owner = RingOwner(own);
+        const bool second = ring_owner != 0;
+        u64& handed = ring_owner == 0 ? a_ring_handed : ring_owner == 1 ? b_ring_handed : more_rings_handed[ring_owner];
         own->PublishHeld();
         const u64 end = own->Recorded();
         static const bool downstream = [] {
@@ -1656,6 +1683,7 @@ void NativeRenderer::Splice(std::source_location where) {
     late_bound_done.insert(late_bound_done.end(), late_bound_prepared.begin(),
                            late_bound_prepared.end());
     late_bound_prepared.clear();
+    NotePreparedBacklog(); // FEAT-SGT-079 (free50)
     const u64 tick = r.scheduler.CurrentTick();
     {
         std::optional<Scheduler::ListKeyScope> keyed; // FEAT-SGT-079 (S3)
@@ -1708,8 +1736,8 @@ void NativeRenderer::Splice(std::source_location where) {
     }
     CollectTemporalPictures(r.scheduler.GetWorkSemaphore()->KnownGpuTick());
     if (list_pos == 0) Ctx().retired_pipeline_owners.Retire(retire_tick);
-    for (RecordContext* c : {&main_record_context, b_record_context.get()}) {
-        if (c) {
+    for (RecordContext* c : {&main_record_context, b_record_context.get(), more_contexts[2].get(), more_contexts[3].get()}) {
+        if (c) { // free52: owners 2 on too (null below 3)
             c->retired_pipeline_owners.Collect(r.scheduler.GetWorkSemaphore()->KnownGpuTick(),
                 [&](auto owners) { r.pipeline_cache.ReleaseCompletedPipelineOwners(std::move(owners)); });
         }
@@ -2194,7 +2222,7 @@ static constexpr std::array<const char*, Native::LockTime::FreeReads> kFreeReadN
     "write-back already queued (list read)", "one-off or no pipeline (free6)", "draw tail past the pipeline (free6)",
     "indirect arguments (free7)", "display, HUD map, DLSS, composition or dump (free7)",
     "map lock taken exclusively (free7)", "rare work: stand-in, depth twin, hi-res UI (free7)",
-    "past the bindings (free7)"};
+    "past the bindings (free7)", "a preamble step (free50 OPEN_EARLY)"};
 // FEAT-SGT-079 (ordered1): the ordered bits' names, in lock_time.h's order.
 static constexpr std::array<const char*, Native::LockTime::OrdBits> kOrdBitNames{
     "region", "mirror", "buffer generation", "registry", "view", "pipeline", "sampler",
@@ -2689,7 +2717,8 @@ void NativeRenderer::FreeFrame() {
     const u64 frames = to.frames - from.frames;
     const double per = frames ? double(frames) : 1.0;
     const auto ms = [&](u64 ticks) { return double(ticks) / ticks_per_ns / 1e6 / per; };
-    std::array<std::array<u64, 4>, 2> rec{}; // by owner: turn, queue, in jobs, lock wait
+    // FEAT-SGT-079 (free52): by owner, every recorder the pipe runs (was the first two).
+    std::array<std::array<u64, 4>, ContextsMax> rec{}; // by owner: turn, queue, in jobs, lock wait
     std::array<u64, 3> seq{};
     const u32 slots = std::min<u32>(L::g_slot_count.load(std::memory_order_relaxed), u32(L::kSlots));
     for (u32 i = 0; i < slots; ++i) {
@@ -2697,7 +2726,7 @@ void NativeRenderer::FreeFrame() {
         const u8 owner = L::g_slots[i].owner.load(std::memory_order_relaxed);
         std::array<u64, 7> d{};
         for (u32 k = 0; k < 7; ++k) d[k] = to.slot[i][k] - from.slot[i][k];
-        if (kind == L::KindRecorder && owner < 2) {
+        if (kind == L::KindRecorder && owner < ContextsMax) {
             for (u32 k = 0; k < 4; ++k) rec[owner][k] += d[k];
         } else if (kind == L::KindSequencer) {
             seq[0] += d[4], seq[1] += d[5], seq[2] += d[6];
@@ -2707,6 +2736,12 @@ void NativeRenderer::FreeFrame() {
         return fmt::format("in jobs {:.3f}, turn wait {:.3f}, queue wait {:.3f}, lock wait {:.3f}", ms(rec[o][2]),
                            ms(rec[o][0]), ms(rec[o][1]), ms(rec[o][3]));
     };
+    // free52: "recorder B" carries the owners past it ("; recorder C ..."), so the line is as before at two.
+    std::string owners_past_a = owner_text(1);
+    const u32 rec_owners = std::min<u32>(AmdGpu::DrawPipe::OwnerCount(), ContextsMax);
+    for (u32 o = 2; o < rec_owners; ++o) {
+        owners_past_a += fmt::format("; recorder {} {}", char('A' + o), owner_text(o));
+    }
     LOG_WARNING(Render_Vulkan,
                 "FEAT-SGT-079 free4 phase: level {}{} for {:.1f} s: {} frames, {:.3f} ms a frame (frame clock) | ms a "
                 "frame: recorder A {}; recorder B {}; sequencer busy {:.3f} (following {:.3f}), idle {:.3f}; GC "
@@ -2721,7 +2756,7 @@ void NativeRenderer::FreeFrame() {
                 "than the picture's last write left out {} (free32: earlier jobs' fills recorded at their own job instead {}; free33: textures copied in by an earlier job's write after a later bind {}, copies holding a later job's version only as of their job {}; free34: mirror bind attempts read in place for a later job's fill {} (a retried bind counts again; of them after a later job's page take, in place reads the CPU's rewrite, which may be newer than the job's bytes {}, with CPU writes pending again {}), mirror fills with no job {}; 5: region reads of a later job's make bound from the region it took in {}, read in place {}, bound as before: mixed sources {}, CPU pages due, none kept or a long chain {}; region binds after a later job's page take {}, at or above the job of a higher make it took in {}, reads of one this job wrote {}; left out by kind: over textures of memory fills {} copies {} storage writes {}, over drawn targets {} {} {}; of them partial {} whole {} over reused pictures {}; 6 (free36): later jobs' regions taken in by a make for a read {} a write {}; makes with kept sources for them: with CPU pages those regions took copied from guest memory {} (pages {}, runs {}, of the pages GPU-written {}), none to copy {}; prepared draws turned down for a later region {}, memo hits sent to the full lookup for one {}; 7 (free37): reads whose make was refused over a later region {}, bound to their own buffer {}, own buffer not possible (taken in as before) {}, own buffers' pages copied from guest memory over a source {}; uses that copied in pages a later job took {} (pages {}, GPU-written {}), pages taken not whole (not copied again) {} (free39: imported parts {}, downloads only {}, snapshot with downloads {}, changed runs {}); partial fills from a target's start recorded at their job {}; 8 (free39): fast clears set with no ring by what was missing: no recorder context {}, no list open {}, a ring not an owner's {}, of them from a dispatch {}; pictures a later job retired found by a lower job's lookup {}; 9 (free40): uses that copied in a later job's changed runs {} (pages {}, bytes {}), mirror binds made as of the job {} (pages copied in {}), mirror binds still read in place {}) | {} || free6: {}",
                 level, fell && level != 1 ? " (fell back to 1 during the phase; free7: resumed at its end)" : "",
                 wall_ns / 1e9, frames, frames ? wall_ns / 1e6 / double(frames) : 0.0, owner_text(0),
-                owner_text(1), ms(seq[0]), ms(seq[1]), ms(seq[2]),
+                owners_past_a, ms(seq[0]), ms(seq[1]), ms(seq[2]),
                 double(to.push_wait_ns - from.push_wait_ns) / 1e6 / per,
                 merge_follow.phase_lists.exchange(0, std::memory_order_relaxed),
                 merge_follow.phase_back.exchange(0, std::memory_order_relaxed),
@@ -3094,7 +3129,8 @@ static void ReportLockTime() {
             const u64 making = d[L::GcWaits];
             const u32 st = L::GcWaits + 4;
             std::string starved;
-            for (u32 o = 0; o < 2; ++o) { // the owners with a queue today
+            for (u32 o = 0; o < L::kGcOwners; ++o) { // free50: every owner counted that had jobs pushed while idle (N)
+                if (o >= 2 && d[st + 5 * L::kGcOwners + o] == 0) continue; // owners 0 and 1 always printed
                 const auto part = [&](u32 k) { return ms(d[st + o * 5 + k]); };
                 starved += fmt::format("{}owner {}: {:.1f} jobs, {:.3f} ms = decoding and other owners' jobs {:.3f} "
                                        "({:.1f} of them) + a queue full {:.3f} + drains {:.3f} + flip {:.3f} + the game {:.3f}",
@@ -3103,18 +3139,25 @@ static void ReportLockTime() {
                                        double(d[st + 6 * L::kGcOwners + o]) / per, part(1), part(2),
                                        part(3), part(4));
             }
+            // FEAT-SGT-079 (free52): the queue-space wait of every owner the pipe runs; "owner 1" carries the
+            // owners past it (", owner 2 ..."), so the line is as before at two. GcPush has room for 4.
+            std::string push_past_0 = fmt::format("{:.3f}", ms(d[L::GcPush + 1]));
+            const u32 push_owners = std::min<u32>(AmdGpu::DrawPipe::OwnerCount(), 4);
+            for (u32 o = 2; o < push_owners; ++o) {
+                push_past_0 += fmt::format(", owner {} {:.3f}", o, ms(d[L::GcPush + o]));
+            }
             LOG_WARNING(Render_Vulkan,
                         "FEAT-SGT-079 lock time, GC thread (ms a frame): working {:.3f} = making and dealing "
                         "draw/dispatch jobs {:.3f} ({:.1f} made; of it pipeline selection {:.3f}, {:.1f} selected) + decoding and "
                         "other jobs {:.3f}; waiting for "
-                        "queue space: owner 0 {:.3f}, owner 1 {:.3f}; waiting for the recorders to run dry "
+                        "queue space: owner 0 {:.3f}, owner 1 {}; waiting for the recorders to run dry "
                         "(drains) {:.3f}; for a flip's VO label {:.3f}; for the game's submits {:.3f} | jobs "
                         "pushed {:.1f} | the game held in the driver's WaitGpuIdle (until the GpuIdle job after the frame's work) "
                         "{:.3f} in {:.1f} holds of {:.1f} calls | pushed while the owner's recorder looked for work (its spin or sleep; the "
                         "time since the previous push to that owner, against its queue wait): {} | CPU {:.3f} of wall {:.3f} (label waits spin inside working){}",
                         ms(busy), ms(making), double(d[L::GcWaits + 1]) / per, ms(d[kGc42]),
                         double(d[kGc42 + 1]) / per, ms(busy > making ? busy - making : 0),
-                        ms(d[L::GcPush + 0]), ms(d[L::GcPush + 1]), ms(d[L::GcDrain]), ms(d[L::GcFlip]),
+                        ms(d[L::GcPush + 0]), push_past_0, ms(d[L::GcDrain]), ms(d[L::GcFlip]),
                         ms(d[L::GcGame]), double(d[L::GcWaits + 2]) / per, ms(d[kGc42 + 2]),
                         double(d[kGc42 + 3]) / per, double(d[kGc42 + 4]) / per, starved,
                         double(d[kGcCpu]) / 1e4 / per, wall_ns / 1e6 / per, level_tag);
@@ -3122,15 +3165,16 @@ static void ReportLockTime() {
     }
     { // FEAT-SGT-079 (free44): the selection memo, and the turn's waits by the kind of job waited for
         constexpr u32 K = L::kTurnKinds;
-        constexpr u32 T = 2 + 4 * K;
+        constexpr u32 R = u32(L::g_turn_kind.size()); // free50: every recorder slot (N)
+        constexpr u32 T = 2 + 2 * R * K;
         static std::array<u64, T> seen{};
         std::array<u64, T> cur{};
         cur[0] = L::g_gc.memo_hits.load(std::memory_order_relaxed);
         cur[1] = L::g_gc.memo_misses.load(std::memory_order_relaxed);
-        for (u32 r = 0; r < 2; ++r) {
+        for (u32 r = 0; r < R; ++r) {
             for (u32 k = 0; k < K; ++k) {
                 cur[2 + r * K + k] = L::g_turn_kind[r].ticks[k].load(std::memory_order_relaxed);
-                cur[2 + 2 * K + r * K + k] = L::g_turn_kind[r].waits[k].load(std::memory_order_relaxed);
+                cur[2 + R * K + r * K + k] = L::g_turn_kind[r].waits[k].load(std::memory_order_relaxed);
             }
         }
         std::array<u64, T> d{};
@@ -3139,10 +3183,13 @@ static void ReportLockTime() {
         static constexpr std::array<const char*, K> names{"unknown", "draw A", "draw B", "dispatch", "label",
                                                           "copy", "record", "safe record", "other thread"};
         std::string kinds;
-        for (u32 r = 0; r < 2; ++r) {
-            kinds += fmt::format("{}recorder {}:", r ? "; " : "", r ? "B" : "A");
+        for (u32 r = 0; r < R; ++r) {
+            u64 any = 0;
+            for (u32 k = 0; k < K; ++k) any += d[2 + R * K + r * K + k];
+            if (any == 0) continue; // free50: the slots that waited
+            kinds += fmt::format("{}recorder {}:", kinds.empty() ? "" : "; ", char('A' + r));
             for (u32 k = 0; k < K; ++k) {
-                const u64 n = d[2 + 2 * K + r * K + k];
+                const u64 n = d[2 + R * K + r * K + k];
                 if (n == 0) continue;
                 kinds += fmt::format(" {} {:.3f} ({:.1f})", names[k], ms(d[2 + r * K + k]), double(n) / per);
             }
@@ -3152,6 +3199,131 @@ static void ReportLockTime() {
                     "misses {:.1f} | turn waits by the kind of job waited for (ms, count): {}{}",
                     PipelineCache::SelectMemoOn() ? 1 : 0, double(d[0]) / per, double(d[1]) / per, kinds, level_tag);
         NativeRenderer::MemoMarkReport(per, level_tag); // FEAT-SGT-079 (free47)
+    }
+    { // FEAT-SGT-079 (free56): where the GC thread's selections go (lock_time.h SelPart), each part's own time
+        constexpr u32 P = L::SelParts;
+        static std::array<u64, 2 * P + 4> seen{};
+        std::array<u64, 2 * P + 4> cur{};
+        for (u32 k = 0; k < P; ++k) {
+            cur[k] = L::g_sel.ticks[k].load(std::memory_order_relaxed);
+            cur[P + k] = L::g_sel.n[k].load(std::memory_order_relaxed);
+        }
+        cur[2 * P + 0] = L::g_sel.draws.load(std::memory_order_relaxed);
+        cur[2 * P + 1] = L::g_sel.indirect.load(std::memory_order_relaxed);
+        cur[2 * P + 2] = L::g_sel.quads.load(std::memory_order_relaxed);
+        cur[2 * P + 3] = L::g_sel.dispatches.load(std::memory_order_relaxed);
+        std::array<u64, 2 * P + 4> d{};
+        for (u32 k = 0; k < d.size(); ++k) d[k] = cur[k] - seen[k];
+        seen = cur;
+        if (d[L::SelDraw] + d[L::SelDispatch] != 0) {
+            const auto t = [&](L::SelPart p) { return d[p]; };
+            const auto own = [](u64 whole, u64 parts) { return whole > parts ? whole - parts : 0; };
+            const u64 whole = t(L::SelDraw) + t(L::SelDispatch);
+            const u64 selection_own =
+                own(whole, t(L::SelLockWait) + t(L::SelLookup) + t(L::SelKeepAlive) + t(L::SelStageCopy));
+            const u64 lookup_own = own(t(L::SelLookup), t(L::SelKey) + t(L::SelMap));
+            const u64 key_own = own(t(L::SelKey), t(L::SelProgram) + t(L::SelVertexFmt));
+            const u64 program_own = own(t(L::SelProgram), t(L::SelWalk) + t(L::SelCompare) + t(L::SelRuntime));
+            const u64 selections = d[P + L::SelDraw] + d[P + L::SelDispatch];
+            u64 scopes = 0;
+            for (u32 k = 0; k < P; ++k) scopes += d[P + k];
+            const auto us_each = [&](u64 ticks, u64 n) { return n ? ms(ticks) * 1000.0 / (double(n) / per) : 0.0; };
+            LOG_WARNING(Render_Vulkan,
+                        "FEAT-SGT-079 free56 GC selection parts (ms a frame, own time; LOCKTIME): selections {:.1f} "
+                        "(draws {:.1f}, indirect {:.1f}, quad lists {:.1f}, dispatches {:.1f}) in {:.3f} (draws {:.3f}, "
+                        "dispatches {:.3f}; {:.2f} us each) = lookup lock wait {:.3f} + translation search: walk "
+                        "(RefreshFlatBuf) {:.3f} ({:.1f}), specialization compare {:.3f} ({:.1f}), runtime info (free57) "
+                        "{:.3f}, the search's own {:.3f} ({:.1f} searches) + key's own {:.3f} (vertex formats from V#s {:.3f}) + map/memo/install "
+                        "{:.3f} + lookup's own (passes, polls, translation waits, compute map) {:.3f} + KeepAlive {:.3f} "
+                        "+ stage copy {:.3f} + the selection's own {:.3f} | timer pairs {:.1f} a frame (each about two "
+                        "Ticks reads; not taken out){}",
+                        double(selections) / per, double(d[2 * P + 0]) / per, double(d[2 * P + 1]) / per,
+                        double(d[2 * P + 2]) / per, double(d[2 * P + 3]) / per, ms(whole), ms(t(L::SelDraw)),
+                        ms(t(L::SelDispatch)), us_each(whole, selections), ms(t(L::SelLockWait)), ms(t(L::SelWalk)),
+                        double(d[P + L::SelWalk]) / per, ms(t(L::SelCompare)), double(d[P + L::SelCompare]) / per,
+                        ms(t(L::SelRuntime)), ms(program_own), double(d[P + L::SelProgram]) / per, ms(key_own), ms(t(L::SelVertexFmt)),
+                        ms(t(L::SelMap)), ms(lookup_own), ms(t(L::SelKeepAlive)), ms(t(L::SelStageCopy)),
+                        ms(selection_own), double(scopes) / per, level_tag);
+        }
+    }
+    { // FEAT-SGT-079 (free57): the same-search skip's outcomes and the occlusion entries (lock_time.h SkipKind), a frame
+        static std::array<u64, L::SkipKinds> seen{};
+        std::array<double, L::SkipKinds> d{};
+        for (u32 k = 0; k < L::SkipKinds; ++k) {
+            const u64 now = L::g_skip[k].load(std::memory_order_relaxed);
+            d[k] = double(now - seen[k]) / per;
+            seen[k] = now;
+        }
+        if (d[L::SameHit] + d[L::SameNoRecord] + d[L::SameIneligible] + d[L::SameHash] + d[L::SameRuntime] +
+                d[L::SameTable] + d[L::SameModules] + d[L::SameJobs] + d[L::SameLastFailed] != 0) {
+            LOG_WARNING(Render_Vulkan,
+                        "FEAT-SGT-079 free57 same search (SHADGT_GC_SAME_SKIP, a frame) hits {:.1f}, misses: no record "
+                        "{:.1f}, not eligible {:.1f}, other program {:.1f}, runtime info {:.1f}, program table moved "
+                        "{:.1f}, permutations changed {:.1f}, translations running {:.1f}, last match failed {:.1f}; "
+                        "checked {:.1f}, DISAGREE {:.1f}{}",
+                        d[L::SameHit], d[L::SameNoRecord], d[L::SameIneligible], d[L::SameHash], d[L::SameRuntime],
+                        d[L::SameTable], d[L::SameModules], d[L::SameJobs], d[L::SameLastFailed], d[L::SameChecked],
+                        d[L::SameDisagree], level_tag);
+        }
+        if (d[L::OccFlushes] != 0) { // FEAT-SGT-079 (free58)
+            LOG_WARNING(Render_Vulkan,
+                        "FEAT-SGT-079 free58 occlusion flushes in the sequencer (SHADGT_OCCLUSION_SEQ, a frame): "
+                        "flushes {:.1f}, queries copied {:.1f}, filled visible (not ended by that use in a list "
+                        "spliced before) {:.1f}, begins left out (slot not reset) {:.1f}, resets of another use "
+                        "{:.1f}{}",
+                        d[L::OccFlushes], d[L::OccCopied], d[L::OccVisible], d[L::OccBeginSkipped],
+                        d[L::OccOtherUseReset], level_tag);
+        }
+        if (d[L::OccEvents] != 0 || d[L::OccPredHud] != 0) { // FEAT-SGT-079 (free59)
+            LOG_WARNING(Render_Vulkan,
+                        "FEAT-SGT-079 free59 occlusion book in the sequencer (SHADGT_OCCLUSION_SEQ=2, a frame): ZPASS "
+                        "events {:.1f}, predications set {:.1f}, no slot {:.1f}, not flushable (drawn) {:.1f}, "
+                        "recorded with a HUD list current {:.1f}, draws predicated {:.1f}{}",
+                        d[L::OccEvents], d[L::OccPredSet], d[L::OccPredNoSlot], d[L::OccPredNotFlushed],
+                        d[L::OccPredHud], d[L::OccDrawsPredicated], level_tag);
+        }
+    }
+    { // FEAT-SGT-079 (free49): the opened draws' preamble under `mutex` by recorder slot, the pipeline paths and
+      // the deal's affinity (lock_time.h g_preamble, g_pipe_path)
+        std::string pre;
+        for (u32 r = 0; r < L::kFreeRecorders; ++r) {
+            const u64 ticks = L::g_preamble[r].ticks.exchange(0, std::memory_order_relaxed);
+            const u64 draws = L::g_preamble[r].draws.exchange(0, std::memory_order_relaxed);
+            if (draws == 0) continue;
+            pre += fmt::format("{}slot {}: {:.3f} ms in {:.1f} draws", pre.empty() ? "" : "; ", r, ms(ticks),
+                               double(draws) / per);
+        }
+        // FEAT-SGT-079 (free50): the early draws' preamble takes by step (lock_time.h PreambleStep).
+        static constexpr std::array<const char*, L::PreambleSteps> step_names{
+            "arena", "sidecar", "due ops", "filter", "prepared", "given back", "not opened", "deal retires",
+            "deal gate", "deal context", "deal rule", "deal hand-over", "gate splice", "ahead books"};
+        std::string steps;
+        for (u32 k = 0; k < L::PreambleSteps; ++k) {
+            if (const u64 n = L::g_preamble_take[k].exchange(0, std::memory_order_relaxed)) {
+                steps += fmt::format("{}{} {:.1f}", steps.empty() ? "" : ", ", step_names[k], double(n) / per);
+            }
+        }
+        if (!steps.empty()) pre += fmt::format(" | OPEN_EARLY takes by step: {}", steps);
+        std::array<u64, 7> path{};
+        for (u32 k = 0; k < path.size(); ++k) path[k] = L::g_pipe_path[k].exchange(0, std::memory_order_relaxed);
+        LOG_WARNING(Render_Vulkan,
+                    "FEAT-SGT-079 free49 (a frame): opened draws' preamble under `mutex` (take to Open): {} | "
+                    "recorders' pipelines: the command thread's selection {:.1f}, the shared lookup {:.1f} "
+                    "(SHADGT_LOOKUP_SLOTS={}), the full lookup {:.1f} | the deal's chunks (SHADGT_RECORDER_B_AFFINITY): "
+                    "on last owner as the cost picked {:.1f}, kept against the cost {:.1f}, moved {:.1f}, no entry {:.1f} | draws running counted by slot "
+                    "(SHADGT_RECORDER_B_RUNNING_SLOTS={}){}",
+                    pre.empty() ? std::string{"none"} : pre, double(path[0]) / per, double(path[1]) / per,
+                    LookupLock::SlotsOn() ? 1 : 0, double(path[2]) / per, double(path[3]) / per,
+                    double(path[4]) / per, double(path[5]) / per, double(path[6]) / per, L::RunningSlotsOn() ? 1 : 0,
+                    level_tag);
+    }
+    { // FEAT-SGT-079 (free51): why the deal's affinity found no entry
+        std::array<u64, L::AffinityMisses> am{};
+        for (u32 k = 0; k < am.size(); ++k) am[k] = L::g_affinity_miss[k].exchange(0, std::memory_order_relaxed);
+        LOG_WARNING(Render_Vulkan,
+                    "FEAT-SGT-079 free51 (a frame): the deal's no-entry chunks: slot empty {:.1f}, another tag {:.1f}, "
+                    "this frame's {:.1f}, too old {:.1f}{}",
+                    double(am[0]) / per, double(am[1]) / per, double(am[2]) / per, double(am[3]) / per, level_tag);
     }
     since = now;
     since_ticks = now_ticks;

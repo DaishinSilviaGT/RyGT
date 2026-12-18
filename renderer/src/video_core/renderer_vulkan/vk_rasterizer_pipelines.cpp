@@ -28,7 +28,11 @@ const GraphicsPipeline* Rasterizer::AcquireBuiltPipelineShared(
     if (every <= 1) {
         return nullptr;
     }
-    const bool full_turn = shared_lookup_turn.fetch_add(1, std::memory_order_relaxed) % every == 0;
+    // FEAT-SGT-079 (free49, SHADGT_LOOKUP_SLOTS=1): a draw that skips the turn does not move the shared count
+    // (its answer is not used).
+    const bool slots = LookupLock::SlotsOn();
+    const bool full_turn =
+        !(slots && skip_turn) && shared_lookup_turn.fetch_add(1, std::memory_order_relaxed) % every == 0;
     if ((full_turn && !skip_turn) || pipeline_cache.PrewarmPending()) {
         return nullptr;
     }
@@ -64,7 +68,16 @@ const GraphicsPipeline* Rasterizer::AcquireBuiltPipelineShared(
     if (!InstallDrawStages(pipeline, stages, false)) {
         return nullptr;
     }
-    shared_lookup_draws.fetch_add(1, std::memory_order_relaxed);
+    if (slots) { // free49: this thread's count, added every 64th (a report's count, CountSharedLookups)
+        static thread_local u32 t_draws = 0;
+        if (++t_draws == 64) {
+            shared_lookup_draws.fetch_add(t_draws, std::memory_order_relaxed);
+            t_draws = 0;
+        }
+    } else {
+        shared_lookup_draws.fetch_add(1, std::memory_order_relaxed);
+    }
+    Native::LockTime::Count(Native::LockTime::g_pipe_path[1]); // FEAT-SGT-079 (free49)
     if (owner) {
         *owner = std::move(keepalive);
     }
@@ -170,6 +183,7 @@ const GraphicsPipeline* Rasterizer::AcquireGraphicsPipeline(const DrawIndirectPa
             // lock could take `mutex` there, against the order).
             if (!verify || Rec().read_capture || Native::LockTime::FreeLock::Unlocked() ||
                 ++select_verify_count % 64 != 0) {
+                Native::LockTime::Count(Native::LockTime::g_pipe_path[0]); // FEAT-SGT-079 (free49)
                 if (owner) *owner = selected_owner;
                 return pipeline;
             }
@@ -226,6 +240,7 @@ const GraphicsPipeline* Rasterizer::AcquireGraphicsPipeline(const DrawIndirectPa
         return built; // PERF-415
     }
     Native::LockTime::NoteFreeRead(Native::LockTime::FreePipelineFull); // FEAT-SGT-079 (free1)
+    Native::LockTime::Count(Native::LockTime::g_pipe_path[2]); // FEAT-SGT-079 (free49)
     std::array<SelectedStage, Shader::MaxStageTypes> stages{};
     const GraphicsPipeline* pipeline;
     {

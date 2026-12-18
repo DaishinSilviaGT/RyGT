@@ -297,6 +297,7 @@ Shader::Info& PipelineCache::MatchInfo(const Shader::Info& cached) {
 thread_local PipelineCache::SelectMemo PipelineCache::t_memo{}; // FEAT-SGT-079 (free44)
 
 const GraphicsPipeline* PipelineCache::PipelineForCurrentKey(const DrawIndirectParams params) {
+    const Native::LockTime::SelScope sel_part{Native::LockTime::SelMap}; // FEAT-SGT-079 (free56)
     // FEAT-SGT-079 (free44, SHADGT_GC_SELECT_MEMO=1): the selection's last key. Only on the selecting
     // thread, for its own registers, and not while an adopted pipeline waits for its first draw (that
     // draw stores it again, below).

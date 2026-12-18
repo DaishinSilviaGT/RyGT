@@ -1302,7 +1302,7 @@ void NativeRenderer::KeepsFlush() {
     item.at = from;
     Stream* const s = t_ctx ? &t_ctx->stream : nullptr;
     CommandRing* const ring = s && s->list ? s->cmd.Ring() : nullptr;
-    const bool own = ring && (ring == a_ring.get() || ring == b_ring.get()); // as MapEmit decides
+    const bool own = IsOwnRing(ring); // as MapEmit decides
     item.met = !own;
     KeepAdd(g_keep.flushes);
     KeepAdd(own ? g_keep.marked : g_keep.no_ring);

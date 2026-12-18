@@ -2456,6 +2456,9 @@ void VulkanCommandList::BeginHere() {
         .flags = vk::CommandBufferUsageFlagBits::eOneTimeSubmit,
         .pInheritanceInfo = level == CommandListLevel::Secondary ? &inheritance : nullptr,
     });
+    // FEAT-SGT-079 (free56, SHADGT_STALL_BOOK): a list's new generation; begun again while its last run is pending
+    // is counted (vk_lost_book.h ListBegun).
+    if (level == CommandListLevel::Secondary) Vulkan::LostBook::ListBegun(static_cast<VkCommandBuffer>(cmd));
 #ifndef NDEBUG
     // Deferred replay owns only the Vulkan command buffer. Recorder-side
     // pipeline and timing bookkeeping is never written on this thread.

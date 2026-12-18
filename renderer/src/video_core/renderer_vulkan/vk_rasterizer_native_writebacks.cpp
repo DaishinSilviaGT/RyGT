@@ -1339,7 +1339,7 @@ CommandRing* NativeRenderer::S5Ring(Stream& s) {
         books->no_list.fetch_add(1, std::memory_order_relaxed);
         return nullptr;
     }
-    if (!ring || (ring != a_ring.get() && ring != b_ring.get())) {
+    if (!IsOwnRing(ring)) {
         books->no_ring.fetch_add(1, std::memory_order_relaxed);
         return nullptr;
     }
@@ -1352,7 +1352,7 @@ void NativeRenderer::S5Mark(Stream& s, S5Note&& note) {
         return;
     }
     S5Books* const books = s5_books.load(std::memory_order_relaxed);
-    note.owner = ring == b_ring.get() ? 1 : 0;
+    note.owner = RingOwner(ring); // FEAT-SGT-079 (free52): by index (b_ring 1, as before)
     const u32 owner = note.owner;
     const bool copies = note.kind == S5WbCopied;
     const u64 copied = note.list.size();

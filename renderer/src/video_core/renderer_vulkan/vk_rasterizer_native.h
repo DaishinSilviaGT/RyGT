@@ -85,7 +85,7 @@ namespace AmdGpu {
 union Regs;
 /// FEAT-SGT-079 (free17): DrawPipe::BookOwners, for the mark book's per-owner arrays here (checked
 /// against it where draw_pipe.h is included).
-inline constexpr unsigned MarkBookOwners = 2;
+inline constexpr unsigned MarkBookOwners = 4; // FEAT-SGT-079 (free52): DrawPipe::MaxOwners (owners past the count stay 0)
 }
 
 namespace Shader {
@@ -2567,6 +2567,12 @@ private:
     /// prepared draw the current draw binds from.
     std::vector<PreparedDraw*> binder_held;
     void ReleaseBinderHeld();
+    /// FEAT-SGT-079 (free50): late_bound_done's and binder_held's sizes together, set by their writers
+    /// (all under `mutex`) for a draw without it (OPEN_EARLY) to look at; it takes `mutex` when some wait.
+    std::atomic<u32> prepared_backlog{0};
+    void NotePreparedBacklog() {
+        prepared_backlog.store(u32(late_bound_done.size() + binder_held.size()), std::memory_order_release);
+    }
     /// FIX-GTS-393: the recorder, for parallel recording: whether `info` (buffer info
     /// `info_index` of the prepared draw) binds bytes of the arena that hold until the GPU ran
     /// the list being recorded (their segments are marked for it again).
@@ -2650,9 +2656,47 @@ private:
         std::vector<OcclusionQueryBook::Flush> flushes;
         u32 predicate = OcclusionQueryBook::NoSlot;
         bool inverted = false; ///< draws if nothing passed (GNM's action 0)
+        // FEAT-SGT-079 (free58, SHADGT_OCCLUSION_SEQ=1, off by default): the Vulkan side of the slots is decided
+        // where the commands are replayed (the sequencer, in the order the lists run on the GPU), not where they
+        // are recorded: a slot's query is begun only if it is reset, its count is copied (with WAIT) only if the
+        // flush's own use ended it in a list run before, else its word is filled with 1 (visible).
+        struct SeqSlot {
+            u32 begun = 0; ///< the use whose begin was replayed; 0: reset, free to begin
+            u32 ended = 0; ///< the use whose end was replayed
+            VkCommandBuffer ended_in = VK_NULL_HANDLE; ///< the command buffer the end went into
+        };
+        struct SeqFlush {
+            u32 slot;
+            u32 use;     ///< the use the book flushes (uses[slot] when taken)
+            u32 query; ///< the book's fill is the query's count
+        };
+        std::array<u32, Slots> uses{}; ///< record side (the book's lock): the last use a counted draw gave the slot
+        std::array<SeqSlot, Slots> seq{}; ///< replay side only
+        std::vector<SeqFlush> seq_flushes; ///< record side's scratch
+        std::mutex seq_mutex; ///< replay side's; a stream without a ring replays inline on its recorder
+        // FEAT-SGT-079 (free59, SHADGT_OCCLUSION_SEQ=2): the book, `predicate` and `inverted` are the replay
+        // side's too (under seq_mutex); `scope` is the draw being replayed between its begin and end entries.
+        struct SeqScope {
+            u32 query = OcclusionQueryBook::NoSlot;
+            u32 use = 0;
+            bool predicated = false;
+        };
+        SeqScope scope{};
+        std::vector<OcclusionQueryBook::Flush> replay_flushes; ///< replay side's scratch
+        std::vector<SeqFlush> replay_items;                   ///< replay side's scratch
+        std::atomic<u64> events_recorded{0}; ///< record side: ZPASS events recorded (a hint for the pass-end take)
     };
+    /// FEAT-SGT-079 (free58/59): the replay side's flush of `items` (seq_mutex held).
+    static void OcclusionReplayFlush(OcclusionPredication& o, vk::CommandBuffer c, bool into_list, u32 n,
+                                     const OcclusionPredication::SeqFlush* items);
+    /// FEAT-SGT-079 (free59): the replay side takes the book's pending slots and flushes them (seq_mutex held).
+    static void OcclusionReplayTake(OcclusionPredication& o, vk::CommandBuffer c, bool into_list);
+    /// FEAT-SGT-079 (free59): records the replay side's take (SHADGT_OCCLUSION_SEQ=2), outside a pass.
+    void RecordOcclusionTake();
     std::unique_ptr<OcclusionPredication> occlusion; ///< null: off or not supported
     void FlushOcclusion();
+    /// FEAT-SGT-079 (free58): FlushOcclusion's commands decided by the sequencer (SHADGT_OCCLUSION_SEQ=1).
+    void FlushOcclusionSeq(const CmdBuf& cmd, vk::Buffer words);
     /// FIX-SGT-314: around one issue of a draw: its Vulkan occlusion query when a guest query
     /// counts it, and conditional rendering when it is predicated.
     class OcclusionScope;
@@ -2679,6 +2723,7 @@ private:
     struct RecordContext {
         RecordContext();
         ~RecordContext();
+        u8 index = 0; ///< FEAT-SGT-079 (free52): the owner it is (0 main, 1 the second, 2 on the others)
         Stream stream;
         /// GT7-UW: the HUD draws over white, recorded in a list of their own that runs right
         /// after the main one (which draws them over black): neither list switches between the
@@ -2821,6 +2866,33 @@ private:
     /// which the rings' chunks run, and the work that is serial anyway.
     std::unique_ptr<CommandRing> a_ring;
     u64 a_ring_handed = 0;
+    /// FEAT-SGT-079 (free52, SHADGT_RECORDER_COUNT=3): owners from 2 on have a context and a ring of their own,
+    /// as the second has (b_record_context, b_ring); [0] and [1] stay unused. Made with the second context.
+    static constexpr u32 ContextsMax = 4; ///< DrawPipe::MaxOwners
+    std::array<std::unique_ptr<RecordContext>, ContextsMax> more_contexts;
+    std::array<std::unique_ptr<CommandRing>, ContextsMax> more_rings;
+    std::array<u64, ContextsMax> more_rings_handed{};
+    /// free52: whether `ring` is a context's own ring (a_ring, b_ring, or an owner's from 2 on).
+    bool IsOwnRing(const CommandRing* ring) const {
+        if (!ring) return false;
+        if (ring == a_ring.get() || ring == b_ring.get()) return true;
+        for (u32 k = 2; k < ContextsMax; ++k) {
+            if (more_rings[k] && ring == more_rings[k].get()) return true;
+        }
+        return false;
+    }
+    /// free52: the context index an own ring belongs to (b_ring 1, an owner's from 2 on its index, else 0).
+    u32 RingOwner(const CommandRing* ring) const {
+        if (ring && ring == b_ring.get()) return 1;
+        for (u32 k = 2; ring && k < ContextsMax; ++k) {
+            if (more_rings[k] && ring == more_rings[k].get()) return k;
+        }
+        return 0;
+    }
+    /// free52: a context's own ring by index (0 a_ring, 1 b_ring, 2 on more_rings).
+    std::unique_ptr<CommandRing>& OwnRingSlot(u32 index) {
+        return index == 0 ? a_ring : index == 1 ? b_ring : more_rings[std::min(index, ContextsMax - 1)];
+    }
     /// FEAT-SGT-079 (SHADGT_RECORDER_B_RING=3): the order is made downstream. A context that
     /// finishes a list publishes it here under the next chunk number and writes nothing on the
     /// main ring; the command thread runs the chunks in number order as they are published. A
@@ -2849,6 +2921,7 @@ private:
     /// first hand-over (else the second thread's first deal made it and published the first
     /// owner's list from the second thread).
     void MakeSecondContext();
+    RecordContext* DealtContext(); ///< FEAT-SGT-079 (free52): the context a work dealt past the first owner goes to
     /// FEAT-SGT-079 (SHADGT_RECORDER_B_LOCKS=1, count only): main-ring commands recorded and
     /// submits made on the second recorder thread; runs it still opened; submits and GPU feeds it
     /// left to the first owner.
@@ -2922,7 +2995,7 @@ private:
     }
     Scheduler::MergeFollow merge_follow;
     u64 merge_run = 0, merge_seq = 0; ///< under order_mutex
-    std::array<u64, 2> merge_prev_key{};
+    std::array<u64, ContextsMax> merge_prev_key{}; ///< free52: per owner
     /// FEAT-SGT-079 (SHADGT_RECORDER_B_LATE_PUBLISH=<n>, test, with SHADGT_RECORDER_B_FOLLOW=1):
     /// every n-th list the second thread ends at its hand-over is held back, its mark with it,
     /// so the first owner's next list reaches the command thread first. It is published by the
@@ -3134,8 +3207,13 @@ private:
     /// 0 the first recorder thread, 1 the second, -1 any other thread.
     static int ThreadOwner();
     RecordContext* OwnContext(u32 owner) {
-        return owner == 0 ? &main_record_context : owner == 1 ? b_record_context.get() : nullptr;
+        return owner == 0   ? &main_record_context
+               : owner == 1 ? b_record_context.get()
+               : owner < ContextsMax ? more_contexts[owner].get() // FEAT-SGT-079 (free52)
+                                     : nullptr;
     }
+    /// FEAT-SGT-079 (free52): the calling recorder thread's owner index (0 on the first and on any other thread).
+    static u32 RecorderSlotHere();
     const RecordContext* OwnContext(u32 owner) const {
         return const_cast<NativeRenderer*>(this)->OwnContext(owner);
     }
@@ -3454,9 +3532,10 @@ private:
         /// 0 ahead arena, 1 dropped sets, 2 set pools, 3 sets not stored, 4 late-bound sets,
         /// 5 samplers, 6 image views, 7 writebacks queued at a fence
         static constexpr u32 Sites = 8;
-        std::array<std::array<std::atomic<u64>, Sites>, 2> low{}; ///< lowest mark, per context's open list
+        /// lowest mark, per context's open list (free52: room for every context; the check reads 0 and 1)
+        std::array<std::array<std::atomic<u64>, Sites>, ContextsMax> low{};
         std::array<std::atomic<u64>, Sites> made{}, no_list{}, other_open{}, early{}, exact{}, slack{};
-        std::array<std::atomic<u64>, 2> open_tick{};
+        std::array<std::atomic<u64>, ContextsMax> open_tick{};
         std::array<std::atomic<u64>, 3> crossed{}; ///< submits while a list was open: 0, 1, more
         // under `mutex` (Splice)
         u64 last_signal = 0, chunk = 0, chunk_submits = 0;
@@ -3526,7 +3605,7 @@ private:
         static constexpr u64 Size = u64{1} << 16;
         struct Entry {
             u64 id = 0, tick = 0;
-            std::array<u64, 2> need{};
+            std::array<u64, MarkOwners> need{}; ///< free52: per owner (past the count 0)
         };
         std::unique_ptr<Entry[]> table;
         std::mutex mutex;
@@ -3579,15 +3658,17 @@ private:
     /// FEAT-SGT-022 (SHADGT_RECORDER_BINDER=1): the binder threads; null when off.
     /// FEAT-SGT-079: one per record context (0: the main one, 1: the second). A binder has one
     /// producer, and its placeholders replay in its jobs' order from its context's lists.
-    std::array<std::unique_ptr<Native::RecorderBinder<BindJob>>, 2> binders;
+    /// free52: one per context, to the most owners.
+    std::array<std::unique_ptr<Native::RecorderBinder<BindJob>>, ContextsMax> binders;
     u8 ContextIndex() const {
-        return &Ctx() == &main_record_context ? 0 : 1;
+        const RecordContext& c = Ctx();
+        return &c == &main_record_context ? 0 : c.index; // free52: the second's index is 1, as before
     }
     Native::RecorderBinder<BindJob>* CtxBinder() const {
         return binders[ContextIndex()].get();
     }
     bool AnyBinder() const {
-        return binders[0] || binders[1];
+        return binders[0] || binders[1] || binders[2] || binders[3]; // free52: every context's (2 on null below 3)
     }
     /// FEAT-SGT-022: waits until the binder made every bind handed to it (before the recorder
     /// changes what its jobs read: splices, stream swaps, evictions, dropped samplers).

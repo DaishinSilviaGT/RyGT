@@ -139,17 +139,22 @@ DrawPipe::~DrawPipe() {
     if (split) {
         // FEAT-SGT-079: the second thread leaves its loop before the pipe goes; a thread still
         // waiting for the other owner's turn goes on (nothing is queued after the drain).
+        // free52: each other owner's thread, by index.
         {
             std::scoped_lock lk{mutex};
             second_stop = true;
-            second_cv.notify_all();
+            for (u32 o = 1; o < owner_count; ++o) lanes[o].cv.notify_all();
         }
-        a_left.fetch_add(u64{1} << 40);
-        a_left.notify_all();
-        b_ended.fetch_add(u64{1} << 40);
-        b_ended.notify_all();
-        while (second_running.load(std::memory_order_acquire)) {
-            std::this_thread::yield();
+        for (u32 o = 1; o < owner_count; ++o) {
+            lanes[o].left.fetch_add(u64{1} << 40);
+            lanes[o].left.notify_all();
+            lanes[o].ended.fetch_add(u64{1} << 40);
+            lanes[o].ended.notify_all();
+        }
+        for (u32 o = 1; o < owner_count; ++o) {
+            while (lanes[o].running.load(std::memory_order_acquire)) {
+                std::this_thread::yield();
+            }
         }
     }
     if (stage_enabled) {
@@ -182,6 +187,8 @@ void DrawPipe::Push(Work&& work) {
 
 void DrawPipe::Push(Work&& work, JobKind kind, Prepare&& prepare, Work&& order) {
     const u32 push_kind = std::exchange(push_work, u32{0}); // FEAT-SGT-079
+    // FEAT-SGT-079 (free52): the owner of a second-kind job (1 with two owners).
+    const u32 push_to = std::clamp<u32>(std::exchange(push_owner, u32{1}), 1, owner_count - 1);
     t_job_where = 5; // the thread that queues the jobs
     if (stage_enabled) {
         {
@@ -189,7 +196,7 @@ void DrawPipe::Push(Work&& work, JobKind kind, Prepare&& prepare, Work&& order) 
             exclusive = false;
             ++pushed;
             pushed_jobs.store(pushed, std::memory_order_release);
-            NoteJobInfo(pushed, push_kind);
+            NoteJobInfo(pushed, push_kind, push_to);
             ++stats.pushed;
         }
         std::scoped_lock lk{stage_mutex};
@@ -225,37 +232,42 @@ void DrawPipe::Push(Work&& work, JobKind kind, Prepare&& prepare, Work&& order) 
     exclusive = false;
     ++pushed;
     pushed_jobs.store(pushed, std::memory_order_release);
-            NoteJobInfo(pushed, push_kind);
+    NoteJobInfo(pushed, push_kind, push_to);
     ++stats.pushed;
+    const u32 to_owner = split && push_kind == 2 ? push_to : 0; // free52: by index
     if (Native::LockTime::t_gc_thread) [[unlikely]] { // FEAT-SGT-079 (free41): the GC thread's line
-        const bool to_b = split && push_kind == 2;
-        Native::LockTime::GcNotePush(to_b ? 1u : 0u, gc_idle[to_b ? 1 : 0].load(std::memory_order_relaxed));
+        Native::LockTime::GcNotePush(to_owner, gc_idle[to_owner].load(std::memory_order_relaxed));
     }
-    if (split && push_kind == 2) {
-        // The second owner's job, into its own queue. The first owner's leave item goes first
+    if (to_owner != 0) {
+        // Another owner's job, into its own queue. The first owner's leave item goes first
         // when this job starts a run (after the wait for space: the run may have ended meanwhile).
-        if (queue_b.size() >= max_pending) {
+        Lane& lane = lanes[to_owner];
+        if (lane.queue.size() >= max_pending) {
             ++stats.push_waits;
             const auto from = std::chrono::steady_clock::now(); // FEAT-SGT-079 (free4)
-            Native::LockTime::WhereScope where{Native::LockTime::AtPushWait, 1}; // FEAT-SGT-079 (free19)
-            Native::LockTime::GcWaitScope gc_wait{Native::LockTime::GcPush + 1}; // FEAT-SGT-079 (free41)
-            done_cv.wait(lk, [this] { return queue_b.size() < max_pending; });
+            Native::LockTime::WhereScope where{Native::LockTime::AtPushWait, to_owner}; // FEAT-SGT-079 (free19)
+            Native::LockTime::GcWaitScope gc_wait{Native::LockTime::GcPush + to_owner}; // FEAT-SGT-079 (free41)
+            done_cv.wait(lk, [&] { return lane.queue.size() < max_pending; });
             push_wait_ns.fetch_add(u64(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - from).count()), std::memory_order_relaxed);
         }
-        if (!b_open) {
-            b_open = true;
+        // free52 (three owners and more): another non-first owner's open run ends before this job.
+        for (u32 o = 1; o < owner_count; ++o) {
+            if (o != to_owner) EndRunLocked(o, pushed, false);
+        }
+        if (!lane.open) {
+            lane.open = true;
             queue.push_back(Work{});
-            queue_numbers.push_back(pushed | LeaveItem);
+            queue_numbers.push_back(pushed | LeaveItem | (u64(to_owner - 1) << LeaveOwnerShift));
             has_work.store(true, std::memory_order_release);
             if (recorder_waiting) {
                 work_cv.notify_one();
             }
         }
-        queue_b.push_back(std::move(work));
-        queue_b_numbers.push_back(pushed);
-        has_work_b.store(true, std::memory_order_release);
-        if (second_waiting) {
-            second_cv.notify_one();
+        lane.queue.push_back(std::move(work));
+        lane.numbers.push_back(pushed);
+        lane.has_work.store(true, std::memory_order_release);
+        if (lane.waiting) {
+            lane.cv.notify_one();
         }
         return;
     }
@@ -268,19 +280,9 @@ void DrawPipe::Push(Work&& work, JobKind kind, Prepare&& prepare, Work&& order) 
         push_wait_ns.fetch_add(u64(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - from).count()), std::memory_order_relaxed);
     }
     if (split) {
-        if (b_open) {
-            // FEAT-SGT-079: the second owner's run ends before this job, on its own thread,
-            // under this job's number (the job it leaves for).
-            b_open = false;
-            ++b_ends_queued;
-            split_counts.gc_ends.fetch_add(1, std::memory_order_relaxed);
-            queue_b.push_back(Work{});
-            queue_b_numbers.push_back(pushed | EndItem);
-            has_work_b.store(true, std::memory_order_release);
-            if (second_waiting) {
-                second_cv.notify_one();
-            }
-        }
+        // FEAT-SGT-079: another owner's open run ends before this job, on its own thread, under this job's
+        // number (the job it leaves for). free52: each such owner, by index.
+        for (u32 o = 1; o < owner_count; ++o) EndRunLocked(o, pushed, false);
         if (catch_up) {
             split_counts.catch_ups.fetch_add(1, std::memory_order_relaxed);
             queue.push_back(std::move(catch_up));
@@ -296,15 +298,31 @@ void DrawPipe::Push(Work&& work, JobKind kind, Prepare&& prepare, Work&& order) 
     }
 }
 
+void DrawPipe::EndRunLocked(u32 owner, u64 number, bool self) {
+    // FEAT-SGT-079 (free52): what Push and the second thread did for the second owner, for owner `owner`.
+    Lane& lane = lanes[owner];
+    if (!lane.open) return;
+    lane.open = false;
+    ++lane.ends_queued;
+    (self ? split_counts.self_ends : split_counts.gc_ends).fetch_add(1, std::memory_order_relaxed);
+    lane.queue.push_back(Work{});
+    lane.numbers.push_back(number | EndItem);
+    if (self) return; // on its own thread, which takes it next
+    lane.has_work.store(true, std::memory_order_release);
+    if (lane.waiting) {
+        lane.cv.notify_one();
+    }
+}
+
 DrawPipe::AheadCounts DrawPipe::ahead_counts; // FEAT-SGT-079
 
-void DrawPipe::NoteAhead(u64 number, u32 work, bool run_start) noexcept {
+void DrawPipe::NoteAhead(u64 number, u32 work, u32 job_owner, bool run_start) noexcept {
     // FEAT-SGT-079 (SHADGT_RECORDER_B_AHEAD, counted in turn): a job's anchor is the last job before
     // it that is not a draw inside a pass after its first (dispatches, every other job, a pass's
     // first draw). Only the other owners' jobs after the anchor could be left behind by a recorder
     // that starts this one early; the anchor itself it would wait for.
     const bool pass_first = std::exchange(push_pass_first, false);
-    const u32 owner = work == 2 ? 1u : 0u; // the deal's owners
+    const u32 owner = job_owner; // the deal's owners (free52: by index)
     auto& c = ahead_counts;
     const auto add = [](std::atomic<u64>& v, u64 n = 1) { v.fetch_add(n, std::memory_order_relaxed); };
     add(c.jobs);
@@ -317,7 +335,7 @@ void DrawPipe::NoteAhead(u64 number, u32 work, bool run_start) noexcept {
         push_anchor_kind = pass_first ? 1 : work == 3 ? 2 : 3;
     } else {
         add(c.after_anchor);
-        for (u32 other = 0; other < push_owner_jobs.size(); ++other) {
+        for (u32 other = 0; other < owner_count; ++other) { // free52: the owners that run
             if (other != owner) {
                 available += push_owner_jobs[other] - push_at_anchor[other];
             }
@@ -388,11 +406,11 @@ void DrawPipe::NoteAheadStart(u32 me, u64 number) noexcept {
     }
     last_run = run;
     t_ahead_run = run; // FEAT-SGT-079 (SHADGT_RECORDER_B_MAP): the same sample, kept for the run
-    for (u32 o = 0; o < jobs_done.size(); ++o) {
+    for (u32 o = 0; o < owner_count; ++o) { // free52: the owners that run
         t_ahead_done[o] = OwnerJobsDone(o);
     }
     u64 remaining = 0;
-    for (u32 o = 0; o < jobs_done.size(); ++o) {
+    for (u32 o = 0; o < owner_count; ++o) {
         if (o != me) {
             const u64 before = OwnerJobsBefore(o, number);
             remaining += before - std::min(before, OwnerJobsDone(o));
@@ -414,19 +432,29 @@ void DrawPipe::NoteAheadStart(u32 me, u64 number) noexcept {
     add(c.remaining_hist[remaining < 16 ? 0 : remaining < 48 ? 1 : 2]);
 }
 
-void DrawPipe::EnableSecondQueue(SecondQueueHooks hooks) {
+void DrawPipe::EnableSecondQueue(SecondQueueHooks hooks, u32 owners) {
     std::scoped_lock lk{mutex};
     split_hooks = std::move(hooks);
     split = true;
     first_pipe.store(this, std::memory_order_release); // FEAT-SGT-079 (free4)
-    second_running.store(true, std::memory_order_release);
+    // FEAT-SGT-079 (free52): more than two owners only with the job books (each owner's count before a job).
+    // The books first, then the count (a release store): a thread that reads the count reads them.
+    const u32 count = owners > 2 && job_before ? std::min(owners, MaxOwners) : 2;
+    for (u32 o = 2; o < count; ++o) {
+        job_before_owner[o] = std::make_unique<std::atomic<u64>[]>(JobInfoSize);
+    }
+    if (count > 2) job_owner_ix = std::make_unique<std::atomic<u8>[]>(JobInfoSize);
+    for (u32 o = 1; o < count; ++o) {
+        lanes[o].running.store(true, std::memory_order_release);
+    }
+    owner_count.store(count, std::memory_order_release);
 }
 
 DrawPipe::SplitStats DrawPipe::TakeSplitStats() {
     SplitStats s;
     const auto take = [](std::atomic<u64>& v) { return v.exchange(0, std::memory_order_relaxed); };
     auto& c = split_counts;
-    for (u32 i = 0; i < 2; ++i) {
+    for (u32 i = 0; i < MaxOwners; ++i) { // free53: every owner
         s.taken[i] = take(c.taken[i]);
         s.waits[i] = take(c.waits[i]);
         s.wait_us[i] = take(c.wait_us[i]);
@@ -450,7 +478,7 @@ void DrawPipe::WaitTurn(u32 me, u64 number) {
         u64 number;
         u64 from = Native::LockTime::Timed() ? Native::LockTime::Ticks() : 0;
         ~KindTime() {
-            if (!from || me > 1) return;
+            if (!from || me >= Native::LockTime::g_turn_kind.size()) return; // free50: N slots
             const u64 kind = std::min<u64>(JobInfoOf(number) & 0xff, Native::LockTime::kTurnKinds - 1);
             auto& t = Native::LockTime::g_turn_kind[me];
             t.ticks[kind].fetch_add(Native::LockTime::Ticks() - from, std::memory_order_relaxed);
@@ -460,9 +488,11 @@ void DrawPipe::WaitTurn(u32 me, u64 number) {
     // FEAT-SGT-079 (SHADGT_RECORDER_B_QUEUE): in turn. The other owner has ended every run before
     // this item (its end or leave item was queued before this one), then its mark covers its
     // jobs before this one. Outside every lock: a short spin, then a wait on the counter.
+    // free52: the first owner waits for every other owner's runs before this item; any other owner for the
+    // first owner's leave item that starts its own run (never for a third owner: no order rule among them).
     const auto turn = [&] {
-        return me == 0 ? b_ended.load(std::memory_order_acquire) >= a_left_local
-                       : a_left.load(std::memory_order_acquire) > b_ended_local;
+        if (me == 0) return FirstHoldsTurn();
+        return lanes[me].left.load(std::memory_order_acquire) > lanes[me].ended_local;
     };
     if (!turn()) {
         const auto start = std::chrono::steady_clock::now();
@@ -492,7 +522,18 @@ void DrawPipe::WaitTurn(u32 me, u64 number) {
                 std::this_thread::yield();
                 continue;
             }
-            auto& counter = me == 0 ? b_ended : a_left;
+            // free52: the first owner waits on the first owner whose runs before it have not ended.
+            u32 lane_of = me;
+            if (me == 0) {
+                lane_of = 1;
+                for (u32 o = 1; o < owner_count; ++o) {
+                    if (lanes[o].ended.load(std::memory_order_acquire) < lanes[o].left_local) {
+                        lane_of = o;
+                        break;
+                    }
+                }
+            }
+            auto& counter = me == 0 ? lanes[lane_of].ended : lanes[lane_of].left;
             const u64 seen = counter.load(std::memory_order_acquire);
             if (turn()) {
                 break;
@@ -510,15 +551,20 @@ void DrawPipe::WaitTurn(u32 me, u64 number) {
     // The mark: the other owner's lists before this item are published. It stands still once the
     // other owner has ended its run, so a short one is counted, not waited for (a refused
     // hand-over leaves a list open, as it does today).
-    const u32 other = 1 - me;
-    const u64 need = OwnerJobsBefore(other, number);
-    if (OwnerMark(other) < need) {
-        for (u32 spins = 0; spins < 1024 && OwnerMark(other) < need; ++spins) {
-            _mm_pause();
-        }
+    // free52: each other owner, by index (two owners: the other one, as before).
+    bool short_mark = false;
+    for (u32 other = 0; other < owner_count; ++other) {
+        if (other == me) continue;
+        const u64 need = OwnerJobsBefore(other, number);
         if (OwnerMark(other) < need) {
-            split_counts.mark_short[me].fetch_add(1, std::memory_order_relaxed);
+            for (u32 spins = 0; spins < 1024 && OwnerMark(other) < need; ++spins) {
+                _mm_pause();
+            }
+            short_mark = short_mark || OwnerMark(other) < need;
         }
+    }
+    if (short_mark) {
+        split_counts.mark_short[me].fetch_add(1, std::memory_order_relaxed);
     }
 }
 
@@ -530,7 +576,9 @@ void DrawPipe::AskPublish(u32 owner) noexcept {
     if (!pipe) return;
     std::scoped_lock lk{pipe->mutex};
     if (pipe->recorder_waiting) pipe->work_cv.notify_all();
-    if (pipe->second_waiting) pipe->second_cv.notify_all();
+    for (u32 o = 1; o < owner_count; ++o) { // free52: each other owner's thread
+        if (pipe->lanes[o].waiting) pipe->lanes[o].cv.notify_all();
+    }
 }
 
 void DrawPipe::AskFirstOwner() noexcept {
@@ -548,38 +596,38 @@ void DrawPipe::RunFirstCall() {
     }
 }
 
-void DrawPipe::RunSecond() {
+void DrawPipe::RunOwner(u32 me) {
+    // FEAT-SGT-079 (free52): what was RunSecond, for owner `me` (1 on) and its own lane.
+    Lane& lane = lanes[me];
     t_job_where = 4;
-    if (Native::LockTime::On()) Native::LockTime::Register(Native::LockTime::KindRecorder, 1); // FEAT-SGT-079
+    if (Native::LockTime::On()) Native::LockTime::Register(Native::LockTime::KindRecorder, me); // FEAT-SGT-079
     static const u64 spin_us = [] {
         const char* env = std::getenv("SHADGT_RECORDER_SPIN_US");
         return env && *env ? std::strtoull(env, nullptr, 10) : u64{100};
     }();
+    // The late-publish test is the second owner's alone.
+    const bool polls = me == 1 && bool(split_hooks.poll);
     std::deque<Work> batch;
     std::deque<u64> numbers;
     for (;;) {
         {
             std::unique_lock lk{mutex};
             bool spun = false;
-            while (queue_b.empty() && !second_stop) {
-                if (b_open) {
+            while (lane.queue.empty() && !second_stop) {
+                if (lane.open) {
                     // Run dry with a run open: nothing was queued after its last job, so it ends
-                    // here, as the recorder's idle hook ended it before (the next job of the
-                    // second owner starts a new run behind a leave item of the first).
-                    b_open = false;
-                    ++b_ends_queued;
-                    split_counts.self_ends.fetch_add(1, std::memory_order_relaxed);
-                    queue_b.push_back(Work{});
-                    queue_b_numbers.push_back(EndItem);
+                    // here, as the recorder's idle hook ended it before (the next job of this
+                    // owner starts a new run behind a leave item of the first).
+                    EndRunLocked(me, 0, true);
                     break;
                 }
-                if (split_hooks.poll && split_hooks.poll(false)) {
+                if (polls && split_hooks.poll(false)) {
                     lk.unlock();
                     std::this_thread::yield();
                     lk.lock();
                     continue;
                 }
-                if (Native::LockTime::Timed()) gc_idle[1].store(true, std::memory_order_relaxed); // FEAT-SGT-079 (free41)
+                if (Native::LockTime::Timed()) gc_idle[me].store(true, std::memory_order_relaxed); // FEAT-SGT-079 (free41)
                 if (!spun && spin_us != 0) {
                     Native::LockTime::WaitScope idle_time{Native::LockTime::QueueWait}; // FEAT-SGT-079
                     spun = true;
@@ -587,7 +635,7 @@ void DrawPipe::RunSecond() {
                     const auto until =
                         std::chrono::steady_clock::now() + std::chrono::microseconds{spin_us};
                     u32 turns = 0;
-                    while (!has_work_b.load(std::memory_order_acquire)) {
+                    while (!lane.has_work.load(std::memory_order_acquire)) {
                         _mm_pause();
                         if ((++turns & 63) == 0 && std::chrono::steady_clock::now() >= until) break;
                     }
@@ -595,27 +643,27 @@ void DrawPipe::RunSecond() {
                     continue;
                 }
                 Native::LockTime::WaitScope idle_time{Native::LockTime::QueueWait}; // FEAT-SGT-079
-                second_waiting = true;
+                lane.waiting = true;
                 // FEAT-SGT-079 (free16): an ask to publish wakes it (published below, outside the lock).
-                second_cv.wait(lk, [&] { return !queue_b.empty() || second_stop || PublishAsked(1); });
-                if (queue_b.empty() && !second_stop && PublishAsked(1)) {
+                lane.cv.wait(lk, [&] { return !lane.queue.empty() || second_stop || PublishAsked(me); });
+                if (lane.queue.empty() && !second_stop && PublishAsked(me)) {
                     lk.unlock();
-                    OfferPublish(1);
+                    OfferPublish(me);
                     lk.lock();
                     continue;
                 }
-                second_waiting = false;
+                lane.waiting = false;
             }
-            if (queue_b.empty()) {
+            if (lane.queue.empty()) {
                 break; // stopped
             }
-            if (queue_b.size() >= max_pending) {
+            if (lane.queue.size() >= max_pending) {
                 done_cv.notify_all(); // the command thread may wait for space
             }
-            if (Native::LockTime::Timed()) gc_idle[1].store(false, std::memory_order_relaxed); // FEAT-SGT-079 (free41)
-            batch.swap(queue_b);
-            numbers.swap(queue_b_numbers);
-            has_work_b.store(false, std::memory_order_release);
+            if (Native::LockTime::Timed()) gc_idle[me].store(false, std::memory_order_relaxed); // FEAT-SGT-079 (free41)
+            batch.swap(lane.queue);
+            numbers.swap(lane.numbers);
+            lane.has_work.store(false, std::memory_order_release);
         }
         u64 ran = 0;
         while (!batch.empty()) {
@@ -623,7 +671,7 @@ void DrawPipe::RunSecond() {
             batch.pop_front();
             u64 number = numbers.front();
             numbers.pop_front();
-            if (split_hooks.poll) {
+            if (polls) {
                 split_hooks.poll(true); // a held list goes before the next work
             }
             if (number & EndItem) {
@@ -631,14 +679,14 @@ void DrawPipe::RunSecond() {
                 t_job_number = number;
                 t_job_info = number ? JobInfoOf(number) : 0;
                 t_job_item = true;
-                split_hooks.leave(1);
+                split_hooks.leave(me);
                 Native::LockTime::NoteRun(); // FEAT-SGT-079 (LOCKTIME)
                 t_job_item = false;
                 t_job_number = 0;
                 t_job_info = 0;
-                ++b_ended_local;
-                b_ended.fetch_add(1, std::memory_order_release);
-                b_ended.notify_all();
+                ++lane.ended_local;
+                lane.ended.fetch_add(1, std::memory_order_release);
+                lane.ended.notify_all();
                 std::scoped_lock lk{mutex};
                 if (recorder_waiting) {
                     work_cv.notify_all(); // the idle hook or urgent work waited for the turn
@@ -646,26 +694,26 @@ void DrawPipe::RunSecond() {
                 done_cv.notify_all(); // a drain waits for the end
                 continue;
             }
-            NoteAheadStart(1, number); // FEAT-SGT-079 (counted only)
+            NoteAheadStart(me, number); // FEAT-SGT-079 (counted only)
             // FEAT-SGT-079 (free4): a draw at level 2 or 3 does not wait for the turn.
             // free10: and with FREE_TURN it does.
-            if (!Native::LockTime::FreeSkipsTurn(number) || !IsDrawJob(number)) WaitTurn(1, number);
-            if (Native::LockTime::Timed()) split_counts.taken[1].fetch_add(1, std::memory_order_relaxed); // FEAT-SGT-079 (free32): the 10 s line's count
+            if (!Native::LockTime::FreeSkipsTurn(number) || !IsDrawJob(number)) WaitTurn(me, number);
+            if (Native::LockTime::Timed()) split_counts.taken[me].fetch_add(1, std::memory_order_relaxed); // FEAT-SGT-079 (free32): the 10 s line's count
             t_job_number = number;
             t_job_info = JobInfoOf(number);
-            t_job_owner = 1; // FEAT-SGT-079 (free17): this thread's jobs are the second owner's
+            t_job_owner = me; // FEAT-SGT-079 (free17): this thread's jobs are its owner's
             NoteJobTaken(number); // FEAT-SGT-079 (free4): the highest, with two threads
             {
-                FlightScope flight_scope{1}; // FEAT-SGT-079 (free9)
+                FlightScope flight_scope{me}; // FEAT-SGT-079 (free9)
                 Native::LockTime::JobScope job_time; // FEAT-SGT-079 (LOCKTIME)
                 Native::LockTime::MarkFreeCandidate(JobWork() == 1 || JobWork() == 2); // FEAT-SGT-079 (free1): a draw
                 work();
                 if (const auto end = job_end_hook.load(std::memory_order_relaxed)) [[unlikely]] end(); // FEAT-SGT-079 (free3)
             }
-            NoteOwnerJobDone(1);
+            NoteOwnerJobDone(me);
             t_job_number = 0;
             t_job_info = 0;
-            OfferPublish(1); // FEAT-SGT-079 (free16): asked by the sequencer: its list now
+            OfferPublish(me); // FEAT-SGT-079 (free16): asked by the sequencer: its list now
             ++ran;
             finished_jobs.fetch_add(1);
         }
@@ -673,7 +721,7 @@ void DrawPipe::RunSecond() {
         finished += ran;
         done_cv.notify_all();
     }
-    second_running.store(false, std::memory_order_release);
+    lane.running.store(false, std::memory_order_release);
 }
 
 void DrawPipe::Forward(Work&& work) {
@@ -1232,7 +1280,10 @@ void DrawPipe::Run(std::stop_token stop) {
                 }
                 if (number & LeaveItem) {
                     // This owner ends its run (publishes its list, hands the turn over) before
-                    // the second owner's run, under that run's first job's number, as before.
+                    // another owner's run, under that run's first job's number, as before.
+                    // free52: the item names that owner (1 on).
+                    const u32 to = 1 + u32((number >> LeaveOwnerShift) & 7);
+                    Lane& to_lane = lanes[std::min(to, MaxOwners - 1)];
                     number &= NumberMask;
                     // FEAT-SGT-079 (free4): at level 2 or 3 the hand-over does not wait for the turn;
                     // the sequencer orders the lists by job number.
@@ -1245,9 +1296,9 @@ void DrawPipe::Run(std::stop_token stop) {
                     t_job_item = false;
                     t_job_number = 0;
                     t_job_info = 0;
-                    ++a_left_local;
-                    a_left.fetch_add(1, std::memory_order_release);
-                    a_left.notify_all();
+                    ++to_lane.left_local;
+                    to_lane.left.fetch_add(1, std::memory_order_release);
+                    to_lane.left.notify_all();
                     split_counts.leaves.fetch_add(1, std::memory_order_relaxed);
                     continue;
                 }

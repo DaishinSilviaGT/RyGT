@@ -487,11 +487,13 @@ public:
     }
 
     void bindPipeline(vk::PipelineBindPoint bind_point, vk::Pipeline pipeline) const {
+        LostBook::WatchPipeline(H64(pipeline)); // FEAT-SGT-079 (free54)
         Call([=](vk::CommandBuffer cmd) { cmd.bindPipeline(bind_point, pipeline); });
     }
 
     void draw(u32 vertex_count, u32 instance_count, u32 first_vertex, u32 first_instance) const {
         Checkpoint(LostBook::CkDraw, {vertex_count, instance_count, first_vertex, first_instance}); // free25
+        LostBook::WatchDraw(0, vertex_count, instance_count); // FEAT-SGT-079 (free54): size watch
         Call([=](vk::CommandBuffer cmd) {
             cmd.draw(vertex_count, instance_count, first_vertex, first_instance);
         });
@@ -501,6 +503,7 @@ public:
                      u32 first_instance) const {
         Checkpoint(LostBook::CkDrawIndexed, {index_count, instance_count, first_index, u64(s64(vertex_offset)),
                                              first_instance}); // free25
+        LostBook::WatchDraw(0, index_count, instance_count); // free54
         Call([=](vk::CommandBuffer cmd) {
             cmd.drawIndexed(index_count, instance_count, first_index, vertex_offset,
                             first_instance);
@@ -510,12 +513,14 @@ public:
     void drawIndirect(vk::Buffer buffer, vk::DeviceSize offset, u32 draw_count,
                       u32 stride) const {
         Checkpoint(LostBook::CkDrawIndirect, {H64(buffer), offset, draw_count, stride}); // free25
+        LostBook::WatchIndirect(); // free54
         Call([=](vk::CommandBuffer cmd) { cmd.drawIndirect(buffer, offset, draw_count, stride); });
     }
 
     void drawIndexedIndirect(vk::Buffer buffer, vk::DeviceSize offset, u32 draw_count,
                              u32 stride) const {
         Checkpoint(LostBook::CkDrawIndexedIndirect, {H64(buffer), offset, draw_count, stride}); // free25
+        LostBook::WatchIndirect(); // free54
         Call([=](vk::CommandBuffer cmd) {
             cmd.drawIndexedIndirect(buffer, offset, draw_count, stride);
         });
@@ -525,6 +530,7 @@ public:
                            vk::DeviceSize count_offset, u32 max_draw_count, u32 stride) const {
         Checkpoint(LostBook::CkDrawIndirectCount,
                    {H64(buffer), offset, H64(count_buffer), count_offset, max_draw_count, stride}); // free25
+        LostBook::WatchIndirect(); // free54
         Call([=](vk::CommandBuffer cmd) {
             cmd.drawIndirectCount(buffer, offset, count_buffer, count_offset, max_draw_count,
                                   stride);
@@ -536,6 +542,7 @@ public:
                                   u32 max_draw_count, u32 stride) const {
         Checkpoint(LostBook::CkDrawIndexedIndirectCount,
                    {H64(buffer), offset, H64(count_buffer), count_offset, max_draw_count, stride}); // free25
+        LostBook::WatchIndirect(); // free54
         Call([=](vk::CommandBuffer cmd) {
             cmd.drawIndexedIndirectCount(buffer, offset, count_buffer, count_offset,
                                          max_draw_count, stride);
@@ -547,11 +554,19 @@ public:
         DiagNoteDispatch();
 #endif
         Checkpoint(LostBook::CkDispatch, {x, y, z}); // free25
+        LostBook::WatchDispatch(1, x, y, z); // free54
         Call([=](vk::CommandBuffer cmd) { cmd.dispatch(x, y, z); });
     }
 
     /// NAT-100: runs a recorded secondary command buffer here.
     void executeCommands(vk::CommandBuffer secondary) const {
+        if (LostBook::list_checks.load(std::memory_order_relaxed)) [[unlikely]] { // FEAT-SGT-079 (free56)
+            Call([=](vk::CommandBuffer cmd) {
+                LostBook::ListRun(static_cast<VkCommandBuffer>(secondary), static_cast<VkCommandBuffer>(cmd));
+                cmd.executeCommands(secondary);
+            });
+            return;
+        }
         Call([=](vk::CommandBuffer cmd) { cmd.executeCommands(secondary); });
     }
 
@@ -565,6 +580,13 @@ public:
         }
         ASSERT_MSG(ring == secondary.ring, "PERF-GT7-018: a list run from another ring");
         const vk::CommandBuffer* at = secondary.slot;
+        if (LostBook::list_checks.load(std::memory_order_relaxed)) [[unlikely]] { // FEAT-SGT-079 (free56)
+            Call([at](vk::CommandBuffer cmd) {
+                LostBook::ListRun(static_cast<VkCommandBuffer>(*at), static_cast<VkCommandBuffer>(cmd));
+                cmd.executeCommands(*at);
+            });
+            return;
+        }
         Call([at](vk::CommandBuffer cmd) { cmd.executeCommands(*at); });
     }
 
@@ -574,11 +596,25 @@ public:
     void executeCommandsAfterChunk(const CmdBuf& secondary) const {
         ASSERT_MSG(secondary.slot, "FEAT-SGT-079: a list without a slot");
         const vk::CommandBuffer* at = secondary.slot;
+        if (LostBook::list_checks.load(std::memory_order_relaxed)) [[unlikely]] { // FEAT-SGT-079 (free56)
+            Call([at](vk::CommandBuffer cmd) {
+                LostBook::ListRun(static_cast<VkCommandBuffer>(*at), static_cast<VkCommandBuffer>(cmd));
+                cmd.executeCommands(*at);
+            });
+            return;
+        }
         Call([at](vk::CommandBuffer cmd) { cmd.executeCommands(*at); });
     }
 
     /// PERF-GT7-018: ends the command buffer (the ring's lists end where they are replayed).
     void end() const {
+        if (LostBook::list_checks.load(std::memory_order_relaxed)) [[unlikely]] { // FEAT-SGT-079 (free56)
+            Call([](vk::CommandBuffer cmd) {
+                LostBook::ListEnded(static_cast<VkCommandBuffer>(cmd));
+                static_cast<void>(cmd.end());
+            });
+            return;
+        }
         Call([](vk::CommandBuffer cmd) { static_cast<void>(cmd.end()); });
     }
 
@@ -635,11 +671,29 @@ public:
     template <typename F>
     void Invoke(F&& fn) const { Call(std::forward<F>(fn)); }
 
+    /// FEAT-SGT-079 (free58): `fn(cmd, count, items)` runs where the command buffer is recorded (for a ring, on
+    /// the thread replaying it: the sequencer), `items` copied into the ring; checkpointed as a query copy.
+    template <typename T, typename F>
+    void InvokeQueryItems(const std::array<u64, 6>& note, const T* items, u32 count, F fn) const {
+        Native::LockTime::NoteOrdered(Native::LockTime::OrdCopy);
+        Checkpoint(LostBook::CkQueryCopy, note);
+        if (!ring) {
+            fn(direct, count, items);
+            return;
+        }
+        RecordRegions<T>(vk::ArrayProxy<const T>(count, items), std::move(fn));
+    }
+    /// FEAT-SGT-079 (free58): recorded into a recorder's list (replayed into it, run where the list runs).
+    bool IntoList() const noexcept {
+        return slot != nullptr;
+    }
+
     void dispatchIndirect(vk::Buffer buffer, vk::DeviceSize offset) const {
 #if !defined(NDEBUG)
         DiagNoteDispatch();
 #endif
         Checkpoint(LostBook::CkDispatchIndirect, {H64(buffer), offset}); // free25
+        LostBook::WatchIndirect(); // free54
         Call([=](vk::CommandBuffer cmd) { cmd.dispatchIndirect(buffer, offset); });
     }
 

@@ -239,7 +239,7 @@ bool NativeRenderer::StampsSend(std::vector<std::pair<Native::ImageEntry*, u64>>
                                 std::vector<std::pair<void*, u64>>& mirrors) {
     Stream* const s = t_ctx ? &t_ctx->stream : nullptr;
     CommandRing* const ring = s && s->list ? s->cmd.Ring() : nullptr;
-    if (!ring || (ring != a_ring.get() && ring != b_ring.get())) return false;
+    if (!IsOwnRing(ring)) return false;
     const u64 before = ring->Recorded();
     ring->RecordMarker([t = std::move(textures), m = std::move(mirrors)](Scheduler&) { StampsApply(t, m); });
     // PERF-SGT-447: a marker is no command; a full barrier right before it is still the last.
@@ -1854,7 +1854,7 @@ void NativeRenderer::BindTextures(const Shader::Info& stage, const AmdGpu::Regs&
                     one_off_observer->Sampled(entry->info.guest_address);
                 }
                 note_entry(entry);
-                slot_text([&] {
+                        slot_text([&] {
                     return fmt::format("{} {:#x} {}x{} v{} (memo)",
                                        entry->from_cpu ? "texture" : "target",
                                        entry->info.guest_address, entry->info.size.width,
