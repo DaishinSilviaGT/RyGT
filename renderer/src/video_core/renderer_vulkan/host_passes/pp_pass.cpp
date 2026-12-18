@@ -483,6 +483,13 @@ void PostProcessingPass::Render(vk::CommandBuffer cmdbuf, vk::ImageView input,
     // without a HUD the input stands in (the shader does not read it then).
     const bool hud = hud_black && hud_white;
     settings.hud = hud ? 1u : 0u;
+#ifdef RYTY_GPU
+    // FIX-GT7-277: preserve the letterboxed pit HUD on the tall GT7 race path.
+    if (hud && settings.hud_y0 > 0.0f && hud_bar_buffer && !hud_widgets.empty() &&
+        Common::IsGt7() && Gt7MenuLayout::Is16By10(RytyDisplayAspect())) {
+        settings.hud |= 2u;
+    }
+#endif
     const vk::DescriptorImageInfo hud_black_info{
         .sampler = *sampler,
         .imageView = hud ? hud_black : input,

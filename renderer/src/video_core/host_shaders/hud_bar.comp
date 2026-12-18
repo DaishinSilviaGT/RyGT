@@ -11,7 +11,7 @@ layout (local_size_x = 16) in;
 
 layout (binding = 0) uniform sampler2D hudBlack;
 layout (binding = 1) uniform sampler2D hudWhite;
-// result: x = 1 while the bar is moved.
+// result: x = 1 while the bar is moved, y = 1 while both black mattes are present.
 // state: x = the last frames' answer, y = how many frames in a row gave it.
 layout (std430, binding = 2) buffer HudBar {
     vec4 result;
@@ -19,6 +19,7 @@ layout (std430, binding = 2) buffer HudBar {
 };
 
 shared uint covered;
+shared uint matte_columns; // FIX-GT7-277
 
 const float Row = 1.0 / 1080.0;
 
@@ -27,15 +28,26 @@ float Coverage(vec2 p) {
                      vec3(1.0 / 3.0));
 }
 
+// FIX-GT7-277: opaque black in both records distinguishes the pit camera's
+// matte from a transparent area or the ordinary dark HUD widgets.
+bool Matte(vec2 p) {
+    return all(lessThan(textureLod(hudBlack, p, 0.0).rgb, vec3(0.015))) &&
+           all(lessThan(textureLod(hudWhite, p, 0.0).rgb, vec3(0.015)));
+}
+
 void main() {
     const uint id = gl_LocalInvocationID.x;
     if (id == 0u) {
         covered = 0u;
+        matte_columns = 0u;
     }
     barrier();
     const float x = (float(id) + 0.5) / 16.0;
     if (Coverage(vec2(x, 10.5 * Row)) > 0.9 && Coverage(vec2(x, 70.5 * Row)) > 0.9) {
         atomicAdd(covered, 1u);
+    }
+    if (Matte(vec2(x, 0.03)) && Matte(vec2(x, 0.97))) {
+        atomicAdd(matte_columns, 1u);
     }
     barrier();
     if (id == 0u) {
@@ -47,8 +59,9 @@ void main() {
             s = vec4(found, 1.0, 0.0, 0.0);
         }
         state = s;
+        result.y = matte_columns >= 14u ? 1.0 : 0.0;
         if (s.y >= 8.0) {
-            result = vec4(s.x, 0.0, 0.0, 0.0);
+            result.x = s.x;
         }
     }
 }

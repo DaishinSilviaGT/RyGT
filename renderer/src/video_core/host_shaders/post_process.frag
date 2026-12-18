@@ -239,8 +239,18 @@ void main() {
     if (pp.hud != 0u && !bar) {
         // Where on the 16:9 HUD this pixel shows: a placed piece's, else the centred HUD's
         // (but not what a piece shows elsewhere).
-        bool shown = false;
-        vec2 hud_uv = vec2(0.0);
+        // FIX-GT7-277: preserve the pit overlay as one centered 16:9 picture.
+        // Its opaque mattes extend into the unused rows without shifting any widgets.
+        const bool letterboxed = (pp.hud & 2u) != 0u && hud_bar.y != 0.0;
+        const bool matte_extension = letterboxed && (uv.y < pp.hud_y0 || uv.y > pp.hud_y1);
+        const bool letterbox_content = letterboxed && !matte_extension;
+        if (matte_extension) {
+            color_linear.rgb = vec3(0.0);
+        }
+        bool shown = letterbox_content;
+        vec2 hud_uv = letterbox_content
+                          ? vec2(uv.x, (uv.y - pp.hud_y0) / (pp.hud_y1 - pp.hud_y0))
+                          : vec2(0.0);
         // FEAT-SGT-201: a full-screen overlay (the pause menu's dimming) is part of the HUD too, so
         // moved pieces would take their share of it along. When two spots a race HUD leaves empty
         // (top centre, bottom right between the dashboard and the course map) are both covered,
@@ -255,15 +265,15 @@ void main() {
         // is shown apart: in a race the rear-view mirror, a competitor's label or the large gauges
         // cover these spots too, and the pieces must stay at the edges. Outside the race (the
         // pre-race page, the pause menu) the two spots decide as before.
-        const bool overlay = (layout_.count.y == 0u || layout_.count.x == 0u) &&
+        const bool overlay = !letterboxed && (layout_.count.y == 0u || layout_.count.x == 0u) &&
                              cover_top < 0.9 && cover_bottom < 0.9;
-        const uint count = overlay ? 0u : min(layout_.count.x, 16u);
+        const uint count = (overlay || letterboxed) ? 0u : min(layout_.count.x, 16u);
         // FEAT-SGT-235: a HUD that starts with GT7's menu bar on a taller screen (the pre-race
         // page; hud_bar.comp): the bar goes to the screen's top edge and the rest of the HUD to
         // the bottom edge, as both touch the edges at 16:9. The rows between take the HUD's row
         // just under the bar (the top of what hangs from it, such as the pre-race page's
         // "World Circuits / Single Race" band), so that stays joined to the bar.
-        const bool menu_bar_hud = overlay && pp.hud_y0 > 0.0 && hud_bar.x != 0.0;
+        const bool menu_bar_hud = !letterboxed && overlay && pp.hud_y0 > 0.0 && hud_bar.x != 0.0;
         // FIX-SGT-244: a placed piece shows where it was placed. FEAT-SGT-235 (b5435f3f9) dropped
         // this loop: the pieces were still cut out of the centred HUD below and shown nowhere, so
         // a race at 1920x1200 had lost its position, lap time, maps and dashboard.
