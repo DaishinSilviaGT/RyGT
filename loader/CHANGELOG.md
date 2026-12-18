@@ -9,6 +9,9 @@ release here and `Version.cs` disagree.
 
 ## Unreleased
 
+* FEAT-GT7-275: experimental offline setup for verified GT7 CUSA24769 1.73 dumps. Requires a matching
+  local 1.73 offline profile and a runtime with MOZA placeholders. The bundled profile remains for 1.71.
+
 ## 0.4.1 - 2026-12-03
 
 * No launcher changes: released with the rygt-2026-12-03 hotfix (AMD GPU losses, GT7 tyres on NVIDIA 600+ drivers, first Scapes photo).
