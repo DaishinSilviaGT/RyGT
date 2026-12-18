@@ -267,7 +267,9 @@ void main() {
         // pre-race page, the pause menu) the two spots decide as before.
         const bool overlay = !letterboxed && (layout_.count.y == 0u || layout_.count.x == 0u) &&
                              cover_top < 0.9 && cover_bottom < 0.9;
-        const uint count = (overlay || letterboxed) ? 0u : min(layout_.count.x, 16u);
+        // FIX-GT7-279: keep an overlapping challenge banner in the centered layout.
+        const bool challenge_banner = (pp.hud & 2u) != 0u && hud_bar.z != 0.0;
+        const uint count = (overlay || letterboxed || challenge_banner) ? 0u : min(layout_.count.x, 16u);
         // FEAT-SGT-235: a HUD that starts with GT7's menu bar on a taller screen (the pre-race
         // page; hud_bar.comp): the bar goes to the screen's top edge and the rest of the HUD to
         // the bottom edge, as both touch the edges at 16:9. The rows between take the HUD's row

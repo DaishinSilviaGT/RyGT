@@ -11,7 +11,8 @@ layout (local_size_x = 16) in;
 
 layout (binding = 0) uniform sampler2D hudBlack;
 layout (binding = 1) uniform sampler2D hudWhite;
-// result: x = 1 while the bar is moved, y = 1 while both black mattes are present.
+// result: x = 1 while the bar is moved, y = 1 while both black mattes are present,
+// z = 1 when an overlay crosses both sides of the default Lap time widget.
 // state: x = the last frames' answer, y = how many frames in a row gave it.
 layout (std430, binding = 2) buffer HudBar {
     vec4 result;
@@ -33,6 +34,15 @@ float Coverage(vec2 p) {
 bool Matte(vec2 p) {
     return all(lessThan(textureLod(hudBlack, p, 0.0).rgb, vec3(0.015))) &&
            all(lessThan(textureLod(hudWhite, p, 0.0).rgb, vec3(0.015)));
+}
+
+// FIX-GT7-279: challenge banners cross both horizontal boundaries of the
+// centered lap-time widget. Ordinary timing labels stay inside the widget.
+bool CrossesLapTime(float y) {
+    return Coverage(vec2(0.28, y)) > 0.30 &&
+           Coverage(vec2(0.34, y)) > 0.30 &&
+           Coverage(vec2(0.66, y)) > 0.30 &&
+           Coverage(vec2(0.72, y)) > 0.30;
 }
 
 void main() {
@@ -60,6 +70,8 @@ void main() {
         }
         state = s;
         result.y = matte_columns >= 14u ? 1.0 : 0.0;
+        result.z = CrossesLapTime(0.20) || CrossesLapTime(0.225) ||
+                   CrossesLapTime(0.25) ? 1.0 : 0.0;
         if (s.y >= 8.0) {
             result.x = s.x;
         }
