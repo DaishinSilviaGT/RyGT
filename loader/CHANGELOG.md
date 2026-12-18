@@ -9,6 +9,10 @@ release here and `Version.cs` disagree.
 
 ## Unreleased
 
+* FEAT-GT7-275, FIX-GT7-276: experimental setup for verified GT7 CUSA24769 1.73 dumps. Set up
+  applies a local Offline mode profile to the converted executable and requires the MOZA placeholder.
+  The Online play switch still controls how RyGT launches the game. The bundled profile remains for 1.71.
+
 ## 0.4.1 - 2026-12-03
 
 * No launcher changes: released with the rygt-2026-12-03 hotfix (AMD GPU losses, GT7 tyres on NVIDIA 600+ drivers, first Scapes photo).
