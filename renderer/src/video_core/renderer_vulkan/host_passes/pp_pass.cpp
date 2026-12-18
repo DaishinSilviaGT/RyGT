@@ -14,6 +14,7 @@
 #include "video_core/renderer_vulkan/vk_presenter.h"
 #include "video_core/renderer_vulkan/vk_shader_util.h"
 #ifdef RYTY_GPU
+#include "ryty_gpu/gt7_menu_layout.h"
 #include "ryty_gpu/ryty_pro_mode.h"
 #include "video_core/renderer_vulkan/vk_ui_hires.h"
 
@@ -547,8 +548,15 @@ void PostProcessingPass::Render(vk::CommandBuffer cmdbuf, vk::ImageView input,
         },
     };
 
-    // FEAT-SGT-235: a menu fitted at 16:9 on a taller screen: look for its top bar first.
-    const bool fitted_tall = content_rect && frame.height &&
+#ifdef RYTY_GPU
+    // FIX-GT7-278: FitImage already centers the 16:9 picture. Moving only the
+    // top bar would insert a solid strip between it and the rest of the menu.
+    const bool center_gt7_menu = content_rect && Common::IsGt7() &&
+                                 Gt7MenuLayout::Is16By10(RytyDisplayAspect());
+#else
+    constexpr bool center_gt7_menu = false;
+#endif
+    const bool fitted_tall = !center_gt7_menu && content_rect && frame.height &&
                              content_rect->extent.width == frame.width &&
                              content_rect->extent.height < frame.height && edges_buffer;
     // FEAT-SGT-235: the race HUD on a taller screen: look for its menu bar first.
