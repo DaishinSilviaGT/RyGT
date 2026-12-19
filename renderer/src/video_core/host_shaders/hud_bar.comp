@@ -14,7 +14,8 @@ layout (binding = 1) uniform sampler2D hudWhite;
 // result: x = 1 while the bar is moved, y = 1 while both black mattes are present,
 // z = strongest coverage shared across both sides of the Lap time widget,
 // w = opacity of a uniform black fade in the race picture.
-// state: x = the last frames' answer, y = how many frames in a row gave it.
+// state: x = the last frames' answer, y = how many frames in a row gave it,
+// z = the Retry/Exit pair on a license or mission result.
 layout (std430, binding = 2) buffer HudBar {
     vec4 result;
     vec4 state;
@@ -56,6 +57,13 @@ float FadeOpacity(vec2 p) {
     return 1.0 - white.r;
 }
 
+// FIX-GT7-293: the result fades to black mattes like the pit screen. Sample
+// the selected button away from the text, on either side of the centre gap.
+bool ResultButton(float x) {
+    vec3 c = textureLod(hudBlack, vec2(x, 0.94), 0.0).rgb;
+    return c.r > 0.05 && c.r > 1.5 * max(c.g, c.b);
+}
+
 void main() {
     const uint id = gl_LocalInvocationID.x;
     if (id == 0u) {
@@ -79,6 +87,9 @@ void main() {
         } else {
             s = vec4(found, 1.0, 0.0, 0.0);
         }
+        s.z = (ResultButton(0.40) || ResultButton(0.60)) &&
+              Coverage(vec2(0.50, 0.03)) > 0.1 &&
+              Coverage(vec2(0.75, 0.95)) > 0.1 ? 1.0 : 0.0;
         state = s;
         result.y = matte_columns >= 14u ? 1.0 : 0.0;
         float fade = FadeOpacity(vec2(0.32, 0.33));

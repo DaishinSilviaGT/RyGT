@@ -34,6 +34,7 @@ layout (std430, binding = 5) readonly buffer MenuEdges {
 // screen's top.
 layout (std430, binding = 6) readonly buffer HudBar {
     vec4 hud_bar;
+    vec4 hud_bar_state;
 };
 
 #ifdef GT7_HDR_MAPS // FIX-GT7-302
@@ -241,8 +242,13 @@ void main() {
         // (but not what a piece shows elsewhere).
         // FIX-GT7-277: preserve the pit overlay as one centered 16:9 picture.
         // Its opaque mattes extend into the unused rows without shifting any widgets.
-        const bool letterboxed = (pp.hud & 2u) != 0u && hud_bar.y != 0.0;
-        const bool matte_extension = letterboxed && (uv.y < pp.hud_y0 || uv.y > pp.hud_y1);
+        // FIX-GT7-293: keep a result together from the first dimmed frame.
+        // The selected Retry/Exit button distinguishes it from tyre selection.
+        const bool result_hud = (pp.hud & 2u) != 0u && (pp.hud & 4u) == 0u &&
+                                hud_bar_state.z != 0.0;
+        const bool letterboxed = (pp.hud & 2u) != 0u && (hud_bar.y != 0.0 || result_hud);
+        const bool matte_extension = letterboxed && !result_hud &&
+                                     (uv.y < pp.hud_y0 || uv.y > pp.hud_y1);
         const bool letterbox_content = letterboxed && !matte_extension;
         if (matte_extension) {
             color_linear.rgb = vec3(0.0);
@@ -251,6 +257,16 @@ void main() {
         vec2 hud_uv = letterbox_content
                           ? vec2(uv.x, (uv.y - pp.hud_y0) / (pp.hud_y1 - pp.hud_y0))
                           : vec2(0.0);
+        if (result_hud) {
+            // Keep the medal and clock centred. Extend only the blank space
+            // between them and the two rows anchored at the screen edges.
+            const float band = pp.hud_y1 - pp.hud_y0;
+            if (hud_uv.y < 0.25) {
+                hud_uv.y = min(uv.y / band, 0.25);
+            } else if (hud_uv.y > 0.87) {
+                hud_uv.y = max(1.0 - (1.0 - uv.y) / band, 0.87);
+            }
+        }
         // FEAT-SGT-201: a full-screen overlay (the pause menu's dimming) is part of the HUD too, so
         // moved pieces would take their share of it along. When two spots a race HUD leaves empty
         // (top centre, bottom right between the dashboard and the course map) are both covered,
