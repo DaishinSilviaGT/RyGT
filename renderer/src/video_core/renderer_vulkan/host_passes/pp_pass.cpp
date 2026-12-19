@@ -21,6 +21,7 @@
 
 namespace Vulkan {
 float RytyDisplayAspect();
+bool RytyGt7ReplayReady();
 }
 #endif
 
@@ -489,6 +490,9 @@ void PostProcessingPass::Render(vk::CommandBuffer cmdbuf, vk::ImageView input,
         Common::IsGt7() && Gt7MenuLayout::Is16By10(RytyDisplayAspect())) {
         // FIX-GT7-291: distinguish the pre-race menu and demo from the race layout.
         settings.hud |= hud_widgets.empty() ? 8u : 2u;
+        if (hud_widgets.empty() && RytyGt7ReplayReady()) {
+            settings.hud |= 16u; // FIX-GT7-292: replay and post-finish controls.
+        }
         if (paused_hud && !hud_widgets.empty()) {
             settings.hud |= 4u; // FIX-GT7-281: fill vacated HUD regions with the pause dimmer.
         }

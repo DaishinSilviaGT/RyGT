@@ -1740,6 +1740,7 @@ std::atomic<u64> g_gt7_org_race_ms{0};
 // it (PERF-GTS-494); SHADGT_RACE_START_SIGNAL=0 leaves the play state to the frame-time measure.
 std::atomic<bool> g_race_running{false};
 std::atomic<bool> g_gt7_race_paused{false}; // FIX-GT7-281: offline pause with the race HUD.
+std::atomic<bool> g_gt7_replay_ready{false}; // FIX-GT7-292: loaded replay outside a live start.
 std::atomic<bool> g_race_signal{false}; ///< GAME-006: a hook reads the start bytes
 /// FIX-SGT-241: for how many of the race module's frames in a row the race has been running.
 std::atomic<u32> g_race_running_frames{0};
@@ -1785,6 +1786,7 @@ void StartRaceSignal() {
             }
             if (last != 0 && GetTickCount64() - last > 5000) {
                 g_gt7_race_paused.store(false, std::memory_order_relaxed);
+                g_gt7_replay_ready.store(false, std::memory_order_relaxed);
                 g_replay_playing.store(false, std::memory_order_relaxed); // FIX-GTS-531
             }
         }
@@ -2049,6 +2051,10 @@ void PS4_SYSV_ABI Gt7OrgRaceHook(void* self) {
         const bool running = open && (t.requested != 0 || t.started != 0) && t.type != 3 && !paused;
         g_gt7_race_paused.store(open && paused && t.type != 3 && (t.requested || t.started),
                                 std::memory_order_relaxed);
+        // FIX-GT7-292: the automatic result replay and the player both reach
+        // phase 3 with a loaded scene. The latter can retain the demo race type.
+        g_gt7_replay_ready.store(open && t.phase == 3 && t.ready == 1 && !t.requested && !t.started,
+                                 std::memory_order_relaxed);
         NoteRaceTrace("GT7", t, running);
         NoteRaceRunning(running, "GT7");
         if (open && (t.phase != 3 || t.ready != 0)) {
@@ -5517,6 +5523,10 @@ bool RytyGt7MenuActive() {
 }
 bool RytyGt7RacePaused() {
     return g_gt7_race_paused.load(std::memory_order_relaxed);
+}
+bool RytyGt7ReplayReady() {
+    return g_gt7_replay_ready.load(std::memory_order_relaxed) &&
+           !Gt7NativeMenu::Rewards::active_stage.load(std::memory_order_acquire);
 }
 // GAME-006: the race runs (from its start countdown to its finish), and whether a hook reads it.
 bool RytyRaceRunning() {

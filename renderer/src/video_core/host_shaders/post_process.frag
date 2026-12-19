@@ -302,6 +302,9 @@ void main() {
         const bool standalone_bar = (pp.hud & 8u) != 0u && cover_top < 0.10;
         const bool menu_bar_hud = !letterboxed && (overlay || standalone_bar) &&
                                   pp.hud_y0 > 0.0 && hud_bar.x != 0.0;
+        // FIX-GT7-292: the replay footer darkens the bottom, unlike a uniform
+        // fade. Anchor its gradient and controls together, below the central UI.
+        const bool replay_footer = (pp.hud & 16u) != 0u && cover_bottom + 0.02 < cover_top;
         // FIX-SGT-244: a placed piece shows where it was placed. FEAT-SGT-235 (b5435f3f9) dropped
         // this loop: the pieces were still cut out of the centred HUD below and shown nowhere, so
         // a race at 1920x1200 had lost its position, lap time, maps and dashboard.
@@ -331,6 +334,9 @@ void main() {
                 hud_uv = vec2(x, (uv.y - extra) / band);
                 shown = true;
             }
+        } else if (replay_footer && uv.y >= 0.65) {
+            hud_uv = vec2(uv.x, 1.0 - (1.0 - uv.y) / band_height);
+            shown = true;
         } else if (!shown && !title_area && uv.x >= pp.hud_x0 && uv.x <= pp.hud_x1 && uv.y >= pp.hud_y0 &&
             uv.y <= pp.hud_y1) {
             hud_uv = vec2((uv.x - pp.hud_x0) / (pp.hud_x1 - pp.hud_x0),
