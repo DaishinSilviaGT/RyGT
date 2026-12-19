@@ -896,6 +896,21 @@ bool Presenter::IsVideoOutSurface(const AmdGpu::ColorBuffer& color_buffer) const
     return std::ranges::find(vo_buffers_addr, color_buffer.Address()) != vo_buffers_addr.cend();
 }
 
+namespace {
+bool UseHdrFrame8Bit() {
+    static const bool enabled = [] {
+        const char* env = std::getenv("SHADGT_HDR_FRAME_8BIT");
+        return env && env[0] == '1';
+    }();
+    return enabled;
+}
+} // namespace
+
+bool Presenter::CanComposeGt7Maps() const {
+    return gt7_map_hdr.load(std::memory_order_acquire) && !UseHdrFrame8Bit() &&
+           pp_pass.HasGt7MapPipeline();
+}
+
 void Presenter::RecreateFrame(Frame* frame, u32 width, u32 height) {
     const vk::Device device = instance.GetDevice();
     if (frame->imgui_texture) {
@@ -910,11 +925,7 @@ void Presenter::RecreateFrame(Frame* frame, u32 width, u32 height) {
 
     // FIX-GT7-145: 10 bits for a frame shown on an HDR10 output. SHADGT_HDR_FRAME_8BIT=1: the
     // surface's format as before.
-    static const bool hdr_frame_8bit = [] {
-        const char* env = std::getenv("SHADGT_HDR_FRAME_8BIT");
-        return env != nullptr && env[0] == '1';
-    }();
-    const bool hdr_frame = swapchain.GetHDR() && !hdr_frame_8bit;
+    const bool hdr_frame = swapchain.GetHDR() && !UseHdrFrame8Bit();
     const vk::Format format = hdr_frame ? HostPasses::PostProcessingPass::HdrFrameFormat
                                         : swapchain.GetSurfaceFormat().format;
     const vk::ImageCreateInfo image_info = {
@@ -1811,7 +1822,8 @@ Frame* Presenter::PrepareNativeFrame(NativeRenderer& native,
     pp_pass.Render(pass_cmdbuf, image_view, image_size, *frame, hud_settings, ui_layer_view,
                    dlss_scaled, display->output_view ? display->side_x0 : 0.0f,
                    display->output_view ? display->side_x1 : 1.0f, display->hud_black,
-                   display->hud_white, hud_widgets, content_rect, HudOverlayProbe());
+                   display->hud_white, hud_widgets, content_rect, HudOverlayProbe(),
+                   display->hud_map_coefficients, display->hud_map_rects);
     if (time_passes) {
         g_presenter_times.Mark(pass_cmdbuf, 2);
         g_presenter_times.End();

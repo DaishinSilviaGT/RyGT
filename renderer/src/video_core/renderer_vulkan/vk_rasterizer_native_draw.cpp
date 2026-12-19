@@ -1,5 +1,10 @@
 // REFACTOR-SGT-308: NativeRenderer's RecordDraw and indirect draws, moved from vk_rasterizer_native.cpp.
 #include "video_core/renderer_vulkan/vk_rasterizer_native_internal.h"
+#include "shader_recompiler/gt7_map.h"
+#ifdef RYTY_GPU
+#include "video_core/renderer_vulkan/vk_presenter.h"
+extern std::unique_ptr<Vulkan::Presenter> presenter;
+#endif
 
 namespace Vulkan {
 
@@ -337,6 +342,93 @@ void WidenUserDataCameras(const Shader::Info& vs, NoteWrite&& note_write) {
     }
 }
 
+
+// FIX-GT7-302: 0xdae2f442 reads position from attr0 and three rows from the first constant
+// buffer. The instance selects four vec4s; position uses rows 1, 2 and 4.
+std::optional<std::array<float, 4>> Gt7MapBounds(const GraphicsPipeline& pipeline,
+                                                const AmdGpu::Regs& regs,
+                                                const Shader::Info& vs) {
+    if (vs.pgm_hash != 0xdae2f442 || regs.num_indices != 4 ||
+        regs.num_instances.NumInstances() != 1) {
+        return std::nullopt;
+    }
+
+    const auto [first_vertex, first_instance] = DrawOffsets(regs, vs, pipeline.GetFetchShader());
+    // The guest shader shifts the instance index left by six before indexing.
+    if (first_instance >= (1u << 25)) {
+        return std::nullopt;
+    }
+
+    std::array<float, 16> matrix{};
+    bool found = false;
+    for (const auto& buffer : vs.buffers) {
+        if (buffer.IsSpecial() || buffer.is_written) {
+            continue;
+        }
+        const auto sharp = buffer.GetSharp(vs);
+        const u64 offset = u64(first_instance) * 64 + 16;
+        if (sharp.base_address && offset + sizeof(matrix) <= sharp.GetSize()) {
+            found = Core::RytyMemory::GuardedCopy(matrix.data(),
+                reinterpret_cast<const void*>(u64(sharp.base_address) + offset), sizeof(matrix));
+        }
+        break;
+    }
+    if (!found) {
+        return std::nullopt;
+    }
+
+    VertexInputs<vk::VertexInputAttributeDescription2EXT> attributes;
+    VertexInputs<vk::VertexInputBindingDescription2EXT> bindings;
+    VertexInputs<vk::VertexInputBindingDivisorDescriptionEXT> divisors;
+    VertexInputs<AmdGpu::Buffer> guest;
+    pipeline.GetVertexInputs(attributes, bindings, divisors, guest,
+                             regs.vgt_instance_step_rate_0, regs.vgt_instance_step_rate_1);
+    const auto position = std::ranges::find(attributes, 0u,
+        &vk::VertexInputAttributeDescription2EXT::location);
+    if (position == attributes.end() || position->binding >= guest.size() ||
+        position->format != vk::Format::eR32G32Sfloat) {
+        return std::nullopt;
+    }
+    const auto binding = std::ranges::find(bindings, position->binding,
+        &vk::VertexInputBindingDescription2EXT::binding);
+    if (binding == bindings.end() || binding->inputRate != vk::VertexInputRate::eVertex) {
+        return std::nullopt;
+    }
+    const auto& vb = guest[position->binding];
+    const auto stride = vb.GetStride();
+    const u64 first = u64(first_vertex) * stride + position->offset;
+    if (!vb.base_address || position->offset + 8 > stride || stride > 32 ||
+        first + 3 * stride + 8 > vb.GetSize()) {
+        return std::nullopt;
+    }
+    std::array<u8, 104> vertices{};
+    if (!Core::RytyMemory::GuardedCopy(vertices.data(),
+            reinterpret_cast<const void*>(u64(vb.base_address) + first), 3 * stride + 8)) {
+        return std::nullopt;
+    }
+    std::array bounds{1.0f, 0.0f, 1.0f, 0.0f};
+    for (u32 i = 0; i < 4; ++i) {
+        std::array<float, 2> xy;
+        std::memcpy(xy.data(), vertices.data() + i * stride, sizeof(xy));
+        const auto clip = [&](u32 axis) {
+            return xy[1] * matrix[axis + 4] + (xy[0] * matrix[axis] + matrix[axis + 12]);
+        };
+        const float w = clip(3);
+        if (!std::isfinite(w) || w <= 0.0f) {
+            return std::nullopt;
+        }
+        const float u = 0.5f + 0.5f * clip(0) / w;
+        const float v = 0.5f - 0.5f * clip(1) / w;
+        if (!std::isfinite(u) || !std::isfinite(v)) {
+            return std::nullopt;
+        }
+        bounds[0] = std::min(bounds[0], u);
+        bounds[1] = std::max(bounds[1], u);
+        bounds[2] = std::min(bounds[2], v);
+        bounds[3] = std::max(bounds[3], v);
+    }
+    return bounds;
+}
 
 // WIDE-010: where a HUD draw lands, from its geometry: the UI's vertex shaders place their
 // vertices (attribute 0, x y in pixels) with a matrix in their first constant buffer (clip =
@@ -1684,6 +1776,8 @@ void NativeRenderer::RecordDraw(bool is_indexed, u32 index_offset, const Indirec
             // before it (the garage's own page under a Scapes movie), so the HUD pictures start
             // again with the next HUD draw (the movie's logo).
             layer.clear_pending = true;
+            layer.map_count = 0; // FIX-GT7-302: start the map records over with the HUD.
+            layer.map_frame = ~u64{0};
             g_gt7_scene_over[targets.colors[0]->info.guest_address] = frame; // FEAT-GT7-204 (F06)
         } else if (layer.black && layer.white) {
             const VideoCore::TextureCache::ImageDesc desc{regs.color_buffers[0],
@@ -1722,6 +1816,121 @@ void NativeRenderer::RecordDraw(bool is_indexed, u32 index_offset, const Indirec
     // DLSS-GT7-001: the two records above go the way a HUD draw's do: first into the first
     // state, then again into the second. A HUD draw of a frame left as the game draws it is
     // recorded a third time, into the display itself, at its own size.
+    std::array<std::optional<RenderState>, 2> map_coefficient_states;
+    vk::Rect2D map_rect{};
+    const auto* map_stage = pipeline->GetStages()[u32(Shader::SwStage::Fragment)];
+    const auto supported_map = [&] {
+#ifndef RYTY_GPU
+        return false;
+#else
+        if (!presenter || !presenter->CanComposeGt7Maps() || pipeline->RasterSamples() != 1 ||
+            pipeline->UsesSample0Offsets() ||
+            map_stage->buffers.size() > Shader::PushData::Sample0OffsetsMaxBuffers) {
+            return false;
+        }
+        for (const auto& buffer : map_stage->buffers) {
+            if (buffer.IsSpecial() || buffer.is_written) continue;
+            const auto sharp = buffer.GetSharp(*map_stage);
+            std::array<u32, 16> words{};
+            return sharp.base_address && sharp.GetSize() >= sizeof(words) &&
+                   Core::RytyMemory::GuardedCopy(words.data(),
+                       reinterpret_cast<const void*>(u64(sharp.base_address)), sizeof(words)) &&
+                   words[8] == 0x41400000u && words[9] == 0x3f800000u && words[15] == 0;
+        }
+        return false;
+#endif
+    };
+    if (map_stage && map_stage->pgm_hash == Shader::Gt7Map::Variant &&
+        hud_layer && hud_black_state && hud_white_state && !raw_scene_state &&
+        !kept_result_state && !indirect && !targets.depth && supported_map() &&
+        !temporal.mirror && hud_scale == 1 && regs.blend_control[0].enable &&
+        u32(regs.blend_control[0].color_src_factor) == 1 &&
+        u32(regs.blend_control[0].color_dst_factor) == 0 &&
+        u32(regs.blend_control[0].color_func) == 0) {
+        const VideoCore::TextureCache::ImageDesc desc{regs.color_buffers[0],
+                                                      r.liverpool->DrawCbExtent(0)};
+        const auto& size = hud_layer->black->info.size;
+        if (hud_layer->map_frame != frame) {
+            hud_layer->map_count = 0;
+        }
+        map_rect.extent = vk::Extent2D{size.width, size.height};
+        const auto* vs = pipeline->GetStages()[u32(Shader::SwStage::Vertex)];
+        const auto& vp = regs.viewports[0];
+        // First use the actual Vulkan scissors. This is a conservative crop even when
+        // the vertex layout is not understood by the CPU geometry reader.
+        DynamicState geometry{};
+        auto* previous_dynamic = Rasterizer::t_dynamic_state;
+        Rasterizer::t_dynamic_state = &geometry;
+        r.UpdateViewportScissorState();
+        Rasterizer::t_dynamic_state = previous_dynamic;
+        if (geometry.scissors.size() == 1) {
+            const auto& scissor = geometry.scissors.front();
+            const auto crop_axis = [](s32 offset, u32 extent, u32 limit) {
+                const auto low = u32(std::clamp(offset - 2, 0, s32(limit))) & ~7u;
+                const auto high = u32(std::clamp(offset + s32(extent) + 2, 0, s32(limit)));
+                return std::pair{low, std::min(limit, (high + 7u) & ~7u)};
+            };
+            const auto [left, right] = crop_axis(scissor.offset.x, scissor.extent.width, size.width);
+            const auto [top, bottom] = crop_axis(scissor.offset.y, scissor.extent.height, size.height);
+            if (right > left && bottom > top) {
+                map_rect = vk::Rect2D{.offset = {s32(left), s32(top)},
+                                      .extent = {right - left, bottom - top}};
+            }
+        }
+        const auto bounds = vs && !is_indexed ? Gt7MapBounds(*pipeline, regs, *vs) : std::nullopt;
+        bool have_crop = false;
+        if (vs && regs.num_indices == 4 && !is_indexed && !regs.IsClipDisabled() &&
+            regs.viewport_control.xscale_enable && regs.viewport_control.yscale_enable &&
+            regs.viewport_control.xoffset_enable && regs.viewport_control.yoffset_enable &&
+            vp.xscale > 0.0f && vp.yscale < 0.0f) {
+            if (bounds) {
+                // HudBounds is in normalized quad coordinates. Preserve one filter tap past
+                // each rasterized edge, and align the origin to 8 to preserve quad boundaries.
+                const auto [x0, x1, y0, y1] = *bounds;
+                const auto axis = [](float lo, float hi, float offset, float scale, u32 limit) {
+                    const float start = offset - scale + 2.0f * scale * lo;
+                    const float end = offset - scale + 2.0f * scale * hi;
+                    if (!std::isfinite(start) || !std::isfinite(end) || end <= start) {
+                        return std::pair{0u, limit};
+                    }
+                    const auto before = std::clamp(std::floor(start) - 2.0f, 0.0f, float(limit));
+                    const auto after = std::clamp(std::ceil(end) + 2.0f, 0.0f, float(limit));
+                    return std::pair{u32(before) & ~7u, std::min(limit, (u32(after) + 7u) & ~7u)};
+                };
+                const auto [left, right] = axis(x0, x1, vp.xoffset, vp.xscale, size.width);
+                const auto [top, bottom] = axis(y0, y1, vp.yoffset, -vp.yscale, size.height);
+                const auto x = std::max(left, u32(map_rect.offset.x));
+                const auto y = std::max(top, u32(map_rect.offset.y));
+                const auto end_x = std::min(right, u32(map_rect.offset.x) + map_rect.extent.width);
+                const auto end_y = std::min(bottom, u32(map_rect.offset.y) + map_rect.extent.height);
+                if (end_x > x && end_y > y) {
+                    have_crop = true;
+                    map_rect = vk::Rect2D{.offset = {s32(x), s32(y)},
+                                          .extent = {end_x - x, end_y - y}};
+                }
+            }
+        }
+        if (have_crop && u64(map_rect.extent.width) * map_rect.extent.height * 4 <=
+                         u64(size.width) * size.height &&
+            hud_layer->map_count < hud_layer->map_rects.size()) {
+            for (size_t i = 0; i < map_coefficient_states.size(); ++i) {
+                auto* picture = TemporalPicture(hud_layer->map_coefficients[2 * hud_layer->map_count + i],
+                                                *targets.colors[0], map_rect.extent);
+                const auto view = picture ? View(*picture, desc.view_info, ViewUse::Attachment)
+                                          : vk::ImageView{};
+                if (view) {
+                    auto state = *hud_black_state;
+                    auto& attachment = state.color_attachments[0];
+                    attachment.image_view = view;
+                    state.width = u16(map_rect.extent.width);
+                    state.height = u16(map_rect.extent.height);
+                    attachment.is_clear = true;
+                    attachment.clear_value = {};
+                    map_coefficient_states[i] = state;
+                }
+            }
+        }
+    }
     bool second_inline = false;
     bool hud_unscaled = false;
     const bool hud_mirrored =
@@ -4173,8 +4382,26 @@ void NativeRenderer::RecordDraw(bool is_indexed, u32 index_offset, const Indirec
             s.writeback_plan_leases.push_back(depth_snapshot);
         }
         };
+        // FIX-GT7-302: keep the normal attachment clears but omit the map's
+        // opaque scene composite from both HUD records. Draw it twice below.
+        const bool record_map = map_coefficient_states[0] && map_coefficient_states[1] &&
+                                b.sampled.size() == 2 && !hud_mirrored;
+        u32 map_record = 0;
         const auto issue = [&] {
         const CmdBuf cmdbuf{Ctx().stream.cmd}; // GT7-UW: the HUD list's when it is swapped in
+        if (record_map && !map_record) return;
+        constexpr u32 map_flag_offset = u32(offsetof(Shader::PushData, buf_offsets)) +
+                                        Shader::PushData::Sample0OffsetsByte;
+        if (map_record) {
+            cmdbuf.pushConstants(pipeline->GetLayout(), AllGraphicsStageBits, map_flag_offset, 4u,
+                                 &map_record);
+        }
+        SCOPE_EXIT {
+            if (map_record) {
+                cmdbuf.pushConstants(pipeline->GetLayout(), AllGraphicsStageBits, map_flag_offset, 4u,
+                                     &b.push.buf_offsets[Shader::PushData::Sample0OffsetsByte]);
+            }
+        };
         const OcclusionScope occlusion_scope{*this, regs}; // FIX-SGT-314
         if (indirect) {
             RecordIndirect(*indirect, *arguments, is_indexed); // NAT-161
@@ -4629,6 +4856,39 @@ void NativeRenderer::RecordDraw(bool is_indexed, u32 index_offset, const Indirec
             }
             issue();
         }
+        if (record_map) {
+            for (size_t i = 0; i < map_coefficient_states.size(); ++i) {
+                map_record = i == 0 ? Shader::Gt7Map::Foreground : Shader::Gt7Map::Coverage;
+                BeginRendering(*map_coefficient_states[i]);
+                bind_state();
+                auto viewports = s.dynamic.viewports;
+                auto scissors = s.dynamic.scissors;
+                for (auto& vp : viewports) {
+                    vp.x -= map_rect.offset.x;
+                    vp.y -= map_rect.offset.y;
+                }
+                for (auto& scissor : scissors) {
+                    const auto clip = [](s32 offset, u32 size, s32 origin, u32 limit) {
+                        const s32 start = std::clamp(offset - origin, 0, s32(limit));
+                        const s32 end = std::clamp(offset + s32(size) - origin, start, s32(limit));
+                        return std::pair{start, u32(end - start)};
+                    };
+                    const auto [x, w] = clip(scissor.offset.x, scissor.extent.width,
+                                             map_rect.offset.x, map_rect.extent.width);
+                    const auto [y, h] = clip(scissor.offset.y, scissor.extent.height,
+                                             map_rect.offset.y, map_rect.extent.height);
+                    scissor = vk::Rect2D{.offset = {x, y}, .extent = {w, h}};
+                }
+                s.dynamic.SetViewports(viewports);
+                s.dynamic.SetScissors(scissors);
+                s.dynamic.Commit(r.instance, CmdBuf{s.cmd});
+                record_draw();
+            }
+            const u32 map = hud_layer->map_count++;
+            hud_layer->map_rects[map] = map_rect;
+            hud_layer->map_frame = frame;
+        }
+        map_record = 0u;
         // (Merge, shadGT: GT7's records below stay in the serial branch, where the draw's
         // lambdas are; a worker's captured draw has no HUD or temporal record.)
         if (raw_scene_state) {

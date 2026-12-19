@@ -3,6 +3,8 @@
 
 #pragma once
 
+#include <atomic>
+
 #include <condition_variable>
 
 #include "core/libraries/videoout/buffer.h"
@@ -94,6 +96,9 @@ public:
         return swapchain.HasHDR();
     }
 
+    // FIX-GT7-302: publish the game's output mode to its draw recorder.
+    bool CanComposeGt7Maps() const;
+
     void SetHDR(bool enable) {
         if (!IsHDRSupported()) {
             return;
@@ -107,6 +112,7 @@ public:
 #endif
         // ryGT: whether the game's frames are HDR10; the swapchain is HDR10 throughout.
         pp_settings.hdr = enable ? 1 : 0;
+        gt7_map_hdr.store(enable, std::memory_order_release);
     }
 
     VideoCore::Image& RegisterVideoOutSurface(
@@ -167,6 +173,7 @@ private:
     RytyFsr3::Pass fsr3_pass; // ryGT: AMD FSR 3.1 in place of FSR 1 when fsr3_enabled is on
 #endif
     HostPasses::FsrPass::Settings fsr_settings{};
+    std::atomic_bool gt7_map_hdr{};
     HostPasses::PostProcessingPass::Settings pp_settings{};
     HostPasses::PostProcessingPass pp_pass;
     AmdGpu::Liverpool* liverpool;
