@@ -274,7 +274,10 @@ void main() {
                                hud_bar.z != 0.0;
         const float band_height = pp.hud_y1 - pp.hud_y0;
         const float title_end = (400.0 / 1080.0) * band_height;
-        const bool title_area = challenge && uv.y < title_end + pp.hud_y0;
+        // FIX-GT7-288: below the title, let the standings widget continue through
+        // the vacated band so a multi-car list is not cut at row 400.
+        const bool title_area = challenge && (uv.y < title_end ||
+            (uv.x >= 350.0 / 1920.0 && uv.y < title_end + pp.hud_y0));
         if (title_area && uv.y < title_end) {
             hud_uv = vec2(uv.x, uv.y / band_height);
             shown = true;

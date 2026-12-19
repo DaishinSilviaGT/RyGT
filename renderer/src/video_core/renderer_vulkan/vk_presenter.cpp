@@ -179,11 +179,12 @@ std::vector<HudPiece> DefaultHudPieces() {
 #ifdef RYTY_GPU
     // FIX-GT7-281: A-9 keeps the trophies and best time visible after its title fades.
     // Keep the complete row and title together, ending before the track map and countdown.
-    if (Common::IsGt7() && Gt7MenuLayout::Is16By10(RytyDisplayAspect())) {
+    const bool gt7_tall = Common::IsGt7() && Gt7MenuLayout::Is16By10(RytyDisplayAspect());
+    if (gt7_tall) {
         lap_time = piece("Lap time", 440, 160, 980, 210);
     }
 #endif
-    return {
+    std::vector<HudPiece> pieces{
         // FEAT-SGT-201: Lap takes in the whole POSITION / LAP block and Track map the whole map
         // (1440..1880 wide), so a piece moved on a taller screen isn't split.
         piece("Lap", 10, 20, 410, 115),
@@ -200,6 +201,15 @@ std::vector<HudPiece> DefaultHudPieces() {
         piece("Dashboard", 235, 700, 1185, 380),
         piece("Course map", 1560, 790, 360, 290),
     };
+#ifdef RYTY_GPU
+    // FIX-GT7-288: the challenge title lifts the player row with the upper strip.
+    // Anchor the complete standings column when the title disappears or GT7 pauses.
+    // Stop before the first pause button and above the dashboard.
+    if (gt7_tall) {
+        pieces.push_back(piece("Standings", 20, 150, 330, 540));
+    }
+#endif
+    return pieces;
 }
 
 std::filesystem::path HudLayoutPath() {
