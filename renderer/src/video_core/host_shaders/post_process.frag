@@ -297,7 +297,11 @@ void main() {
         // the bottom edge, as both touch the edges at 16:9. The rows between take the HUD's row
         // just under the bar (the top of what hangs from it, such as the pre-race page's
         // "World Circuits / Single Race" band), so that stays joined to the bar.
-        const bool menu_bar_hud = !letterboxed && overlay && pp.hud_y0 > 0.0 && hud_bar.x != 0.0;
+        // FIX-GT7-291: the demonstration hides the bottom controls while the top
+        // bar remains opaque. Keep its anchor independent of the bottom probe.
+        const bool standalone_bar = (pp.hud & 8u) != 0u && cover_top < 0.10;
+        const bool menu_bar_hud = !letterboxed && (overlay || standalone_bar) &&
+                                  pp.hud_y0 > 0.0 && hud_bar.x != 0.0;
         // FIX-SGT-244: a placed piece shows where it was placed. FEAT-SGT-235 (b5435f3f9) dropped
         // this loop: the pieces were still cut out of the centred HUD below and shown nowhere, so
         // a race at 1920x1200 had lost its position, lap time, maps and dashboard.

@@ -485,10 +485,11 @@ void PostProcessingPass::Render(vk::CommandBuffer cmdbuf, vk::ImageView input,
     settings.hud = hud ? 1u : 0u;
 #ifdef RYTY_GPU
     // FIX-GT7-277: preserve the letterboxed pit HUD on the tall GT7 race path.
-    if (hud && settings.hud_y0 > 0.0f && hud_bar_buffer && !hud_widgets.empty() &&
+    if (hud && settings.hud_y0 > 0.0f && hud_bar_buffer &&
         Common::IsGt7() && Gt7MenuLayout::Is16By10(RytyDisplayAspect())) {
-        settings.hud |= 2u;
-        if (paused_hud) {
+        // FIX-GT7-291: distinguish the pre-race menu and demo from the race layout.
+        settings.hud |= hud_widgets.empty() ? 8u : 2u;
+        if (paused_hud && !hud_widgets.empty()) {
             settings.hud |= 4u; // FIX-GT7-281: fill vacated HUD regions with the pause dimmer.
         }
     }
