@@ -415,6 +415,11 @@ static void DrawHudEditor(ImVec2 origin, ImVec2 size) {
         }
     }
     ImGui::End();
+    // FIX-GT7-283: the game can hide the system cursor while the HUD editor needs it.
+    // The camera and controller overlays have already set their own cursor request this frame.
+    if (Common::IsGt7() && layout.editing) {
+        ImGui::GetIO().MouseDrawCursor = true;
+    }
 }
 
 static vk::Rect2D FitImage(s32 frame_width, s32 frame_height, s32 swapchain_width,
