@@ -272,7 +272,10 @@ void main() {
         // the upper strip as one, ending above the countdown circle (row 420).
         // FIX-GT7-289: early pause can leave the title visible. Its shadow must
         // cover 30% of what the pause dimmer transmits, sampled at top centre.
-        const float title_threshold = paused_hud ? 1.0 - 0.70 * clamp(cover_top, 0.0, 1.0) : 0.30;
+        // FIX-GT7-284: a uniform Retry fade alone must not move the upper strip
+        // across the Position widget. Test only the title's additional coverage.
+        const float dimmer = paused_hud ? 1.0 - cover_top : hud_bar.w;
+        const float title_threshold = mix(0.30, 1.0, clamp(dimmer, 0.0, 1.0));
         const bool challenge = (pp.hud & 2u) != 0u && !letterboxed &&
                                hud_bar.z > title_threshold;
         const float band_height = pp.hud_y1 - pp.hud_y0;
