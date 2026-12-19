@@ -61,7 +61,10 @@ float FadeOpacity(vec2 p) {
 // the selected button away from the text, on either side of the centre gap.
 bool ResultButton(float x) {
     vec3 c = textureLod(hudBlack, vec2(x, 0.94), 0.0).rgb;
-    return c.r > 0.05 && c.r > 1.5 * max(c.g, c.b);
+    // FIX-GT7-305: the HDR selection pulse lowers the red ratio below 1.5.
+    // Accept the lighter highlight only once the black mattes are present.
+    float ratio = matte_columns >= 14u ? 1.3 : 1.5;
+    return c.r > 0.05 && c.r > ratio * max(c.g, c.b);
 }
 
 void main() {
