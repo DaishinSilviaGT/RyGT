@@ -101,6 +101,7 @@ public:
 
     void SetHDR(bool enable) {
         if (!IsHDRSupported()) {
+            game_hdr.store(false, std::memory_order_release);
             return;
         }
 #ifndef RYTY_GPU
@@ -109,10 +110,11 @@ public:
             std::scoped_lock submit_lock{Scheduler::submit_mutex};
             swapchain.SetHDR(enable);
         }
-#endif
-        // ryGT: whether the game's frames are HDR10; the swapchain is HDR10 throughout.
         pp_settings.hdr = enable ? 1 : 0;
-        gt7_map_hdr.store(enable, std::memory_order_release);
+#endif
+        // FIX-GT7-303: Flip publishes the mode. Only frame preparation writes
+        // the Ryty post-process settings, shared by the HUD-less and final passes.
+        game_hdr.store(enable, std::memory_order_release);
     }
 
     VideoCore::Image& RegisterVideoOutSurface(
@@ -173,7 +175,7 @@ private:
     RytyFsr3::Pass fsr3_pass; // ryGT: AMD FSR 3.1 in place of FSR 1 when fsr3_enabled is on
 #endif
     HostPasses::FsrPass::Settings fsr_settings{};
-    std::atomic_bool gt7_map_hdr{};
+    std::atomic_bool game_hdr{};
     HostPasses::PostProcessingPass::Settings pp_settings{};
     HostPasses::PostProcessingPass pp_pass;
     AmdGpu::Liverpool* liverpool;

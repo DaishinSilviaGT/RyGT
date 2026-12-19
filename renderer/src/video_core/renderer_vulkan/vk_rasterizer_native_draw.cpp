@@ -545,7 +545,9 @@ constexpr u64 MaxQuadIndexBytes = 16ULL << 20;
 // prototype's pictures standing for the display (HUD pictures, the scene drawn beside, the scene
 // before a menu's interface) are made that size, so they match what FindDisplay shows. Elsewhere
 // the picture's own size.
-static vk::Extent2D ShownPart(const Native::ImageEntry& picture) {
+static vk::Extent2D ShownPart(const Native::ImageEntry& picture, bool* pq = nullptr) {
+    bool has_pq = false;
+    bool has_sdr = false;
     const vk::Extent2D size{picture.info.size.width, picture.info.size.height};
     std::scoped_lock lock{g_display_slots_mutex};
     int best_rank = -1;
@@ -558,11 +560,20 @@ static vk::Extent2D ShownPart(const Native::ImageEntry& picture) {
         // Prefer the matching row layout. At equal pitch prefer an exact size, then
         // the first slot (the primary view when a padded Pro target needs cropping).
         const int rank = 2 * (slot.pitch == picture.info.pitch) + (slot.extent == size);
+        // FIX-GT7-303: GT7 can match an exact extent even with a padded pitch.
+        // Mixed registrations at this address keep the two ordinary HUD draws.
+        if (pq && rank > 0) {
+            has_pq |= slot.pq;
+            has_sdr |= !slot.pq;
+        }
         if (rank > best_rank) {
             best_rank = rank;
             shown.width = std::min(size.width, slot.extent.width);
             shown.height = std::min(size.height, slot.extent.height);
         }
+    }
+    if (pq) {
+        *pq = has_pq && !has_sdr;
     }
     return shown;
 }
@@ -1776,7 +1787,7 @@ void NativeRenderer::RecordDraw(bool is_indexed, u32 index_offset, const Indirec
             layer.composite_frame = frame;
             layer.clear_pending = true;
             // DLSS-GT7-001: the shown part of the display (ShownPart), times the HUD's scale.
-            const vk::Extent2D shown = ShownPart(*targets.colors[0]);
+            const vk::Extent2D shown = ShownPart(*targets.colors[0], &layer.pq_display);
             layer.scale = HudScale();
             const vk::Extent2D size{shown.width * layer.scale, shown.height * layer.scale};
             TemporalPicture(layer.black, *targets.colors[0], size);
@@ -1856,8 +1867,8 @@ void NativeRenderer::RecordDraw(bool is_indexed, u32 index_offset, const Indirec
 #endif
     };
     if (map_stage && map_stage->pgm_hash == Shader::Gt7Map::Variant &&
-        hud_layer && hud_black_state && hud_white_state && !raw_scene_state &&
-        !kept_result_state && !indirect && !targets.depth && supported_map() &&
+        hud_layer && hud_layer->pq_display && hud_black_state && hud_white_state &&
+        !raw_scene_state && !kept_result_state && !indirect && !targets.depth && supported_map() &&
         !temporal.mirror && hud_scale == 1 && regs.blend_control[0].enable &&
         u32(regs.blend_control[0].color_src_factor) == 1 &&
         u32(regs.blend_control[0].color_dst_factor) == 0 &&
@@ -1933,7 +1944,10 @@ void NativeRenderer::RecordDraw(bool is_indexed, u32 index_offset, const Indirec
                                                 *targets.colors[0], map_rect.extent);
                 const auto view = picture ? View(*picture, desc.view_info, ViewUse::Attachment)
                                           : vk::ImageView{};
-                if (view) {
+                // FIX-GT7-303: retain the ordinary draw if the presenter cannot sample either plane.
+                VideoCore::ImageViewInfo sampled{};
+                sampled.format = vk::Format::eA2R10G10B10UnormPack32;
+                if (view && View(*picture, sampled, ViewUse::Sampled)) {
                     auto state = *hud_black_state;
                     auto& attachment = state.color_attachments[0];
                     attachment.image_view = view;

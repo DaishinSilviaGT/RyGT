@@ -926,9 +926,11 @@ bool UseHdrFrame8Bit() {
 }
 } // namespace
 
+bool SwapchainOffersHdr10(); // vk_swapchain.cpp
+
 bool Presenter::CanComposeGt7Maps() const {
-    return gt7_map_hdr.load(std::memory_order_acquire) && !UseHdrFrame8Bit() &&
-           pp_pass.HasGt7MapPipeline();
+    return game_hdr.load(std::memory_order_acquire) && SwapchainOffersHdr10() &&
+           !UseHdrFrame8Bit() && pp_pass.HasGt7MapPipeline();
 }
 
 void Presenter::RecreateFrame(Frame* frame, u32 width, u32 height) {
@@ -1289,6 +1291,7 @@ Frame* Presenter::PrepareFrame(const Libraries::VideoOut::BufferAttributeGroup& 
     pp_settings.srgb_input =
         attribute.attrib.pixel_format == Libraries::VideoOut::PixelFormat::A2R10G10B10Srgb;
 #ifdef RYTY_GPU
+    pp_settings.hdr = game_hdr.load(std::memory_order_acquire);
     pp_pass.Render(pass_cmdbuf, image_view, image_size, *frame, pp_settings, ui_layer_view,
                    dlss_scaled, side_x0, side_x1);
 #else
@@ -1792,6 +1795,10 @@ Frame* Presenter::PrepareNativeFrame(NativeRenderer& native,
     pp_settings.srgb_input =
         attribute.attrib.pixel_format == Libraries::VideoOut::PixelFormat::A2R10G10B10Srgb;
 
+    // FIX-GT7-303: only a registered PQ target can supply separate map planes.
+    // A queued Flip can change the published mode after these draws. Keep the
+    // recorded input for both passes so sdr_input cannot suppress the maps.
+    pp_settings.hdr = display->hud_map_coefficients[0] || game_hdr.load(std::memory_order_acquire);
     if (swapchain.IsHybridHDR() && (RytyFrameGen::Requested() || IsHybridDlssGActive()) &&
         frame->framegen_scene.inputs.valid &&
         !frame->framegen_scene.hudless_scene_valid &&

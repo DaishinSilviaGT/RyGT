@@ -525,6 +525,7 @@ private:
         std::array<std::shared_ptr<TemporalScratchImage>, 4> map_coefficients;
         std::array<vk::Rect2D, 2> map_rects{};
         u32 map_count{};
+        bool pq_display = false; // FIX-GT7-303: encoding of this HUD layer at record time.
         u64 map_frame = ~u64{0};
         u64 composite_frame = ~u64{0}; ///< the frame the scene was drawn in
         u64 hud_frame = ~u64{0};       ///< the frame HUD draws went to the layer in
