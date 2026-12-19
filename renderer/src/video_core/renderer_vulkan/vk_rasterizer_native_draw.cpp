@@ -3,6 +3,7 @@
 #include "shader_recompiler/gt7_map.h"
 #ifdef RYTY_GPU
 #include "ryty_gpu/gt7_menu_layout.h"
+#include "ryty_gpu/gt7_pause_backdrop.h"
 #include "video_core/renderer_vulkan/vk_presenter.h"
 extern std::unique_ptr<Vulkan::Presenter> presenter;
 #endif
@@ -104,6 +105,7 @@ template<class F> auto TimedProofInvoke(ProofPhaseStats&,bool,F&& fn) {
 #endif
 } // namespace
 
+bool RytyGt7RacePaused();
 bool RytyRaceStartSignal(); // GAME-006: a hook reads the race's state
 namespace {
 
@@ -4106,6 +4108,23 @@ void NativeRenderer::RecordDraw(bool is_indexed, u32 index_offset, const Indirec
         r.UpdatePrimitiveState(is_indexed, quad_triangles);
         r.UpdateRasterizationState(pipeline);
         r.UpdateColorBlendingState(pipeline);
+#ifdef RYTY_GPU
+        const auto* pause_fs = pipeline->GetStages()[u32(Shader::SwStage::Fragment)];
+        if (pause_fs && pause_fs->pgm_hash == Gt7PauseBackdrop::FragmentHash &&
+            pipeline->GetGraphicsKey().blend_controls[0] == Gt7PauseBackdrop::AttenuateColor() &&
+            (!regs.blend_control[0].enable || regs.color_buffers[0].info.blend_bypass) &&
+            targets.state.width == Gt7PauseBackdrop::CaptureWidth &&
+            targets.state.height == Gt7PauseBackdrop::CaptureHeight &&
+            RytyGt7RacePaused() && !(temporal.mirror && temporal.frame == frame) &&
+            b.sampled.size() == 1 && b.sampled.front()) {
+            const auto layer = hud_layers.find(b.sampled.front()->info.guest_address);
+            if (layer != hud_layers.end() && layer->second.hud_frame == frame &&
+                !layer->second.clear_pending) {
+                constexpr float brightness = Gt7PauseBackdrop::Brightness;
+                s.dynamic.SetBlendConstants({brightness, brightness, brightness, 1.0f});
+            }
+        }
+#endif
         if (scale_composition) {
             auto viewports = s.dynamic.viewports;
             auto scissors = s.dynamic.scissors;
