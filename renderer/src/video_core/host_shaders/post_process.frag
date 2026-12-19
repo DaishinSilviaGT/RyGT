@@ -270,8 +270,11 @@ void main() {
         const bool paused_hud = (pp.hud & 4u) != 0u && !letterboxed;
         // FIX-GT7-281: A-9's title shadow spans the lap timer and track map. Move
         // the upper strip as one, ending above the countdown circle (row 420).
-        const bool challenge = (pp.hud & 2u) != 0u && !paused_hud && !letterboxed &&
-                               hud_bar.z != 0.0;
+        // FIX-GT7-289: early pause can leave the title visible. Its shadow must
+        // cover 30% of what the pause dimmer transmits, sampled at top centre.
+        const float title_threshold = paused_hud ? 1.0 - 0.70 * clamp(cover_top, 0.0, 1.0) : 0.30;
+        const bool challenge = (pp.hud & 2u) != 0u && !letterboxed &&
+                               hud_bar.z > title_threshold;
         const float band_height = pp.hud_y1 - pp.hud_y0;
         const float title_end = (400.0 / 1080.0) * band_height;
         // FIX-GT7-288: below the title, let the standings widget continue through
