@@ -12,7 +12,8 @@ layout (local_size_x = 16) in;
 layout (binding = 0) uniform sampler2D hudBlack;
 layout (binding = 1) uniform sampler2D hudWhite;
 // result: x = 1 while the bar is moved, y = 1 while both black mattes are present,
-// z = 1 when an overlay crosses both sides of the default Lap time widget.
+// z = 1 when an overlay crosses both sides of the default Lap time widget,
+// w = opacity of a uniform black fade in the race picture.
 // state: x = the last frames' answer, y = how many frames in a row gave it.
 layout (std430, binding = 2) buffer HudBar {
     vec4 result;
@@ -45,6 +46,18 @@ bool CrossesLapTime(float y) {
            Coverage(vec2(0.72, y)) > 0.30;
 }
 
+// FIX-GT7-281: Retry fades the scene while the race HUD is still active. Check
+// both records inside the replay inset, clear of the central stamp and buttons.
+float FadeOpacity(vec2 p) {
+    vec3 black = textureLod(hudBlack, p, 0.0).rgb;
+    vec3 white = textureLod(hudWhite, p, 0.0).rgb;
+    if (any(greaterThan(black, vec3(0.01))) ||
+        any(greaterThan(abs(white - white.rrr), vec3(0.01)))) {
+        return 0.0;
+    }
+    return 1.0 - white.r;
+}
+
 void main() {
     const uint id = gl_LocalInvocationID.x;
     if (id == 0u) {
@@ -70,6 +83,10 @@ void main() {
         }
         state = s;
         result.y = matte_columns >= 14u ? 1.0 : 0.0;
+        float fade = FadeOpacity(vec2(0.32, 0.33));
+        result.w = fade > 0.01 && abs(FadeOpacity(vec2(0.68, 0.33)) - fade) < 0.01 &&
+                   abs(FadeOpacity(vec2(0.32, 0.67)) - fade) < 0.01 &&
+                   abs(FadeOpacity(vec2(0.68, 0.67)) - fade) < 0.01 ? fade : 0.0;
         result.z = CrossesLapTime(0.20) || CrossesLapTime(0.225) ||
                    CrossesLapTime(0.25) ? 1.0 : 0.0;
         if (s.y >= 8.0) {

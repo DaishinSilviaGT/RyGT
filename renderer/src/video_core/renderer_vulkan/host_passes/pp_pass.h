@@ -76,7 +76,7 @@ public:
                 std::span<const HudWidget> hud_widgets = {},
                 std::optional<vk::Rect2D> content_rect = {}, bool hud_overlay_probe = true,
                 std::array<vk::ImageView, 4> hud_map_coefficients = {},
-                std::array<std::array<u32, 4>, 2> hud_map_rects = {});
+                std::array<std::array<u32, 4>, 2> hud_map_rects = {}, bool paused_hud = false);
 
 private:
     struct OutputPipeline {

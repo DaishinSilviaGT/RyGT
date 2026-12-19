@@ -442,7 +442,7 @@ void PostProcessingPass::Render(vk::CommandBuffer cmdbuf, vk::ImageView input,
                                 std::span<const HudWidget> hud_widgets,
                                 std::optional<vk::Rect2D> content_rect, bool hud_overlay_probe,
                                 std::array<vk::ImageView, 4> hud_map_coefficients,
-                                std::array<std::array<u32, 4>, 2> hud_map_rects) {
+                                std::array<std::array<u32, 4>, 2> hud_map_rects, bool paused_hud) {
     if (EmulatorSettings.IsVkHostMarkersEnabled()) {
         cmdbuf.beginDebugUtilsLabelEXT(vk::DebugUtilsLabelEXT{
             .pLabelName = "Host/Post processing",
@@ -488,6 +488,9 @@ void PostProcessingPass::Render(vk::CommandBuffer cmdbuf, vk::ImageView input,
     if (hud && settings.hud_y0 > 0.0f && hud_bar_buffer && !hud_widgets.empty() &&
         Common::IsGt7() && Gt7MenuLayout::Is16By10(RytyDisplayAspect())) {
         settings.hud |= 2u;
+        if (paused_hud) {
+            settings.hud |= 4u; // FIX-GT7-281: fill vacated HUD regions with the pause dimmer.
+        }
     }
 #endif
     const vk::DescriptorImageInfo hud_black_info{

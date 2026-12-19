@@ -267,9 +267,19 @@ void main() {
         // pre-race page, the pause menu) the two spots decide as before.
         const bool overlay = !letterboxed && (layout_.count.y == 0u || layout_.count.x == 0u) &&
                              cover_top < 0.9 && cover_bottom < 0.9;
-        // FIX-GT7-279: keep an overlapping challenge banner in the centered layout.
-        const bool challenge_banner = (pp.hud & 2u) != 0u && hud_bar.z != 0.0;
-        const uint count = (overlay || letterboxed || challenge_banner) ? 0u : min(layout_.count.x, 16u);
+        const bool paused_hud = (pp.hud & 4u) != 0u && !letterboxed;
+        // FIX-GT7-281: A-9's title shadow spans the lap timer and track map. Move
+        // the upper strip as one, ending above the countdown circle (row 420).
+        const bool challenge = (pp.hud & 2u) != 0u && !paused_hud && !letterboxed &&
+                               hud_bar.z != 0.0;
+        const float band_height = pp.hud_y1 - pp.hud_y0;
+        const float title_end = (400.0 / 1080.0) * band_height;
+        const bool title_area = challenge && uv.y < title_end + pp.hud_y0;
+        if (title_area && uv.y < title_end) {
+            hud_uv = vec2(uv.x, uv.y / band_height);
+            shown = true;
+        }
+        const uint count = (overlay || letterboxed || title_area) ? 0u : min(layout_.count.x, 16u);
         // FEAT-SGT-235: a HUD that starts with GT7's menu bar on a taller screen (the pre-race
         // page; hud_bar.comp): the bar goes to the screen's top edge and the rest of the HUD to
         // the bottom edge, as both touch the edges at 16:9. The rows between take the HUD's row
@@ -302,7 +312,7 @@ void main() {
                 hud_uv = vec2(x, (uv.y - extra) / band);
                 shown = true;
             }
-        } else if (!shown && uv.x >= pp.hud_x0 && uv.x <= pp.hud_x1 && uv.y >= pp.hud_y0 &&
+        } else if (!shown && !title_area && uv.x >= pp.hud_x0 && uv.x <= pp.hud_x1 && uv.y >= pp.hud_y0 &&
             uv.y <= pp.hud_y1) {
             hud_uv = vec2((uv.x - pp.hud_x0) / (pp.hud_x1 - pp.hud_x0),
                           (uv.y - pp.hud_y0) / (pp.hud_y1 - pp.hud_y0));
@@ -313,6 +323,17 @@ void main() {
                     break;
                 }
             }
+        }
+        if (!shown && (pp.hud & 2u) != 0u && !letterboxed && !paused_hud && !overlay) {
+            // FIX-GT7-281: moved widgets already contain the fade. Only fill the gaps.
+            color_linear.rgb *= 1.0 - hud_bar.w;
+        }
+        // FIX-GT7-281: the pause dimmer is already baked into the two HUD records.
+        // Use its plain fill for gaps left by moving the widgets, including the
+        // outer margins. The buttons remain in the middle and keep their original UVs.
+        if (!shown && paused_hud) {
+            hud_uv = vec2(0.5, 0.03);
+            shown = true;
         }
         if (!shown && overlay && !menu_bar_hud) {
             // FEAT-SGT-201: outside the 16:9 band the overlay's nearest edge pixel, where it is the
