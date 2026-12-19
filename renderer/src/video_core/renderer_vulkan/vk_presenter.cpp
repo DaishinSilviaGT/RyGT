@@ -204,9 +204,9 @@ std::vector<HudPiece> DefaultHudPieces() {
 #ifdef RYTY_GPU
     // FIX-GT7-288: the challenge title lifts the player row with the upper strip.
     // Anchor the complete standings column when the title disappears or GT7 pauses.
-    // Stop before the first pause button and above the dashboard.
+    // FIX-GT7-290: a numeric gap extends to x=361, past the placeholder at x=340.
     if (gt7_tall) {
-        pieces.push_back(piece("Standings", 20, 150, 330, 540));
+        pieces.push_back(piece("Standings", 20, 150, 350, 540));
     }
 #endif
     return pieces;

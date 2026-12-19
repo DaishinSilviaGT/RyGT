@@ -280,11 +280,14 @@ void main() {
         // FIX-GT7-288: below the title, let the standings widget continue through
         // the vacated band so a multi-car list is not cut at row 400.
         const bool title_area = challenge && (uv.y < title_end ||
-            (uv.x >= 350.0 / 1920.0 && uv.y < title_end + pp.hud_y0));
+            (uv.x >= 370.0 / 1920.0 && uv.y < title_end + pp.hud_y0));
         if (title_area && uv.y < title_end) {
             hud_uv = vec2(uv.x, uv.y / band_height);
             shown = true;
         }
+        // FIX-GT7-290: the wider time gap shares a narrow strip with Continue.
+        // Leave the button at its original UV and suppress its lifted copy.
+        const vec4 button_edge = vec4(352.0, 505.0, 18.0, 70.0) / vec4(1920.0, 1080.0, 1920.0, 1080.0);
         const uint count = (overlay || letterboxed || title_area) ? 0u : min(layout_.count.x, 16u);
         // FEAT-SGT-235: a HUD that starts with GT7's menu bar on a taller screen (the pre-race
         // page; hud_bar.comp): the bar goes to the screen's top edge and the rest of the HUD to
@@ -299,6 +302,9 @@ void main() {
             const HudWidget w = layout_.widgets[i];
             if (inside(uv, w.dst)) {
                 hud_uv = w.src.xy + (uv - w.dst.xy) / w.dst.zw * w.src.zw;
+                if (paused_hud && inside(hud_uv, button_edge)) {
+                    break;
+                }
                 shown = true;
                 break;
             }
@@ -325,7 +331,7 @@ void main() {
             shown = true;
             for (uint i = 0u; i < count; ++i) {
                 if (inside(hud_uv, layout_.widgets[i].src)) {
-                    shown = false;
+                    shown = paused_hud && inside(hud_uv, button_edge);
                     break;
                 }
             }
