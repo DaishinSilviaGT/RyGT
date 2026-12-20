@@ -741,7 +741,7 @@ TEST_F(GcnTest, addk_i32_overflow_scc) {
 TEST_F(GcnTest, bitcmp_b64_boundaries) {
     auto runner = gcn_test::Runner::instance().value();
 
-    // FIX-SGT-478: Cover the register-pair boundary, the highest bit and index wrapping.
+    // FIX-SGT-478
     struct BitCase {
         u32 low;
         u32 high;

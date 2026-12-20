@@ -281,7 +281,7 @@ gtest_discover_tests(shadps4_image_resource_test)
 
 add_executable(shadps4_shader_program_test test_shader_program.cpp stubs/perf_monitor_stub.cpp
     ${CMAKE_SOURCE_DIR}/src/common/read_capture.cpp)
-# FIX-SGT-478: vk_pipeline_cache.h also includes ryty_gpu/native headers.
+# FIX-SGT-478
 target_include_directories(shadps4_shader_program_test PRIVATE ${CMAKE_SOURCE_DIR}/src ${CMAKE_SOURCE_DIR})
 target_link_libraries(shadps4_shader_program_test PRIVATE
     GTest::gtest_main fmt::fmt Boost::headers Vulkan::Headers tsl::robin_map xxHash::xxhash
@@ -1057,7 +1057,7 @@ if (WIN32)
     endif()
 endif()
 
-# FIX-SGT-478: only the active override case should load the fixture.
+# FIX-SGT-478
 set(active_override_test HostOverride.ActiveExactHostMatchFromJsonFile)
 add_test(NAME ${active_override_test} COMMAND shadps4_http_test --gtest_filter=${active_override_test})
 set_tests_properties(${active_override_test} PROPERTIES

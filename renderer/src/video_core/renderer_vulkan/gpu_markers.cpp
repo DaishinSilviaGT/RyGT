@@ -103,7 +103,7 @@ const char* BoundName(u8 bound) {
     return names[std::min<u8>(bound, 5)];
 }
 
-#ifdef RYTY_GPU // FIX-SGT-478: guarded guest reads are provided only by the Ryty host.
+#ifdef RYTY_GPU // FIX-SGT-478
 // Why a guarded read failed: page tracking (the renderer's own protection), or not the game's.
 const char* Unreadable(u64 base, u64 size) {
     if (Core::RytyMemory::TrackingMadeUnreadable(base)) return "protected by page tracking";

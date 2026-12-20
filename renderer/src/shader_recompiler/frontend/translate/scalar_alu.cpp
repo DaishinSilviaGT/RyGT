@@ -659,7 +659,7 @@ void Translator::S_BITCMP(bool compare_mode, u32 bits, const GcnInst& inst) {
     const IR::U32 bitpos{ir.BitwiseAnd(src1, mask)};
 
     if (bits == 64) {
-        // FIX-SGT-478: Compare at the operand width because UConvert cannot narrow U64 to U32.
+        // FIX-SGT-478
         const IR::U64 src0 = GetSrc64(inst.src[0]);
         const IR::U64 bit{ir.BitwiseAnd(ir.ShiftRightLogical(src0, bitpos), ir.Imm64(u64{1}))};
         ir.SetScc(ir.IEqual(bit, ir.Imm64(u64{compare_mode})));

@@ -340,8 +340,7 @@ set(BUILD_SHARED_LIBS OFF CACHE BOOL "" FORCE)
 
 add_subdirectory(openal-soft EXCLUDE_FROM_ALL)
 if (MSVC)
-    # FIX-SGT-478: MSVC STL declares unique_ptr::operator* as a template. Give
-    # views::transform a callable without modifying the pinned OpenAL checkout.
+    # FIX-SGT-478
     set(alc_source "${CMAKE_CURRENT_SOURCE_DIR}/openal-soft/alc/alc.cpp")
     set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${alc_source}")
     file(READ "${alc_source}" alc_code)

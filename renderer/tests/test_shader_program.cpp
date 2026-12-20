@@ -485,7 +485,7 @@ void unreachable_impl() {
     std::abort();
 }
 
-// FIX-SGT-478: these tests read live descriptors without a replay capture.
+// FIX-SGT-478
 AmdGpu::Buffer Shader::Gcn::VertexAttribute::GetSharp(const Shader::Info& info) const noexcept {
     return GetSharpFromMemory(info);
 }
