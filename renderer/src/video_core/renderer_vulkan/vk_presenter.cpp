@@ -206,7 +206,8 @@ std::vector<HudPiece> DefaultHudPieces() {
     // Anchor the complete standings column when the title disappears or GT7 pauses.
     // FIX-GT7-290: a numeric gap extends to x=361, past the placeholder at x=340.
     if (gt7_tall) {
-        pieces.push_back(piece("Standings", 20, 150, 350, 540));
+        // FIX-GT7-308: the separator below third place reaches the left screen edge.
+        pieces.push_back(piece("Standings", 0, 150, 370, 540));
     }
 #endif
     return pieces;
