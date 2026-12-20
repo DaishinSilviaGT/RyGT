@@ -368,6 +368,14 @@ void main() {
                 hud_uv = vec2(x, (uv.y - extra) / band);
                 shown = true;
             }
+        } else if ((pp.hud & 8u) != 0u && uv.x >= 0.5 &&
+                   centered.y < 80.0 / 1080.0) {
+            // FIX-GT7-310: the music notification grows left with the title
+            // and outlives the Starting Grid header. Keep the upper right
+            // anchored through loading and replay, including the vacated rows.
+            const float y = uv.y / band_height;
+            hud_uv = vec2(uv.x, y < 80.0 / 1080.0 ? y : 81.5 / 1080.0);
+            shown = true;
         } else if (target_card || (replay_footer && uv.y >= 0.65)) {
             hud_uv = vec2(uv.x, 1.0 - (1.0 - uv.y) / band_height);
             shown = true;
