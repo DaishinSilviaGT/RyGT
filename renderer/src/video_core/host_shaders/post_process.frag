@@ -195,6 +195,14 @@ bool inside(vec2 p, vec4 rect) {
     return p.x >= rect.x && p.y >= rect.y && p.x < rect.x + rect.z && p.y < rect.y + rect.w;
 }
 
+// FIX-GT7-307: only the rounded end of Continue overlaps the standings.
+// A rectangular cut also takes the corner of the numeric gap above it.
+bool continue_edge(vec2 p) {
+    vec2 d = p * vec2(1920.0, 1080.0) - vec2(386.0, 540.0);
+    const float radius = 33.5; // Include the filtered fringe of the 32-unit cap.
+    return p.x < 370.0 / 1920.0 && dot(d, d) <= radius * radius;
+}
+
 void main() {
     uv = frag_uv;
     bool bar = false;
@@ -304,9 +312,6 @@ void main() {
             hud_uv = vec2(uv.x, uv.y / band_height);
             shown = true;
         }
-        // FIX-GT7-290: the wider time gap shares a narrow strip with Continue.
-        // Leave the button at its original UV and suppress its lifted copy.
-        const vec4 button_edge = vec4(352.0, 505.0, 18.0, 70.0) / vec4(1920.0, 1080.0, 1920.0, 1080.0);
         const uint count = (overlay || letterboxed || title_area) ? 0u : min(layout_.count.x, 16u);
         // FEAT-SGT-235: a HUD that starts with GT7's menu bar on a taller screen (the pre-race
         // page; hud_bar.comp): the bar goes to the screen's top edge and the rest of the HUD to
@@ -333,14 +338,22 @@ void main() {
             const HudWidget w = layout_.widgets[i];
             if (inside(uv, w.dst)) {
                 hud_uv = w.src.xy + (uv - w.dst.xy) / w.dst.zw * w.src.zw;
-                if (paused_hud && inside(hud_uv, button_edge)) {
+                // FIX-GT7-290: suppress the lifted copy of Continue.
+                if (paused_hud && continue_edge(hud_uv)) {
                     break;
                 }
                 shown = true;
                 break;
             }
         }
-        if (menu_bar_hud && uv.x >= pp.hud_x0 && uv.x <= pp.hud_x1) {
+        // FIX-GT7-307: the moved standings also cover the original button.
+        // Give its centred pixels priority over the destination widget.
+        const vec2 centered = vec2((uv.x - pp.hud_x0) / (pp.hud_x1 - pp.hud_x0),
+                                   (uv.y - pp.hud_y0) / band_height);
+        if (paused_hud && continue_edge(centered)) {
+            hud_uv = centered;
+            shown = true;
+        } else if (menu_bar_hud && uv.x >= pp.hud_x0 && uv.x <= pp.hud_x1) {
             const float band = pp.hud_y1 - pp.hud_y0;
             const float cut = 80.0 / 1080.0 * band;
             const float extra = 1.0 - band;
@@ -360,12 +373,11 @@ void main() {
             shown = true;
         } else if (!shown && !title_area && uv.x >= pp.hud_x0 && uv.x <= pp.hud_x1 && uv.y >= pp.hud_y0 &&
             uv.y <= pp.hud_y1) {
-            hud_uv = vec2((uv.x - pp.hud_x0) / (pp.hud_x1 - pp.hud_x0),
-                          (uv.y - pp.hud_y0) / (pp.hud_y1 - pp.hud_y0));
+            hud_uv = centered;
             shown = true;
             for (uint i = 0u; i < count; ++i) {
                 if (inside(hud_uv, layout_.widgets[i].src)) {
-                    shown = paused_hud && inside(hud_uv, button_edge);
+                    shown = false;
                     break;
                 }
             }
