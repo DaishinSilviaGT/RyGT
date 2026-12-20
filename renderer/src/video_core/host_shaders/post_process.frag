@@ -320,7 +320,12 @@ void main() {
                                   pp.hud_y0 > 0.0 && hud_bar.x != 0.0;
         // FIX-GT7-292: the replay footer darkens the bottom, unlike a uniform
         // fade. Anchor its gradient and controls together, below the central UI.
-        const bool replay_footer = (pp.hud & 16u) != 0u && cover_bottom + 0.02 < cover_top;
+        const bool replay = (pp.hud & 16u) != 0u;
+        const bool replay_footer = replay && cover_bottom + 0.02 < cover_top;
+        // FIX-GT7-306: the camera target card crosses the footer cut and stays
+        // visible when the playback controls fade out. Keep its anchor stable.
+        const bool target_card = replay && uv.x < 400.0 / 1920.0 &&
+                                 uv.y >= 0.50 && uv.y < 0.75;
         // FIX-SGT-244: a placed piece shows where it was placed. FEAT-SGT-235 (b5435f3f9) dropped
         // this loop: the pieces were still cut out of the centred HUD below and shown nowhere, so
         // a race at 1920x1200 had lost its position, lap time, maps and dashboard.
@@ -350,7 +355,7 @@ void main() {
                 hud_uv = vec2(x, (uv.y - extra) / band);
                 shown = true;
             }
-        } else if (replay_footer && uv.y >= 0.65) {
+        } else if (target_card || (replay_footer && uv.y >= 0.65)) {
             hud_uv = vec2(uv.x, 1.0 - (1.0 - uv.y) / band_height);
             shown = true;
         } else if (!shown && !title_area && uv.x >= pp.hud_x0 && uv.x <= pp.hud_x1 && uv.y >= pp.hud_y0 &&
