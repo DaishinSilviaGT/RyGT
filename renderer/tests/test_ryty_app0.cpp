@@ -10,7 +10,9 @@
 namespace {
 
 std::filesystem::path MakeRoot() {
-    const auto root = std::filesystem::temp_directory_path() / "ryty_app0_test";
+    // FIX-SGT-478: CTest runs each case in a separate process, potentially in parallel.
+    const auto root = std::filesystem::temp_directory_path() / "ryty_app0_test" /
+                      ::testing::UnitTest::GetInstance()->current_test_info()->name();
     std::filesystem::remove_all(root);
     std::filesystem::create_directories(root / "app0" / "sce_module");
     std::filesystem::create_directories(root / "update" / "sce_sys" / "trophy");

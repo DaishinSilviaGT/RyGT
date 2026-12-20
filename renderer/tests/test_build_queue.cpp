@@ -57,6 +57,15 @@ private:
     std::future<Popped> future;
     std::jthread worker;
 };
+// FIX-SGT-478: leave one heavy slot free, regardless of SHADGT_TESS_BUILDS.
+void ReserveHeavySlots(BuildQueue& queue) {
+    for (unsigned i = 1; i < Vulkan::CompilerWorkerBudget::HeavyQueueLimit(); ++i) {
+        queue.Push([] {}, BuildQueue::Kind::Urgent, true);
+        WaitingPop pending{queue};
+        ASSERT_TRUE(pending.Ready());
+        ASSERT_TRUE(pending.Get().heavy);
+    }
+}
 } // namespace
 
 TEST(BuildQueue, PriorityAndOrdering) {
@@ -138,7 +147,8 @@ TEST(BuildQueue, SoonWaitsForSharedTotalCapacity) {
 TEST(BuildQueue, HeavyCapacityIsSharedAndReleasedAcrossKinds) {
     for (auto kind : {BuildQueue::Kind::Urgent, BuildQueue::Kind::Soon,
                       BuildQueue::Kind::Normal, BuildQueue::Kind::Background}) {
-        BuildQueue queue{3, 2};
+        BuildQueue queue{Vulkan::CompilerWorkerBudget::HeavyQueueLimit() + 2, 2};
+        ASSERT_NO_FATAL_FAILURE(ReserveHeavySlots(queue));
         queue.Push([] {}, kind, true);
         auto first = Pop(queue);
         ASSERT_TRUE(first.success);
@@ -160,7 +170,8 @@ TEST(BuildQueue, HeavyCapacityIsSharedAndReleasedAcrossKinds) {
 }
 
 TEST(BuildQueue, BlockedHeavySoonAllowsLighterWorkToRun) {
-    BuildQueue queue{3, 2};
+    BuildQueue queue{Vulkan::CompilerWorkerBudget::HeavyQueueLimit() + 2, 2};
+    ASSERT_NO_FATAL_FAILURE(ReserveHeavySlots(queue));
     queue.Push([] {}, BuildQueue::Kind::Urgent, true);
     auto heavy = Pop(queue);
     ASSERT_TRUE(heavy.success);
