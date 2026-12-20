@@ -2486,13 +2486,15 @@ namespace RyGT
             home.PlayerLogo = null;
             if (target == GameKind.GT7)
             {
-                // FEAT-GT7-275: show the same update level Set up reads from both fields.
+                // FIX-RT-011: GT7's update, the VERSION in the game's param.sfo (01.71 -> UPDATE 1.71; APP_VER
+                // stays 01.00 in a merged dump), else PS4.
                 string update = null;
                 try
                 {
                     string sfo = ready ? GameFile("sce_sys\\param.sfo") : null;
-                    string value = sfo == null ? null : GameLayout.UpdateLevel(GameLayout.ReadSfo(sfo));
-                    if (value != null) update = value.TrimStart('0');
+                    string value;
+                    if (sfo != null && GameLayout.ReadSfo(sfo).TryGetValue("VERSION", out value) && value.Trim().Length > 0)
+                        update = value.Trim().TrimStart('0');
                 }
                 catch { }
                 home.Caption = Dark.Spaced("CUSA24769   " + (char)183 + "   " + (update != null ? "UPDATE " + update : "PS4"));
@@ -2667,7 +2669,7 @@ namespace RyGT
             else
             {
                 boxes[1] = AddRow(files, "Base game (CUSA24769)", s.Game);
-                boxes[2] = AddRow(files, "Update 1.71 or 1.73 (if separate)", s.Update); // FIX-RT-034
+                boxes[2] = AddRow(files, "Update 1.71 (if separate)", s.Update); // FIX-RT-034
                 boxes[3] = AddRow(files, "System modules", s.Modules);
                 boxes[4] = AddRow(files, "Fonts", s.Fonts);
             }
@@ -5110,14 +5112,13 @@ namespace RyGT
         }
 
 
-        void Unwrap(string source, string destination, OfflinePatch offline = null, bool module173 = false)
+        void Unwrap(string source, string destination, OfflinePatch offline = null)
         {
             var bytes = File.ReadAllBytes(source);
             byte[] elf;
             try
             {
                 elf = Self.ToElf(bytes, Path.GetFileName(source));
-                if (module173) Gt7Update173.NormalizeModule(elf);
                 // FIX-RT-029: an ELF the converter can't read means the dump is not decrypted (RyGT#87).
                 string problem = Self.HeaderProblem(elf);
                 if (problem != null)
