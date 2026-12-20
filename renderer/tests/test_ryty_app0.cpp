@@ -4,6 +4,12 @@
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
+#include <string>
+#ifdef _WIN32
+#include <process.h>
+#else
+#include <unistd.h>
+#endif
 #include <gtest/gtest.h>
 #include "ryty_gpu/ryty_app0.h"
 
@@ -12,10 +18,15 @@ namespace {
 std::filesystem::path MakeRoot() {
     const auto base = std::filesystem::temp_directory_path() / "ryty_app0_test";
     std::filesystem::create_directories(base);
+#ifdef _WIN32
+    const auto pid = _getpid();
+#else
+    const auto pid = getpid();
+#endif
     std::filesystem::path root;
     unsigned id = 0;
     do {
-        root = base / std::to_string(id++);
+        root = base / (std::to_string(pid) + "-" + std::to_string(id++));
     } while (!std::filesystem::create_directory(root)); // FIX-SGT-478
     std::filesystem::create_directories(root / "app0" / "sce_module");
     std::filesystem::create_directories(root / "update" / "sce_sys" / "trophy");
