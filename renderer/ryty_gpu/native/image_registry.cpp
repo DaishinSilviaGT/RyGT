@@ -753,7 +753,18 @@ void ImageRegistry::NoteChanges(std::span<const std::pair<VAddr, VAddr>> ranges,
     const u64 next = generation.load(std::memory_order_relaxed) + 1;
     for (const auto& [begin, end] : ranges) {
         changes[change_count++ % changes.size()] = {next, begin, end, kind};
+        // FEAT-SGT-084: stamped before the generation is published (UntouchedRange); a range
+        // of 4 GB or more stamps every slot.
+        const u64 first = begin >> StampShift, last = (std::max(end, begin + 1) - 1) >> StampShift;
+        if (last - first >= stamps.size()) {
+            for (auto& stamp : stamps) stamp.store(next, std::memory_order_release);
+        } else {
+            for (u64 g = first; g <= last; ++g) {
+                stamps[StampSlot(g)].store(next, std::memory_order_release);
+            }
+        }
     }
+    MemoCountNow(kind == 2 ? MemoMovePicEvicted : kind == 3 ? MemoMovePicReused : MemoMovePicMade);
     generation.fetch_add(1, std::memory_order_acq_rel);
 }
 

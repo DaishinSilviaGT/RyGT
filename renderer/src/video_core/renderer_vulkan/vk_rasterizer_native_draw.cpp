@@ -2098,7 +2098,12 @@ void NativeRenderer::RecordDraw(bool is_indexed, u32 index_offset, const Indirec
             slots->frame = frame;
             ctx.active_slots = slots.get();
         }
+        const u64 bind_start = Native::MemoCountsOn() ? __rdtsc() : 0; // FEAT-SGT-084
         BindStagesStable(pipeline->GetStages(), regs, false, b);
+        if (bind_start) {
+            Native::MemoCount(Native::MemoBindTicks, __rdtsc() - bind_start);
+            Native::MemoCount(Native::MemoBindDraws);
+        }
         ctx.active_slots = nullptr;
         if (retained_m3_hit && retained_verify) {
             // The same binds through the shared memos: what the retained draw's must match.

@@ -272,6 +272,44 @@ static bool RetainedAb() {
     return on;
 }
 
+/// FEAT-SGT-084 (SHADGT_RANGE_AB=1 with SHADGT_SEEN_AB): the phases turn the memos' checks by
+/// range on and off (on in the fifth too) while seen-select stays on.
+static bool RangeAb() {
+    static const bool on = [] {
+        const char* v = std::getenv("SHADGT_RANGE_AB");
+        return v && v[0] == '1';
+    }();
+    return on;
+}
+
+/// FEAT-SGT-084: the memo counts since the last line, a frame.
+static void MemoLine(u32 phase, u32 frames, double ticks_per_us) {
+    if (!Native::MemoCountsOn() || frames == 0) return;
+    std::array<double, Native::MemoCounters> c{};
+    for (u32 i = 0; i < Native::MemoCounters; ++i) {
+        c[i] = double(Native::g_memo_counts[i].exchange(0, std::memory_order_relaxed)) / frames;
+    }
+    using namespace Native;
+    LOG_WARNING(Render_Vulkan,
+                "FEAT-SGT-084: memo phase {} (range {}{}), bind {:.2f} us a draw ({:.0f} draws a frame); "
+                "verified {:.0f} differed {:.0f}; a frame: textures current (checked or not) {:.0f}, by stamps "
+                "{:.0f} changed {:.0f}, by log {:.0f} changed {:.0f}, full {:.0f}; buffers same {:.0f}, "
+                "by stamps {:.0f}, none {:.0f}, cut {:.0f}, touched {:.0f}, wide {:.0f}, listed {:.0f}, "
+                "mirror rule {:.0f}, small {:.0f}, not remembered {:.0f}, none but in view {:.0f}; moved: pictures made {:.1f} "
+                "evicted {:.1f} reused {:.1f}, regions made {:.1f} dropped {:.1f}, mirrors promoted "
+                "{:.1f} dropped {:.1f} evicted {:.1f}, unmap or hard {:.1f}, views imported {:.1f}",
+                phase, RangeMemosOn() ? "on" : "off", g_range_verify.load() ? ", verify" : "",
+                c[MemoBindDraws] ? c[MemoBindTicks] / ticks_per_us / c[MemoBindDraws] : 0.0,
+                c[MemoBindDraws], c[MemoVerified], c[MemoVerifyDiffered], c[MemoTexHit], c[MemoTexStampYes],
+                c[MemoTexStampNo], c[MemoTexLogYes], c[MemoTexLogNo], c[MemoTexFull], c[MemoBufSame],
+                c[MemoBufStampYes], c[MemoBufNone], c[MemoBufCut], c[MemoBufTouched], c[MemoBufWide],
+                c[MemoBufListed], c[MemoBufFrameTry], c[MemoBufSmall], c[MemoBufNotMemo],
+                c[MemoBufNoneInView],
+                c[MemoMovePicMade], c[MemoMovePicEvicted], c[MemoMovePicReused], c[MemoMoveRegion],
+                c[MemoMoveRegionDrop], c[MemoMovePromote], c[MemoMoveMirrorDrop],
+                c[MemoMoveMirrorEvict], c[MemoMoveHard], c[MemoMoveImport]);
+}
+
 bool Rasterizer::SeenSelectOn() {
     static const bool on = EnvOn("SHADGT_SEEN_SELECT");
     return on;
@@ -315,6 +353,8 @@ void Rasterizer::SeenWindow(SeenTable& t, bool force_line) {
                 "{:.0f} hits {:.0f}; check {:.2f} us a hit, full {:.2f} us a miss, select {:.2f} ms; "
                 "recorded {:.0f} not {:.0f} rehash {:.0f}; verified {} failed {} flat {}",
                 t.phase_index,
+                RangeAb() ? (Native::g_range_verify.load() ? "range verify"
+                             : Native::RangeMemosOn() ? "range on" : "range off") :
                 RetainedAb() ? (t.retained_verify ? "retained verify" : t.retained_phase ? "retained on" : "retained off")
                              : t.verify_phase ? "verify" : t.phase_on ? "on" : "off",
                 frames ? seconds * 1000.0 / frames : 0.0, frames, s.draws * per_frame,
@@ -333,6 +373,7 @@ void Rasterizer::SeenWindow(SeenTable& t, bool force_line) {
                 "hull {:.0f} not plain {:.0f}; verify other program copy {}",
                 t.phase_index, s.stand_in * per_frame, s.excluded[0] * per_frame,
                 s.excluded[1] * per_frame, s.excluded[2] * per_frame, s.verify_copy);
+    MemoLine(t.phase_index, frames, ticks_per_us); // FEAT-SGT-084
     t.stats = {};
     t.window_start = now;
     t.window_frames_start = frames_now;
@@ -345,6 +386,11 @@ void Rasterizer::SeenWindow(SeenTable& t, bool force_line) {
         if (RetainedAb()) { // FEAT-SGT-083
             t.retained_phase = t.phase_on;
             t.retained_verify = t.verify_phase;
+            t.phase_on = true;
+            t.verify_phase = false;
+        } else if (RangeAb()) { // FEAT-SGT-084
+            Native::g_range_memos.store(t.phase_on, std::memory_order_relaxed);
+            Native::g_range_verify.store(t.verify_phase, std::memory_order_relaxed);
             t.phase_on = true;
             t.verify_phase = false;
         }
@@ -396,8 +442,9 @@ Rasterizer::SelectedPipelinePtr Rasterizer::SelectSeenAhead(u64 tag, bool& regs_
         // pipeline cache's own teardown never waits for.
         seen_table = new SeenTable{};
         if (std::getenv("SHADGT_SEEN_AB")) {
-            seen_table->phase_on = RetainedAb(); // FEAT-SGT-083: seen-select stays on
+            seen_table->phase_on = RetainedAb() || RangeAb(); // FEAT-SGT-083: seen-select stays on
             seen_table->retained_phase = !RetainedAb();
+            if (RangeAb()) Native::g_range_memos.store(false, std::memory_order_relaxed); // phase 0: off
         }
     }
     auto& t = *seen_table;

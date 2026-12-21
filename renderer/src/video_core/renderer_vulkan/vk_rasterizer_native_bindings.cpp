@@ -268,6 +268,8 @@ void NativeRenderer::BindBuffers(const Shader::Info& stage, const AmdGpu::Regs& 
             BufferBindMemo* memo_set = nullptr;
             BufferBindMemo* memo_found = nullptr; // the entry holding this key
             bool memo_one_way = false; // FEAT-SGT-083 (M3): memo_set is a retained draw's slot
+            BufferBindMemo verify_memo{}; // FEAT-SGT-084: a vouched answer, checked (verify phase)
+            bool verify_vouched = false;
             BufferBindMemo* shared_buffer_set = nullptr; // and the shared set its answer also goes to
             bool memo_hit = false, memo_bound = false;
             bool memo_in_view = false, memo_mirror_try = false;
@@ -278,12 +280,30 @@ void NativeRenderer::BindBuffers(const Shader::Info& stage, const AmdGpu::Regs& 
                                  (desc.IsDirectEligible() ? 8 : 0) |
                                  (descriptor_postprocess ? 16 : 0) | (direct ? 32 : 0);
             // Each of the three only ever counts up, so their sum moves when any does.
+            // FEAT-SGT-084 (by range): the epoch is buffer_generation alone, an older one good
+            // while the stamps over the buffer say unchanged; unmaps, view imports, hard changes
+            // and the per-frame end go in the cut (each moves every memo, as before). The two
+            // ways' cuts never match, so a memo made one way never passes the other's check.
+            const bool by_range = Native::RangeMemosOn();
             const auto binding_epoch = [&] {
-                return buffer_generation + unmap_generation.load(std::memory_order_acquire) +
-                       VideoCore::DirectMemory::ImportedViewEpoch();
+                return by_range ? buffer_generation
+                                : buffer_generation + unmap_generation.load(std::memory_order_acquire) +
+                                      VideoCore::DirectMemory::ImportedViewEpoch();
+            };
+            const auto binding_cut = [&] {
+                return by_range ? PerFrameEnd() + (1 + unmap_generation.load(std::memory_order_acquire) +
+                                                   VideoCore::DirectMemory::ImportedViewEpoch() +
+                                                   (buffer_hard_generation << 32)) *
+                                                      0x9E3779B97F4A7C15ull
+                                : PerFrameEnd();
             };
             const u64 memo_epoch = binding_epoch();
-            const u64 memo_cut = PerFrameEnd();
+            const u64 memo_cut = binding_cut();
+            if (!(memo_mode != 0 && memo_stage && !desc.is_written && base != 0 && sharp_size != 0 &&
+                  sharp_size < GpuAddressLimit)) {
+                Native::MemoCount(sharp_size != 0 && sharp_size <= small_copy_bytes ? Native::MemoBufSmall
+                                                                                   : Native::MemoBufNotMemo);
+            }
             const u32 memo_frame = static_cast<u32>(frame) & 0x7fffffffu;
             if (memo_mode != 0 && memo_stage && !desc.is_written &&
                 base != 0 && sharp_size != 0 && sharp_size < GpuAddressLimit) {
@@ -343,12 +363,53 @@ void NativeRenderer::BindBuffers(const Shader::Info& stage, const AmdGpu::Regs& 
                 }
                 // PERF-SGT-462: not what may be copied when recorded (its size as bound, after
                 // the cuts: the V#'s own is often far larger). A copy is never remembered.
-                memo_hit = memo_found && memo_found->epoch == memo_epoch &&
+                // FEAT-SGT-084: an older memo the stamps over its buffer vouch for. Never in the
+                // listed in-place ranges or GT7's per-frame memory (FIX-GTS-520: the same addresses
+                // bind in place for some work and through a region for other, every frame).
+                bool vouched = false;
+                if (memo_found && by_range && memo_found->epoch != memo_epoch &&
+                    memo_found->cut == memo_cut && memo_found->epoch < memo_epoch) {
+                    if (ListedInPlace(base, sharp_size)) {
+                        Native::MemoCount(Native::MemoBufListed);
+                    } else if (const int untouched =
+                                   BuffersUntouched(memo_found->epoch, base, base + sharp_size);
+                               untouched == 1) {
+                        vouched = true;
+                    } else {
+                        Native::MemoCount(untouched == 0 ? Native::MemoBufTouched : Native::MemoBufWide);
+                    }
+                } else if (!memo_found) {
+                    Native::MemoCount(sharp_size <= small_copy_bytes ? Native::MemoBufSmall
+                                                                     : Native::MemoBufNone);
+                } else if (memo_found->cut != memo_cut) {
+                    Native::MemoCount(Native::MemoBufCut);
+                } else if (memo_found->epoch != memo_epoch) {
+                    Native::MemoCount(Native::MemoBufTouched);
+                }
+                memo_hit = memo_found && (memo_found->epoch == memo_epoch || vouched) &&
                            memo_found->cut == memo_cut &&
                            (!(memo_found->frame_try & 0x80000000u) ||
                             (memo_found->frame_try & 0x7fffffffu) == memo_frame) &&
                            memo_found->info.range - memo_found->adjust >
                                std::max(small_copy_bytes, SnapshotBelow());
+                if (memo_found && (memo_found->epoch == memo_epoch || vouched) &&
+                    memo_found->cut == memo_cut && !memo_hit) {
+                    Native::MemoCount((memo_found->frame_try & 0x80000000u) &&
+                                              (memo_found->frame_try & 0x7fffffffu) != memo_frame
+                                          ? Native::MemoBufFrameTry
+                                          : Native::MemoBufSmall);
+                }
+                if (memo_hit) {
+                    Native::MemoCount(vouched ? Native::MemoBufStampYes : Native::MemoBufSame);
+                    if (vouched && Native::g_range_verify.load(std::memory_order_relaxed)) {
+                        // Verify phase: the full path binds it, then is compared with this.
+                        verify_memo = *memo_found;
+                        verify_vouched = true;
+                        memo_hit = false;
+                    } else if (vouched) {
+                        memo_found->epoch = memo_epoch; // good to here
+                    }
+                }
                 if (memo_hit && memo_mode == 1) {
                     const u64 size = memo_found->info.range - memo_found->adjust;
                     if ((memo_found->frame_try & 0x7fffffffu) != memo_frame) {
@@ -736,7 +797,29 @@ void NativeRenderer::BindBuffers(const Shader::Info& stage, const AmdGpu::Regs& 
                                   memo_found->adjust, frame);
                     }
                 }
-                if (memo_in_view && memo_epoch == binding_epoch() && memo_cut == PerFrameEnd()) {
+                if (verify_vouched) { // FEAT-SGT-084
+                Native::MemoCount(Native::MemoVerified);
+                const bool same = memo_in_view && info.buffer == verify_memo.info.buffer &&
+                                  info.offset == verify_memo.info.offset &&
+                                  info.range == verify_memo.info.range && memo_adjust == verify_memo.adjust;
+                if (!same) {
+                    Native::MemoCount(Native::MemoVerifyDiffered);
+                    static std::atomic<u32> logged{};
+                    if (logged.fetch_add(1) < 16) {
+                        LOG_WARNING(Render_Vulkan,
+                                    "FEAT-SGT-084: buffer {:#x}+{:#x} vouched for by range bound at "
+                                    "{:#x}+{:#x}/{:#x} adjust {}, the full path at {:#x}+{:#x}/{:#x} "
+                                    "adjust {} (in view {})",
+                                    base, sharp_size, u64(VkBuffer(verify_memo.info.buffer)),
+                                    verify_memo.info.offset, verify_memo.info.range, verify_memo.adjust,
+                                    u64(VkBuffer(info.buffer)), info.offset, info.range, memo_adjust,
+                                    memo_in_view);
+                    }
+                }
+            } else if (memo_set && !memo_found && memo_in_view) {
+                Native::MemoCount(Native::MemoBufNoneInView);
+            }
+            if (memo_in_view && memo_epoch == binding_epoch() && memo_cut == binding_cut()) {
                     BufferBindMemo* into = memo_found;
                     if (!into && memo_one_way) {
                         into = memo_set;
@@ -1091,15 +1174,44 @@ void NativeRenderer::BindTextures(const Shader::Info& stage, const AmdGpu::Regs&
                 const u64 registry_now = registry->Generation();
                 const u64 unmap_now = unmap_generation.load(std::memory_order_acquire);
                 const std::pair<VAddr, VAddr> range{memo->range_begin, memo->range_end};
-                if (revalidate && memo->unmap_generation == unmap_now &&
-                    registry_now - memo->registry_generation <= 256 &&
-                    registry->Untouched(memo->registry_generation, {&range, 1})) {
+                // FEAT-SGT-084: first the range stamps (no lock, no 256 limit); the change log
+                // only for ranges they don't cover.
+                const bool by_range = Native::RangeMemosOn();
+                const int stamped = revalidate && by_range && memo->unmap_generation == unmap_now
+                                        ? registry->UntouchedRange(memo->registry_generation,
+                                                                   range.first, range.second)
+                                        : -1;
+                if (stamped >= 0) Native::MemoCount(stamped ? Native::MemoTexStampYes : Native::MemoTexStampNo);
+                if (stamped == 1 && Native::g_range_verify.load(std::memory_order_relaxed) &&
+                    registry_now - memo->registry_generation <= 256) {
+                    // Verify phase: the change log must agree (it may only say no when too old).
+                    Native::MemoCount(Native::MemoVerified);
+                    if (!registry->Untouched(memo->registry_generation, {&range, 1})) {
+                        Native::MemoCount(Native::MemoVerifyDiffered);
+                        static std::atomic<u32> logged{};
+                        if (logged.fetch_add(1) < 16) {
+                            LOG_WARNING(Render_Vulkan,
+                                        "FEAT-SGT-084: picture range {:#x}-{:#x} unchanged by the "
+                                        "stamps since {}, changed by the log (now {})",
+                                        range.first, range.second, memo->registry_generation,
+                                        registry_now);
+                        }
+                    }
+                }
+                if (stamped == 1 ||
+                    (stamped < 0 && revalidate && memo->unmap_generation == unmap_now &&
+                     registry_now - memo->registry_generation <= 256 &&
+                     registry->Untouched(memo->registry_generation, {&range, 1}))) {
+                    if (stamped < 0) Native::MemoCount(Native::MemoTexLogYes);
                     memo->generation = registry_now + unmap_now;
                     memo->registry_generation = registry_now;
+                } else if (stamped < 0) {
+                    Native::MemoCount(Native::MemoTexLogNo);
                 }
             }
             if (memo->entry && memo->flags == memo_flags && memo->sharp == raw_sharp &&
                 memo->generation == registry->Generation() + unmap_generation) {
+                Native::MemoCount(Native::MemoTexHit); // FEAT-SGT-084
                 Native::ImageEntry* entry = memo->entry;
                 // PERF-SGT-456 (SHADGT_QUIET_TEXTURE_BIND=0: off): a sampled picture with nothing
                 // pending. Each call of the block below returns at its first test for it
@@ -1433,6 +1545,7 @@ void NativeRenderer::BindTextures(const Shader::Info& stage, const AmdGpu::Regs&
             memo->range_end =
                 std::max(desc.info.guest_address + std::max<u64>(desc.info.guest_size, 1),
                          entry->info.guest_address + std::max<u64>(entry->info.guest_size, 1));
+            Native::MemoCount(Native::MemoTexFull); // FEAT-SGT-084
             if (shared_texture_memo) {
                 *shared_texture_memo = *memo; // FEAT-SGT-083 (M3): the other draws' answer too
                 ++retained.counts[44];

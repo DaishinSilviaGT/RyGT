@@ -110,7 +110,8 @@ void NativeRenderer::DropDuePerFrameRegions() {
         dropped += DropRegionsOver(from, to - from); // the region and the mirrors over it
     }
     ++buffer_generation;      // OPT-003
-    ++buffer_hard_generation; // PERF-GT7-047
+    Native::MemoCountNow(Native::MemoMoveHard); // FEAT-SGT-084
+        ++buffer_hard_generation; // PERF-GT7-047
     LOG_WARNING(Render_Vulkan,
                 "FIX-GT7-122: {} regions in GT7's per-frame memory {:#x}-{:#x} dropped ({} with "
                 "the mirrors over them; one at {:#x}-{:#x}); {} times so far",

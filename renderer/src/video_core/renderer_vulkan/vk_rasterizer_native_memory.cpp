@@ -327,6 +327,7 @@ void NativeRenderer::OnUnmap(VAddr address, u64 size) {
     }
     DropRegionsOver(address, size, MirrorUnmapDrop);
     ++buffer_generation;        // OPT-003
+    Native::MemoCountNow(Native::MemoMoveHard); // FEAT-SGT-084
     ++buffer_hard_generation;   // PERF-GT7-047: invalidates even disjoint memos
     ++unmap_generation;         // OPT-002
 }
@@ -339,6 +340,8 @@ u32 NativeRenderer::DropRegionsOver(VAddr address, u64 size, u32 mirror_reason) 
         std::unique_lock map_lock{buffer_map_mutex}; // OPT-010
         for (auto it = regions.begin(); it != regions.end();) {
             if (it->second.begin < address + size && it->second.end > address) {
+                StampBuffers(it->second.begin, it->second.end); // FEAT-SGT-084
+                Native::MemoCountNow(Native::MemoMoveRegionDrop);
                 buffer_log.Note(it->second.begin, it->second.end);
                 retired_watch_ranges.emplace_back(it->second.begin, it->second.end);
                 NoteHistory(it->second.begin, it->second.end - it->second.begin, 11,
@@ -427,6 +430,7 @@ void NativeRenderer::OnNewMapping(VAddr address, u64 size) {
     }
     DropMirrors(address, size, MirrorUnmapDrop);
     ++buffer_generation;
+    Native::MemoCountNow(Native::MemoMoveHard); // FEAT-SGT-084
     ++buffer_hard_generation;
     ++unmap_generation;
     registry->InvalidateNewMapping(address, size);

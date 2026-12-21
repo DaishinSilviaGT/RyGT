@@ -121,6 +121,8 @@ NativeRenderer::Region* NativeRenderer::MakeRegion(VAddr address, u64 size, bool
         RebuildRegionIndex(); // PERF-SGT-046
         if (action == Native::RegionMergeDisposition::Preserve) return nullptr;
     }
+    StampBuffers(begin, end); // FEAT-SGT-084
+    Native::MemoCountNow(Native::MemoMoveRegion);
     ++buffer_generation; // OPT-003: regions are taken in or made
     buffer_log.Note(begin, end); // OPT-010
     // DIAG-SGT-013: a region that covers part of a listed in-place range, and what asked for it.
@@ -330,6 +332,8 @@ void NativeRenderer::SortRegionWrites() {
                 if(mirror_diag)NoteMirrorDiagnostic(MirrorCpuDrop,begin,end,mirror.begin,mirror.end,unmap_generation.load(),blocked_granule,blocked_age);
                 mirror_bytes -= mirror.end - mirror.begin;
                 NATIVE_DIAGNOSTIC(++stats.mirrors_dropped);
+                StampBuffers(mirror.begin, mirror.end); // FEAT-SGT-084
+                Native::MemoCountNow(Native::MemoMoveMirrorDrop);
                 ++buffer_generation; // OPT-003
                 buffer_log.Note(mirror.begin, mirror.end, true); // OPT-010
                 retired_watch_ranges.emplace_back(mirror.begin, mirror.end);
@@ -812,6 +816,8 @@ void NativeRenderer::MakePendingMirrors() {
                     !(it->second.begin < end && it->second.end > begin)) {
                     mirror_bytes -= it->second.end - it->second.begin;
                     NATIVE_DIAGNOSTIC(++stats.mirrors_evicted);
+                    StampBuffers(it->second.begin, it->second.end); // FEAT-SGT-084
+                    Native::MemoCountNow(Native::MemoMoveMirrorEvict);
                     ++buffer_generation;
                     buffer_log.Note(it->second.begin, it->second.end, true);
                     retired_watch_ranges.emplace_back(it->second.begin, it->second.end);
@@ -896,6 +902,8 @@ void NativeRenderer::MakePendingMirrors() {
         if(observation==MirrorWorker::Observation::Reused)NATIVE_DIAGNOSTIC(++stats.mirror_cross_address_reuses);
         if(mirror_diag)NoteMirrorDiagnostic(MirrorPromotionSuccess,~u64{0},~u64{0},begin,end,unmap_generation.load());
         promotion_trace.Next(3);
+        StampBuffers(begin, end); // FEAT-SGT-084 (with the mirrors it takes in, all inside)
+        Native::MemoCountNow(Native::MemoMovePromote);
         ++buffer_generation; // Only actual map changes invalidate prepared draws.
         {
             for (auto it = FirstMirror(begin); it != mirrors.end() && it->second.begin < end;) {
@@ -946,6 +954,8 @@ void NativeRenderer::DropMirrors(VAddr address, u64 size, u32 diagnostic_reason)
         if(diagnostic_reason!=~u32{0} && MirrorDiagnosticEnabled())
             NoteMirrorDiagnostic(diagnostic_reason,address,address+size,it->second.begin,it->second.end,unmap_generation.load());
         mirror_bytes -= it->second.end - it->second.begin;
+        StampBuffers(it->second.begin, it->second.end); // FEAT-SGT-084
+        Native::MemoCountNow(Native::MemoMoveMirrorDrop);
         ++buffer_generation; // OPT-003
         buffer_log.Note(it->second.begin, it->second.end, true); // OPT-010
         retired_watch_ranges.emplace_back(it->second.begin, it->second.end);

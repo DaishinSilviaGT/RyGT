@@ -45,6 +45,7 @@
 #include "video_core/buffer_cache/proto_import.h"
 #include "video_core/renderer_vulkan/vk_instance.h"
 #include "video_core/renderer_vulkan/vk_scheduler.h"
+#include "ryty_gpu/native/image_registry.h" // FEAT-SGT-084: the memo counts
 
 namespace VideoCore {
 
@@ -1199,6 +1200,7 @@ bool DirectMemory::ImportView(VAddr address, VAddr want_end) {
     trace.Next(7);
     if (TrackParallelDirect()) direct_coherence.Add(this,base,end,
         bool(mem_props.memoryTypes[memory_type_index].propertyFlags & vk::MemoryPropertyFlagBits::eHostCoherent));
+    Native::MemoCountNow(Native::MemoMoveImport); // FEAT-SGT-084
     imported_view_epoch.fetch_add(1, std::memory_order_acq_rel);
     imported_bytes += end - base;
     imported_coverage.Publish(base, end); // publish only the completed view and page table

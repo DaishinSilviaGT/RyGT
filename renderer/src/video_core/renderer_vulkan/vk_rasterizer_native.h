@@ -296,7 +296,7 @@ private:
         void PrepareDescriptorKeys(const Pipeline& pipeline);
         boost::container::static_vector<vk::DescriptorBufferInfo, Shader::NUM_BUFFERS> buffers;
         boost::container::static_vector<vk::DescriptorImageInfo, Shader::NUM_IMAGES> images;
-        /// FEAT-SGT-082 (bindless): each buffer's table row source, by uffers index: {base lo,
+        /// FEAT-SGT-082 (bindless): each buffer's table row source, by buffers index: {base lo,
         /// base hi, size, 1} read in place through the page table, or {adjust, 0, 0, 2} bound.
         boost::container::static_vector<std::array<u32, 4>, Shader::NUM_BUFFERS> bindless_rows;
         Shader::PushData push{};
@@ -1217,6 +1217,39 @@ private:
     static_assert(sizeof(BufferMemo) == 64);
     u64 buffer_generation = 0;
     u64 buffer_hard_generation = 0; ///< PERF-GT7-047: what the change log doesn't tell
+    /// FEAT-SGT-084: by 64 KB of guest memory (hashed, 4096 slots, 32 KB), the buffer_generation
+    /// a region or mirror change over it made. Stamped before buffer_generation moves on, so a
+    /// bind that read the generation sees every stamp up to it; collisions only say "changed".
+    std::array<std::atomic<u64>, 4096> buffer_stamps{};
+    static constexpr u32 BufferStampShift = 16;
+    static constexpr u64 BufferStampSlot(u64 granule) {
+        return (granule * 0x9E3779B97F4A7C15ull) >> 52;
+    }
+    void StampBuffers(VAddr begin, VAddr end) {
+        const u64 next = buffer_generation + 1;
+        const u64 first = begin >> BufferStampShift;
+        const u64 last = (std::max(end, begin + 1) - 1) >> BufferStampShift;
+        if (last - first >= buffer_stamps.size()) {
+            for (auto& stamp : buffer_stamps) stamp.store(next, std::memory_order_release);
+        } else {
+            for (u64 g = first; g <= last; ++g) {
+                buffer_stamps[BufferStampSlot(g)].store(next, std::memory_order_release);
+            }
+        }
+        std::atomic_signal_fence(std::memory_order_seq_cst);
+    }
+    /// 1: nothing over [begin, end) changed after since; 0: something may have; -1: over 16
+    /// granules (not checked).
+    int BuffersUntouched(u64 since, VAddr begin, VAddr end) const {
+        const u64 first = begin >> BufferStampShift;
+        const u64 last = (std::max(end, begin + 1) - 1) >> BufferStampShift;
+        if (last - first >= 16) return -1;
+        std::atomic_signal_fence(std::memory_order_seq_cst);
+        for (u64 g = first; g <= last; ++g) {
+            if (buffer_stamps[BufferStampSlot(g)].load(std::memory_order_acquire) > since) return 0;
+        }
+        return 1;
+    }
     /// OPT-003: what the last lookup can be remembered as (set by GuestBufferLookup).
     enum class MemoKind : u8 { None, Region, Mirror, InPlace };
     /// OPT-004: the mirror the last GuestBuffer bound from (none when it bound anything else).

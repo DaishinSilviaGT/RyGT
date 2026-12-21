@@ -14,6 +14,7 @@
 
 #include <array>
 #include <atomic>
+#include <cstdlib>
 #include <functional>
 #include <memory>
 #include <mutex>
@@ -338,6 +339,21 @@ public:
         return generation.load(std::memory_order_acquire);
     }
 
+    /// FEAT-SGT-084: whether no picture over [begin, end) was made, dropped or reused after
+    /// generation since, from the last generation that touched each 1 MB of guest memory: no
+    /// lock, no history to run out of. The caller loads Generation() first: every change up
+    /// to it was stamped before it was published. Hashed stamps only ever say
+    /// "touched" too often. Unknown (-1) for ranges over 32 MB: ask Untouched.
+    int UntouchedRange(u64 since, VAddr begin, VAddr end) const {
+        const u64 first = begin >> StampShift, last = (std::max(end, begin + 1) - 1) >> StampShift;
+        if (last - first >= 32) return -1;
+        std::atomic_signal_fence(std::memory_order_seq_cst);
+        for (u64 g = first; g <= last; ++g) {
+            if (stamps[StampSlot(g)].load(std::memory_order_acquire) > since) return 0;
+        }
+        return 1;
+    }
+
     /// NAT-100: whether uploads are queued (RecordUploads has work).
     bool HasPendingUploads() {
         return upload_work.Any(upload_mutex, pending_uploads);
@@ -592,6 +608,12 @@ private:
     Common::LeanMutex changes_mutex; // PERF-SGT-302: taken at every draw
     std::array<Change, 1024> changes{};
     u64 change_count = 0;
+    /// FEAT-SGT-084: by 1 MB of guest memory (hashed), the last generation that changed it.
+    static constexpr u32 StampShift = 20;
+    static constexpr u64 StampSlot(u64 granule) {
+        return (granule * 0x9E3779B97F4A7C15ull) >> 52; // 4096 slots, 32 KB
+    }
+    std::array<std::atomic<u64>, 4096> stamps{};
     /// Logs the ranges, then moves the generation on.
     void NoteChanges(std::span<const std::pair<VAddr, VAddr>> ranges, u8 kind = 0);
 
@@ -629,5 +651,82 @@ SourcePlace PartOf(const VideoCore::ImageInfo& part, const VideoCore::ImageInfo&
 
 /// FIX-197: SHADGT_NATIVE_TARGET_PARTS=0 turns target-of-targets links off (diagnosis).
 bool TargetPartsOn();
+
+/// FEAT-SGT-084: the bind memos' answers stay good while nothing over their own range changed,
+/// not while nothing anywhere did (SHADGT_RANGE_MEMOS=0: as before; SHADGT_RANGE_AB=1 with
+/// SHADGT_SEEN_AB: on and off by phase). Counts for the report (SHADGT_MEMO_COUNTS=1, or with
+/// SHADGT_SEEN_AB): what the memos answered and what moved their generations.
+enum MemoCounter : u32 {
+    MemoTexHit,        ///< a texture memo current as it was
+    MemoTexStampYes,   ///< checked again: the range stamps vouch for it
+    MemoTexStampNo,    ///< the range stamps say its range changed
+    MemoTexLogYes,     ///< checked again by the change log (range too wide, or stamps off)
+    MemoTexLogNo,      ///< the change log says changed, or too old to tell
+    MemoTexFull,       ///< looked up in full (and remembered)
+    MemoBufSame,       ///< a buffer memo at the same generation
+    MemoBufStampYes,   ///< an older one the range stamps vouch for
+    MemoBufNone,       ///< no memo for this buffer
+    MemoBufCut,        ///< unmap, view import, hard change or per-frame end moved
+    MemoBufTouched,    ///< the stamps say a region or mirror over it changed
+    MemoBufWide,       ///< over 16 granules: not checked by range
+    MemoBufListed,     ///< listed in place or per-frame memory: never by range (FIX-GTS-520)
+    MemoBufFrameTry,   ///< the mirror rule: tried only in the frame it was made
+    MemoBufSmall,      ///< a small buffer, copied at each bind (never remembered)
+    MemoBufNotMemo,    ///< written, no stage, or no size: never remembered
+    MemoMovePicMade, MemoMovePicEvicted, MemoMovePicReused,
+    MemoMoveRegion, MemoMovePromote, MemoMoveMirrorDrop, MemoMoveMirrorEvict, MemoMoveRegionDrop,
+    MemoMoveHard,
+    MemoMoveImport,    ///< a view imported (DirectMemory::ImportView)
+    MemoBufNoneInView, ///< no memo, and the full path ended in view (one could have served it)
+    MemoVerified,      ///< verify phase: vouched answers checked by the full path or the log
+    MemoVerifyDiffered,
+    MemoBindTicks,     ///< TSC ticks in the recorder's bind (BindStagesStable) and its draws
+    MemoBindDraws,
+    MemoCounters
+};
+inline std::atomic<bool> g_range_memos{true};
+inline std::atomic<bool> g_range_verify{false}; ///< SHADGT_RANGE_AB's fifth phase
+inline std::array<std::atomic<u64>, MemoCounters> g_memo_counts{};
+
+inline bool MemoCountsOn() {
+    static const bool on = [] {
+        const char* v = std::getenv("SHADGT_MEMO_COUNTS");
+        return (v && v[0] == '1') || std::getenv("SHADGT_SEEN_AB") != nullptr;
+    }();
+    return on;
+}
+
+inline bool RangeMemosOn() {
+    static const bool env = [] {
+        const char* v = std::getenv("SHADGT_RANGE_MEMOS");
+        return !(v && v[0] == '0');
+    }();
+    return env && g_range_memos.load(std::memory_order_relaxed);
+}
+
+/// For rare events (any thread): straight to the shared counts.
+inline void MemoCountNow(MemoCounter counter) {
+    if (MemoCountsOn()) g_memo_counts[counter].fetch_add(1, std::memory_order_relaxed);
+}
+
+/// Counted on the thread, added to g_memo_counts every 4096 counts (no shared line a bind).
+inline void MemoCount(MemoCounter counter, u64 n = 1) {
+    if (!MemoCountsOn()) return;
+    struct Local {
+        std::array<u64, MemoCounters> counts{};
+        u32 since = 0;
+    };
+    static thread_local Local local;
+    local.counts[counter] += n;
+    if (++local.since >= 4096) {
+        local.since = 0;
+        for (u32 i = 0; i < MemoCounters; ++i) {
+            if (local.counts[i]) {
+                g_memo_counts[i].fetch_add(local.counts[i], std::memory_order_relaxed);
+                local.counts[i] = 0;
+            }
+        }
+    }
+}
 
 } // namespace Native
