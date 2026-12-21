@@ -2074,7 +2074,12 @@ void NativeRenderer::PushBindless(const Pipeline& pipeline, vk::PipelineBindPoin
                                      "SHADGT_PARALLEL_RECORDING=1 (pass workers bind sets)");
         }
     });
-    if (!heap || !heap->Valid() || !bindless_pages) {
+    if (!heap || !heap->Valid() || !bindless_pages || b.bindless_rows.size() != b.buffers.size()) {
+        static std::atomic<u32> logged{};
+        if (logged.fetch_add(1) < 4) {
+            LOG_ERROR(Render_Vulkan, "FEAT-SGT-082: draw not bound (heap {}, {} rows for {} buffers)",
+                      heap && heap->Valid(), b.bindless_rows.size(), b.buffers.size());
+        }
         b.failed = true;
         return;
     }
@@ -2142,8 +2147,16 @@ void NativeRenderer::PushBindless(const Pipeline& pipeline, vk::PipelineBindPoin
                     std::copy(row.begin(), row.end(), table.begin() + entry);
                 } else if (row[3] == 2 && info.buffer) {
                     const u64 adjust = row[0];
-                    const u64 address =
-                        t_buffer_addresses.Get(vk_device, info.buffer) + info.offset + adjust;
+                    const u64 base_address = t_buffer_addresses.Get(vk_device, info.buffer);
+                    if (base_address == 0) {
+                        static std::atomic<u32> logged{};
+                        if (logged.fetch_add(1) < 4) {
+                            LOG_ERROR(Render_Vulkan, "FEAT-SGT-082: a bound buffer has no device address");
+                        }
+                        b.failed = true;
+                        return;
+                    }
+                    const u64 address = base_address + info.offset + adjust;
                     u64 range = info.range;
                     if (range == VK_WHOLE_SIZE) {
                         const u64 whole = Native::BufferSizes::Find(u64(VkBuffer(info.buffer)));
@@ -2179,7 +2192,8 @@ void NativeRenderer::PushBindless(const Pipeline& pipeline, vk::PipelineBindPoin
         }
     }
     slots.resize(handles.size());
-    heap->Slots(dead, handles, kinds, slots, r.scheduler.CurrentTick(),
+    // As DropLongSets: the open list may read a dropped slot, so it frees after that list ran.
+    heap->Slots(dead, handles, kinds, slots, r.scheduler.CurrentTick() + 1,
                 [this](u64 tick) { return r.scheduler.IsFree(tick); });
     for (size_t i = 0; i < where.size(); ++i) {
         tables[where[i].first][where[i].second] = slots[i];

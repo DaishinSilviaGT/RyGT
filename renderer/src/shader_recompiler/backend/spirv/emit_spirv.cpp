@@ -521,6 +521,8 @@ void SetupCapabilities(const Info& info, const Profile& profile, const RuntimeIn
     if (profile.bindless && (!info.images.empty() || !info.samplers.empty())) {
         // FEAT-SGT-082: the heap's runtime arrays, indexed by slots read from the table.
         ctx.AddCapability(spv::Capability::RuntimeDescriptorArray);
+        ctx.AddCapability(spv::Capability::SampledImageArrayDynamicIndexing);
+        ctx.AddCapability(spv::Capability::StorageImageArrayDynamicIndexing);
         ctx.AddExtension("SPV_EXT_descriptor_indexing");
     }
     if (info.uses_dma || info.uses_direct || profile.bindless ||
