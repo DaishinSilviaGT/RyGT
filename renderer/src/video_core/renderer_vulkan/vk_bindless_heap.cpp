@@ -16,17 +16,18 @@
 namespace Vulkan {
 
 namespace {
-constexpr std::array<u32, 3> Capacity{BindlessHeap::SampledSlots, BindlessHeap::StorageSlots,
-                                      BindlessHeap::SamplerSlots};
-constexpr std::array<vk::DescriptorType, 3> Types{vk::DescriptorType::eSampledImage,
-                                                  vk::DescriptorType::eStorageImage,
-                                                  vk::DescriptorType::eSampler};
+constexpr std::array<u32, BindlessHeap::Kinds> Capacity{
+    BindlessHeap::SampledSlots, BindlessHeap::StorageSlots, BindlessHeap::SamplerSlots,
+    BindlessHeap::BufferSlots};
+constexpr std::array<vk::DescriptorType, BindlessHeap::Kinds> Types{
+    vk::DescriptorType::eSampledImage, vk::DescriptorType::eStorageImage,
+    vk::DescriptorType::eSampler, vk::DescriptorType::eStorageBuffer};
 } // namespace
 
 BindlessHeap::BindlessHeap(vk::Device device_) : device{device_} {
-    std::array<vk::DescriptorSetLayoutBinding, 3> bindings{};
-    std::array<vk::DescriptorBindingFlags, 3> flags{};
-    for (u32 i = 0; i < 3; ++i) {
+    std::array<vk::DescriptorSetLayoutBinding, Kinds> bindings{};
+    std::array<vk::DescriptorBindingFlags, Kinds> flags{};
+    for (u32 i = 0; i < Kinds; ++i) {
         bindings[i] = {.binding = i,
                        .descriptorType = Types[i],
                        .descriptorCount = Capacity[i],
@@ -50,8 +51,8 @@ BindlessHeap::BindlessHeap(vk::Device device_) : device{device_} {
                   vk::to_string(result));
         return;
     }
-    std::array<vk::DescriptorPoolSize, 3> sizes{};
-    for (u32 i = 0; i < 3; ++i) {
+    std::array<vk::DescriptorPoolSize, Kinds> sizes{};
+    for (u32 i = 0; i < Kinds; ++i) {
         sizes[i] = {.type = Types[i], .descriptorCount = Capacity[i]};
     }
     const vk::DescriptorPoolCreateInfo pool_ci{
@@ -103,7 +104,8 @@ BindlessHeap::BindlessHeap(vk::Device device_) : device{device_} {
         default_sampler = made;
     }
     const vk::DescriptorImageInfo null_sampler{.sampler = default_sampler};
-    std::array<vk::WriteDescriptorSet, 3> writes{};
+    const vk::DescriptorBufferInfo null_buffer{.buffer = {}, .offset = 0, .range = VK_WHOLE_SIZE};
+    std::array<vk::WriteDescriptorSet, Kinds> writes{};
     for (u32 i = 0; i < 2; ++i) {
         writes[i] = {.dstSet = set,
                      .dstBinding = i,
@@ -118,10 +120,22 @@ BindlessHeap::BindlessHeap(vk::Device device_) : device{device_} {
                  .descriptorCount = 1,
                  .descriptorType = Types[2],
                  .pImageInfo = &null_sampler};
-    device.updateDescriptorSets(default_sampler ? 3u : 2u, writes.data(), 0, nullptr);
+    // Buffer slot 0 is null: reads see zeros, writes are dropped (robustness2).
+    writes[3] = {.dstSet = set,
+                 .dstBinding = 3,
+                 .dstArrayElement = 0,
+                 .descriptorCount = 1,
+                 .descriptorType = Types[3],
+                 .pBufferInfo = &null_buffer};
+    device.updateDescriptorSets(2u, writes.data(), 0, nullptr);
+    if (default_sampler) {
+        device.updateDescriptorSets(1u, &writes[2], 0, nullptr);
+    }
+    device.updateDescriptorSets(1u, &writes[3], 0, nullptr);
     LOG_WARNING(Render_Vulkan,
-                "FEAT-SGT-082: bindless heap made ({} pictures, {} storage pictures, {} samplers)",
-                SampledSlots, StorageSlots, SamplerSlots);
+                "FEAT-SGT-082: bindless heap made ({} pictures, {} storage pictures, {} samplers, "
+                "{} buffers)",
+                SampledSlots, StorageSlots, SamplerSlots, BufferSlots);
 }
 
 BindlessHeap* BindlessHeap::Get(vk::Device device) {
@@ -147,7 +161,7 @@ BindlessHeap::~BindlessHeap() {
 
 void BindlessHeap::Drop(std::span<const u64> dead, u64 current_tick) {
     for (const u64 handle : dead) {
-        for (u32 kind = 0; kind < 3; ++kind) {
+        for (u32 kind = 0; kind < Kinds; ++kind) {
             const auto it = slots.find(handle << 2 | kind);
             if (it == slots.end()) {
                 continue;
@@ -238,10 +252,13 @@ bool BindlessHeap::Slots(std::span<const u64> handles, std::span<const u8> kinds
         cache.sequence = sequence;
     }
     static thread_local std::vector<vk::DescriptorImageInfo> infos;
+    static thread_local std::vector<vk::DescriptorBufferInfo> buffer_infos;
     static thread_local std::vector<vk::WriteDescriptorSet> writes;
     infos.clear();
+    buffer_infos.clear();
     writes.clear();
     infos.reserve(handles.size());
+    buffer_infos.reserve(handles.size());
     for (size_t i = 0; i < handles.size(); ++i) {
         const u64 handle = handles[i];
         const Kind kind = Kind(kinds[i]);
@@ -260,6 +277,21 @@ bool BindlessHeap::Slots(std::span<const u64> handles, std::span<const u8> kinds
                 continue;
             }
             it->second = slot;
+            if (kind == Buffer) {
+                // The whole buffer: draws index it from their table's offset.
+                const vk::DescriptorBufferInfo& info = buffer_infos.emplace_back(
+                    vk::Buffer{reinterpret_cast<VkBuffer>(handle)}, 0, VK_WHOLE_SIZE);
+                writes.push_back({.dstSet = set,
+                                  .dstBinding = u32(kind),
+                                  .dstArrayElement = slot,
+                                  .descriptorCount = 1,
+                                  .descriptorType = Types[kind],
+                                  .pBufferInfo = &info});
+                ++stats.written;
+                out[i] = slot;
+                cache.entries[SlotCache::Index(key)] = {key, slot};
+                continue;
+            }
             vk::DescriptorImageInfo& info = infos.emplace_back();
             if (kind == Sampler) {
                 info.sampler = vk::Sampler{reinterpret_cast<VkSampler>(handle)};
@@ -279,7 +311,7 @@ bool BindlessHeap::Slots(std::span<const u64> handles, std::span<const u8> kinds
         cache.entries[SlotCache::Index(key)] = {key, it->second};
     }
     if (!writes.empty()) {
-        // infos is reserved to the handle count: the pointers above stay valid.
+        // infos and buffer_infos are reserved to the handle count: the pointers above stay valid.
         device.updateDescriptorSets(writes, {});
     }
     return died;
@@ -288,7 +320,7 @@ bool BindlessHeap::Slots(std::span<const u64> handles, std::span<const u8> kinds
 BindlessHeap::Stats BindlessHeap::TakeStats() {
     std::scoped_lock lock{mutex};
     Stats taken = stats;
-    for (u32 kind = 0; kind < 3; ++kind) {
+    for (u32 kind = 0; kind < Kinds; ++kind) {
         taken.used[kind] = next[kind] - 1 - u32(free[kind].size()) - u32(retiring[kind].size());
     }
     stats.written = stats.dropped = stats.full = 0;

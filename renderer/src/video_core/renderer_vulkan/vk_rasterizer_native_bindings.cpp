@@ -713,9 +713,11 @@ void NativeRenderer::BindBuffers(const Shader::Info& stage, const AmdGpu::Regs& 
                 row = direct_entries[buffer_index];
                 row[3] = 1; // the whole range in place (a prefix snapshot is not used)
             } else if (info.buffer) {
+                // Mode 3: a heap descriptor (the shader indexes the heap's buffer array); mode 2,
+                // a device address, where the shader may also see a guest address (mode 1).
                 row = {binding.buffer < b.push.buf_offsets.size() ? b.push.buf_offsets[binding.buffer]
                                                                   : 0u,
-                       0, 0, 2};
+                       0, 0, stage.uses_direct && desc.IsDirectEligible() ? 2u : 3u};
             }
             b.bindless_rows.push_back(row);
         }
@@ -2089,7 +2091,8 @@ void NativeRenderer::PushBindless(const Pipeline& pipeline, vk::PipelineBindPoin
     auto* const memory = r.buffer_cache.GetDirectMemory();
     const u64 l1 = memory ? memory->L1Address() : 0;
 
-    // Each stage set's table: row 0 {L1, zero page}, row 1 {sink}, a row a buffer, then a slot
+    // Each stage set's table: row 0 {L1, zero page}, row 1 {sink}, a row a buffer ({address,
+    // size, 2}, a guest {address, size, 1} or a heap {slot, start, size, 3}), then a slot
     // word a picture binding and a sampler, in the order the stage's writes were made.
     static thread_local std::array<std::vector<u32>, Backend::MaxDescriptorSets> tables;
     static thread_local std::vector<u64> handles;
@@ -2160,6 +2163,30 @@ void NativeRenderer::PushBindless(const Pipeline& pipeline, vk::PipelineBindPoin
                     table[entry + 1] = u32(address >> 32);
                     table[entry + 2] = u32(size);
                     table[entry + 3] = 2;
+                } else if (row[3] == 3 && info.buffer) {
+                    // The heap's slot for the whole buffer; the draw's start and size here.
+                    const u64 adjust = row[0];
+                    const u64 start = info.offset + adjust;
+                    u64 range = info.range;
+                    if (range == VK_WHOLE_SIZE) {
+                        const u64 whole = Native::BufferSizes::Find(u64(VkBuffer(info.buffer)));
+                        range = whole > info.offset ? whole - info.offset : 0;
+                    }
+                    if (start > 0xFFFFFFFFull) {
+                        static std::atomic<u32> logged{};
+                        if (logged.fetch_add(1) < 4) {
+                            LOG_ERROR(Render_Vulkan, "FEAT-SGT-082: a bound buffer starts past 4 GB");
+                        }
+                        b.failed = true;
+                        return;
+                    }
+                    const u64 size = range > adjust ? std::min<u64>(range - adjust, 0xFFFFFFFFull) : 0;
+                    handles.push_back(u64(VkBuffer(info.buffer)));
+                    kinds.push_back(u8(BindlessHeap::Buffer));
+                    where.emplace_back(set, entry);
+                    table[entry + 1] = u32(start);
+                    table[entry + 2] = u32(size);
+                    table[entry + 3] = 3;
                 }
             }
             continue;

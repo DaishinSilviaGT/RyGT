@@ -417,6 +417,16 @@ public:
     Id LoadSampler(u32 sampler);
     Id BindlessTableAddress();
     Id BindlessHeapVariable(Id image_type, bool storage);
+    /// The heap's storage-buffer array (binding 3) seen as alias's element type; NonWritable
+    /// unless written, Coherent if written and coherent. Second: the element pointer type.
+    std::pair<Id, Id> BindlessBufferVariable(PointerType alias, bool written, bool coherent);
+    std::vector<std::tuple<u32, u32, Id, Id>> heap_buffers; ///< (alias, flags, variable, pointer)
+    /// A buffer this shader may also read as a guest address goes through the pointer path;
+    /// any other through the heap's buffer descriptors (row {slot, start, size, 3}).
+    bool BindlessBufferIsDescriptor(u32 handle) const {
+        return !(info.uses_direct && handle < info.buffers.size() &&
+                 info.buffers[handle].IsDirectEligible());
+    }
     std::vector<std::tuple<u32, bool, Id>> heap_variables; ///< (image type, storage, variable)
     Id heap_samplers{};
     Id bindless_table_address{}; ///< main's, once DefineBufferProperties ran

@@ -1292,6 +1292,8 @@ bool Instance::CreateDevice() {
                 // FEAT-SGT-082: the bindless heap's arrays are indexed by a value read from memory.
                 .shaderSampledImageArrayDynamicIndexing =
                     Common::BindlessOn() && features.shaderSampledImageArrayDynamicIndexing,
+                .shaderStorageBufferArrayDynamicIndexing =
+                    Common::BindlessOn() && features.shaderStorageBufferArrayDynamicIndexing,
                 .shaderStorageImageArrayDynamicIndexing =
                     Common::BindlessOn() && features.shaderStorageImageArrayDynamicIndexing,
                 .shaderClipDistance = features.shaderClipDistance,
@@ -1322,6 +1324,8 @@ bool Instance::CreateDevice() {
                 Common::BindlessOn() && vk12_features.descriptorBindingSampledImageUpdateAfterBind,
             .descriptorBindingStorageImageUpdateAfterBind =
                 Common::BindlessOn() && vk12_features.descriptorBindingStorageImageUpdateAfterBind,
+            .descriptorBindingStorageBufferUpdateAfterBind =
+                Common::BindlessOn() && vk12_features.descriptorBindingStorageBufferUpdateAfterBind,
             .descriptorBindingUpdateUnusedWhilePending =
                 Common::BindlessOn() && vk12_features.descriptorBindingUpdateUnusedWhilePending,
             .descriptorBindingPartiallyBound =

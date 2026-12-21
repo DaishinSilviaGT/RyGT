@@ -525,6 +525,12 @@ void SetupCapabilities(const Info& info, const Profile& profile, const RuntimeIn
         ctx.AddCapability(spv::Capability::StorageImageArrayDynamicIndexing);
         ctx.AddExtension("SPV_EXT_descriptor_indexing");
     }
+    if (profile.bindless && !info.buffers.empty()) {
+        // FEAT-SGT-082: the heap's buffer array (binding 3), indexed by slots from the table.
+        ctx.AddCapability(spv::Capability::RuntimeDescriptorArray);
+        ctx.AddCapability(spv::Capability::StorageBufferArrayDynamicIndexing);
+        ctx.AddExtension("SPV_EXT_descriptor_indexing");
+    }
     if (info.uses_dma || info.uses_direct || profile.bindless ||
         (stage == SwStage::TessellationControl && runtime_info.sw.tcs.lds_emulation != 0) ||
         ((stage == SwStage::TessellationEval || stage == SwStage::TessellationControl) &&

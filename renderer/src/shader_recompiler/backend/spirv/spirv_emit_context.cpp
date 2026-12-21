@@ -1796,6 +1796,24 @@ EmitContext::BufferElement EmitContext::BufferPointer(u32 handle, PointerType al
     const u32 bytes = 1u << shift;
     const u32 entry = TableEntry(handle);
     const Id byte = shift == 0 ? index : OpShiftLeftLogical(U32[1], index, ConstU32(shift));
+    if (BindlessBufferIsDescriptor(handle)) {
+        // The heap's descriptor for the whole buffer, indexed from the draw's start. Outside
+        // the draw's range the index is past any buffer: robustness2 reads zeros, drops writes.
+        const Id slot = DirectTableWord(entry);
+        const Id start = DirectTableWord(entry + 1);
+        const Id size = DirectTableWord(entry + 2);
+        const Id end = OpIAdd(U32[1], byte, ConstU32(bytes));
+        const Id in_bounds = OpLogicalAnd(U1[1], OpULessThanEqual(U1[1], end, size),
+                                          OpUGreaterThanEqual(U1[1], end, byte));
+        const Id at_byte = OpIAdd(U32[1], start, byte);
+        const Id element =
+            shift == 0 ? at_byte : OpShiftRightLogical(U32[1], at_byte, ConstU32(shift));
+        const Id at = OpSelect(U32[1], in_bounds, element, ConstU32(0xFFFFFFFFu));
+        const bool written = write || (handle < info.buffers.size() && info.buffers[handle].is_written);
+        const auto [variable, pointer_type] =
+            BindlessBufferVariable(alias, written, buffer.coherent);
+        return {OpAccessChain(pointer_type, variable, slot, u32_zero_value, at), 0, false};
+    }
     const Id base = DirectTableAddress(entry);
     const Id size = DirectTableWord(entry + 2);
     const Id end = OpIAdd(U32[1], byte, ConstU32(bytes));
@@ -1848,6 +1866,63 @@ void EmitContext::BufferStore(const BufferElement& element, Id value) {
     } else {
         OpStore(element.pointer, value, spv::MemoryAccessMask::Aligned, element.align);
     }
+}
+
+std::pair<Id, Id> EmitContext::BindlessBufferVariable(PointerType alias, bool written,
+                                                      bool coherent) {
+    const u32 flags = (written ? 1u : 0u) | (written && coherent ? 2u : 0u);
+    for (const auto& [kind, have, variable, pointer] : heap_buffers) {
+        if (kind == u32(alias) && have == flags) {
+            return {variable, pointer};
+        }
+    }
+    u32 shift{};
+    Id data_type{};
+    switch (alias) {
+    case PointerType::U8:
+        shift = 0, data_type = U8;
+        break;
+    case PointerType::U16:
+        shift = 1, data_type = U16;
+        break;
+    case PointerType::U32:
+        shift = 2, data_type = U32[1];
+        break;
+    case PointerType::F32:
+        shift = 2, data_type = F32[1];
+        break;
+    case PointerType::U64:
+        shift = 3, data_type = U64;
+        break;
+    default:
+        UNREACHABLE_MSG("FEAT-SGT-082: buffer alias {}", u32(alias));
+    }
+    // As DefineBuffer: a block of one runtime array (decorated once per type).
+    const Id record_array_type{TypeRuntimeArray(data_type)};
+    const Id struct_type{TypeStruct(record_array_type)};
+    if (std::ranges::find(buf_type_ids, record_array_type.value, &Id::value) ==
+        buf_type_ids.end()) {
+        Decorate(record_array_type, spv::Decoration::ArrayStride, 1 << shift);
+        Decorate(struct_type, spv::Decoration::Block);
+        MemberName(struct_type, 0, "data");
+        MemberDecorate(struct_type, 0, spv::Decoration::Offset, 0U);
+        buf_type_ids.push_back(record_array_type);
+    }
+    constexpr auto storage_class = spv::StorageClass::StorageBuffer;
+    const Id variable = AddGlobalVariable(
+        TypePointer(storage_class, TypeRuntimeArray(struct_type)), storage_class);
+    Decorate(variable, spv::Decoration::Binding, 3U);
+    Decorate(variable, spv::Decoration::DescriptorSet, 0U);
+    if (!written) {
+        Decorate(variable, spv::Decoration::NonWritable);
+    } else if (coherent) {
+        Decorate(variable, spv::Decoration::Coherent);
+    }
+    Name(variable, fmt::format("heap_buffers{}", heap_buffers.size()));
+    interfaces.push_back(variable);
+    const Id pointer = TypePointer(storage_class, data_type);
+    heap_buffers.emplace_back(u32(alias), flags, variable, pointer);
+    return {variable, pointer};
 }
 
 Id EmitContext::BindlessHeapVariable(Id image_type, bool storage) {

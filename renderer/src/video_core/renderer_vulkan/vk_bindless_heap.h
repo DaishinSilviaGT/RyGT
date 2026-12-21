@@ -27,7 +27,11 @@ public:
     static constexpr u32 SampledSlots = 65536;
     static constexpr u32 StorageSlots = 16384;
     static constexpr u32 SamplerSlots = 8192;
-    enum Kind : u32 { Sampled = 0, Storage = 1, Sampler = 2 };
+    static constexpr u32 BufferSlots = 32768;
+    static constexpr u32 Kinds = 4;
+    /// Binding 3: storage buffers, a whole VkBuffer a slot (the draw's offset and size are in
+    /// its stage table), read through the descriptor path with robustness2 bounds.
+    enum Kind : u32 { Sampled = 0, Storage = 1, Sampler = 2, Buffer = 3 };
 
     /// The device's heap, made at the first call (null when bindless mode is off).
     static BindlessHeap* Get(vk::Device device);
@@ -56,7 +60,7 @@ public:
         return set && graphics_layout && compute_layout;
     }
 
-    /// The slots of a draw's views and samplers (a null handle: slot 0), any recorder thread.
+    /// The slots of a draw's views, samplers and buffers (a null handle: slot 0), any recorder thread.
     /// Handles destroyed since the last call (Native::DeadHandles) are dropped first. A thread's
     /// own cache answers without the lock while nothing was dropped. True when handles died.
     bool Slots(std::span<const u64> handles, std::span<const u8> kinds, std::span<u32> slots,
@@ -64,7 +68,7 @@ public:
 
     struct Stats {
         u64 written = 0, dropped = 0, full = 0;
-        u32 used[3]{};
+        u32 used[Kinds]{};
     };
     Stats TakeStats();
 
@@ -85,10 +89,10 @@ private:
     std::mutex mutex;
     /// (handle << 2 | kind) -> slot
     std::unordered_map<u64, u32> slots;
-    std::array<u32, 3> next{1, 1, 1};
-    std::array<std::vector<u32>, 3> free;
+    std::array<u32, Kinds> next{1, 1, 1, 1};
+    std::array<std::vector<u32>, Kinds> free;
     /// Slots of destroyed handles, free once the GPU ran the list open when they were dropped.
-    std::array<std::deque<std::pair<u64, u32>>, 3> retiring;
+    std::array<std::deque<std::pair<u64, u32>>, Kinds> retiring;
     Stats stats{};
 };
 
