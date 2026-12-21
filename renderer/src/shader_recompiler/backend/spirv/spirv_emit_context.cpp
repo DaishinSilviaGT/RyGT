@@ -1823,7 +1823,8 @@ EmitContext::BufferElement EmitContext::BufferPointer(u32 handle, PointerType al
                                         OpSelect(U64, walk, address, u64_zero_value));
         device = OpSelect(U64, walk, guest, device);
     }
-    return {OpConvertUToPtr(physical, device), std::min(bytes, 4u), buffer.coherent};
+    // Aligned must cover the type (VUID-StandaloneSpirv-PhysicalStorageBuffer64-06314): a U64 is 8.
+    return {OpConvertUToPtr(physical, device), bytes, buffer.coherent};
 }
 
 Id EmitContext::BufferLoad(const BufferElement& element, Id type) {
