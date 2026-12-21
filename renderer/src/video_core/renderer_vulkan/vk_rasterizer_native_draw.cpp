@@ -1093,6 +1093,7 @@ void NativeRenderer::RecordDraw(bool is_indexed, u32 index_offset, const Indirec
             n.binding_prepared = nullptr; // FEAT-SGT-022
             n.binding_retained = nullptr; // FEAT-SGT-083
             n.binding_retained_verify = false;
+            n.binding_retained_m3 = false;
             if (p) {
                 n.FreePrepared(p);
             }
@@ -1841,6 +1842,7 @@ void NativeRenderer::RecordDraw(bool is_indexed, u32 index_offset, const Indirec
     PreparedDraw* retained_draw = nullptr;
     bool retained_made = false;
     bool retained_moved = false; // its buffers done again this draw
+    bool retained_m3_hit = false; // M3: bound through a retained draw made before
     const bool retained_timed = RetainedDrawsOn();
     const auto retained_bind_start =
         retained_timed ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
@@ -1851,7 +1853,13 @@ void NativeRenderer::RecordDraw(bool is_indexed, u32 index_offset, const Indirec
     // FEAT-SGT-189 clamps (bound with the clamp in BindStagesStable), nor with the hull
     // shader's LDS emulation (FIX-229).
     const Shader::Info* const retained_fs = pipeline->GetStages()[u32(Shader::SwStage::Fragment)];
-    if (retained_tag && !prepared && !widen_flat && !temporal.display_draw_now &&
+    // M2 (SHADGT_RETAINED_M2=1, off): PreparedDraw's commit as the hit; it cost more than the
+    // bind it replaced (5.1 against 3.3 us a draw). M3 below is the retained draw.
+    static const bool retained_m2 = [] {
+        const char* env = std::getenv("SHADGT_RETAINED_M2");
+        return env && env[0] == '1';
+    }();
+    if (retained_m2 && retained_tag && !prepared && !widen_flat && !temporal.display_draw_now &&
         !(targets.colors[0] && IsDisplayAddress(targets.colors[0]->info.guest_address)) &&
         !(retained_fs && retained_fs->pgm_hash == 0xdf75f23b) && pipeline->LdsEmulation() == 0) {
         SweepRetained();
@@ -2065,11 +2073,98 @@ void NativeRenderer::RecordDraw(bool is_indexed, u32 index_offset, const Indirec
                          layout.scene.height};
             }
         }
+        // FEAT-SGT-083 (M3): a draw seen again binds through its retained draw's own memos.
+        auto& ctx = Ctx();
+        if (retained_tag && !retained_m2) {
+            if (frame - ctx.retained_slots_swept >= 60) {
+                ctx.retained_slots_swept = frame;
+                for (auto it = ctx.retained_slots.begin(); it != ctx.retained_slots.end();) {
+                    if (frame - it->second->frame > 120) {
+                        ++retained.counts[41];
+                        it = ctx.retained_slots.erase(it);
+                    } else {
+                        ++it;
+                    }
+                }
+            }
+            auto& slots = ctx.retained_slots[retained_key];
+            if (slots) {
+                retained_m3_hit = true;
+                ++retained.counts[35];
+            } else {
+                slots = std::make_unique<RetainedSlots>();
+                ++retained.counts[36];
+            }
+            slots->frame = frame;
+            ctx.active_slots = slots.get();
+        }
         BindStagesStable(pipeline->GetStages(), regs, false, b);
+        ctx.active_slots = nullptr;
+        if (retained_m3_hit && retained_verify) {
+            // The same binds through the shared memos: what the retained draw's must match.
+            static thread_local DrawBindings full;
+            full.Clear();
+            full.push = UserData(regs);
+            BindStagesStable(pipeline->GetStages(), regs, false, full);
+            ++retained.counts[42];
+            const auto same_set = [](std::vector<const Native::ImageEntry*> x,
+                                     std::vector<const Native::ImageEntry*> y) {
+                std::ranges::sort(x);
+                std::ranges::sort(y);
+                return x == y;
+            };
+            bool same = full.failed == b.failed && full.images.size() == b.images.size() &&
+                        full.bindless_rows.size() == b.bindless_rows.size() &&
+                        same_set(full.sampled, b.sampled) && same_set(full.stored, b.stored);
+            for (size_t i = 0; same && i < b.images.size(); ++i) {
+                same = full.images[i].imageView == b.images[i].imageView &&
+                       full.images[i].sampler == b.images[i].sampler &&
+                       full.images[i].imageLayout == b.images[i].imageLayout;
+            }
+            for (size_t i = 0; same && i < b.bindless_rows.size(); ++i) {
+                // In place rows hold the range; bound ones are compared below.
+                same = full.bindless_rows[i][3] == b.bindless_rows[i][3] &&
+                       (b.bindless_rows[i][3] != 1 || full.bindless_rows[i] == b.bindless_rows[i]);
+            }
+            // Bound buffers: a view or region must be the same one at the same place (uploads
+            // and copies are made again by each bind, so another place there is expected:
+            // counted apart, logged with both sides).
+            if (same && full.buffers.size() == b.buffers.size()) {
+                for (size_t i = 0; i < b.buffers.size(); ++i) {
+                    const auto& x = full.buffers[i];
+                    const auto& y = b.buffers[i];
+                    if (x.buffer != y.buffer || x.offset != y.offset || x.range != y.range) {
+                        ++retained.counts[46];
+                        static std::atomic<u32> logged{};
+                        if (logged.fetch_add(1) < 12) {
+                            LOG_WARNING(Render_Vulkan, "FEAT-SGT-083 (M3): retained draw {:#x} buffer {} "
+                                        "bound at {:#x}+{:#x}/{:#x}, the shared memos' bind at "
+                                        "{:#x}+{:#x}/{:#x}", retained_key, i, u64(VkBuffer(y.buffer)),
+                                        y.offset, y.range, u64(VkBuffer(x.buffer)), x.offset, x.range);
+                        }
+                        break;
+                    }
+                }
+            }
+            same = same && full.push.buf_offsets == b.push.buf_offsets;
+            if (!same) {
+                ++retained.counts[43];
+                static std::atomic<u32> logged{};
+                if (logged.fetch_add(1) < 16) {
+                    LOG_WARNING(Render_Vulkan, "FEAT-SGT-083 (M3): retained draw {:#x} binds other than "
+                                "the shared memos: images {} / {}, rows {} / {}, sampled {} / {}",
+                                retained_key, b.images.size(), full.images.size(),
+                                b.bindless_rows.size(), full.bindless_rows.size(), b.sampled.size(),
+                                full.sampled.size());
+                }
+            }
+        }
         clamp = {};
     }
-    if (retained_timed) { // FEAT-SGT-083: what a retained hit costs against a full bind
-        const u32 slot = from_prepared && retained_draw ? 0 : 1;
+    if (retained_tag && !retained_m2) SweepRetained(); // the report
+    binding_retained_m3 = retained_m3_hit; // (PushBindless's timer)
+    if (retained_timed && !retained_verify) { // FEAT-SGT-083: what a retained hit costs against a full bind
+        const u32 slot = retained_m3_hit || (from_prepared && retained_draw) ? 0 : 1;
         retained.bind_ns[slot] += u64(std::chrono::duration_cast<std::chrono::nanoseconds>(
                                           std::chrono::steady_clock::now() - retained_bind_start)
                                           .count());

@@ -267,6 +267,8 @@ void NativeRenderer::BindBuffers(const Shader::Info& stage, const AmdGpu::Regs& 
             }();
             BufferBindMemo* memo_set = nullptr;
             BufferBindMemo* memo_found = nullptr; // the entry holding this key
+            bool memo_one_way = false; // FEAT-SGT-083 (M3): memo_set is a retained draw's slot
+            BufferBindMemo* shared_buffer_set = nullptr; // and the shared set its answer also goes to
             bool memo_hit = false, memo_bound = false;
             bool memo_in_view = false, memo_mirror_try = false;
             u32 memo_adjust = 0;
@@ -288,12 +290,56 @@ void NativeRenderer::BindBuffers(const Shader::Info& stage, const AmdGpu::Regs& 
                 if (!bind_memos) {
                     bind_memos = std::make_unique<BufferBindMemo[]>(BindMemoSets * 2);
                 }
-                const u64 mixed = (base ^ (memo_key << 20)) * 0x9E3779B97F4A7C15ull;
-                memo_set = &bind_memos[(mixed >> 56) * 2];
-                if (memo_set[0].base == base && memo_set[0].key == memo_key) {
-                    memo_found = &memo_set[0];
-                } else if (memo_set[1].base == base && memo_set[1].key == memo_key) {
-                    memo_found = &memo_set[1];
+                const auto shared_set = [&] {
+                    const u64 mixed = (base ^ (memo_key << 20)) * 0x9E3779B97F4A7C15ull;
+                    return &bind_memos[(mixed >> 56) * 2];
+                };
+                if (RetainedSlots* const slots = Ctx().active_slots) {
+                    // FEAT-SGT-083 (M3): the retained draw's own memo for this slot (one way);
+                    // when it holds another buffer, the shared memo's answer is taken into it.
+                    const u32 at = Ctx().buffer_cursor++;
+                    shared_buffer_set = shared_set();
+                    if (at < slots->buffers.size()) {
+                        memo_set = &slots->buffers[at];
+                        memo_one_way = true;
+                        const bool same = memo_set->base == base && memo_set->key == memo_key;
+                        if (same && memo_set->epoch == memo_epoch && memo_set->cut == memo_cut) {
+                            ++retained.counts[39]; // answered by the record as it is
+                        } else {
+                            // The shared memo's answer when it is this buffer's (or this slot
+                            // held another): taken into the record, then checked as there.
+                            const BufferBindMemo* shared =
+                                shared_buffer_set[0].base == base && shared_buffer_set[0].key == memo_key
+                                    ? &shared_buffer_set[0]
+                                : shared_buffer_set[1].base == base && shared_buffer_set[1].key == memo_key
+                                    ? &shared_buffer_set[1]
+                                    : nullptr;
+                            if (shared) {
+                                *memo_set = *shared;
+                            } else if (!same) {
+                                *memo_set = {};
+                            }
+                            ++retained.counts[40];
+                        }
+                        if (memo_set->base == base && memo_set->key == memo_key) {
+                            memo_found = memo_set;
+                        }
+                    } else {
+                        memo_set = shared_buffer_set;
+                        shared_buffer_set = nullptr;
+                        if (memo_set[0].base == base && memo_set[0].key == memo_key) {
+                            memo_found = &memo_set[0];
+                        } else if (memo_set[1].base == base && memo_set[1].key == memo_key) {
+                            memo_found = &memo_set[1];
+                        }
+                    }
+                } else {
+                    memo_set = shared_set();
+                    if (memo_set[0].base == base && memo_set[0].key == memo_key) {
+                        memo_found = &memo_set[0];
+                    } else if (memo_set[1].base == base && memo_set[1].key == memo_key) {
+                        memo_found = &memo_set[1];
+                    }
                 }
                 // PERF-SGT-462: not what may be copied when recorded (its size as bound, after
                 // the cuts: the V#'s own is often far larger). A copy is never remembered.
@@ -673,6 +719,7 @@ void NativeRenderer::BindBuffers(const Shader::Info& stage, const AmdGpu::Regs& 
                 }
             }
             if (memo_set) {
+                if (memo_one_way && !memo_hit) ++retained.counts[45]; // FEAT-SGT-083: the full path ran
                 if (memo_hit && !(memo_in_view && memo_found->info.buffer == info.buffer &&
                                   memo_found->info.offset == info.offset &&
                                   memo_found->info.range == info.range &&
@@ -691,6 +738,9 @@ void NativeRenderer::BindBuffers(const Shader::Info& stage, const AmdGpu::Regs& 
                 }
                 if (memo_in_view && memo_epoch == binding_epoch() && memo_cut == PerFrameEnd()) {
                     BufferBindMemo* into = memo_found;
+                    if (!into && memo_one_way) {
+                        into = memo_set;
+                    }
                     if (!into) {
                         // An empty way, else the one not used for longer, else either.
                         const u32 f0 = memo_set[0].frame_try & 0x7fffffffu;
@@ -700,6 +750,17 @@ void NativeRenderer::BindBuffers(const Shader::Info& stage, const AmdGpu::Regs& 
                     }
                     *into = {base, memo_key, memo_epoch, memo_cut, info, memo_adjust,
                              memo_frame | (memo_mirror_try ? 0x80000000u : 0u)};
+                    if (memo_one_way && shared_buffer_set) {
+                        // FEAT-SGT-083 (M3): the other draws' answer too (a way as below).
+                        const u32 f0 = shared_buffer_set[0].frame_try & 0x7fffffffu;
+                        const u32 f1 = shared_buffer_set[1].frame_try & 0x7fffffffu;
+                        BufferBindMemo* const way =
+                            shared_buffer_set[0].base == base && shared_buffer_set[0].key == memo_key ? &shared_buffer_set[0]
+                            : shared_buffer_set[1].base == base && shared_buffer_set[1].key == memo_key ? &shared_buffer_set[1]
+                            : &shared_buffer_set[shared_buffer_set[0].base == 0 ? 0 : shared_buffer_set[1].base == 0 ? 1
+                                                 : f0 != f1 ? (f0 < f1 ? 0 : 1) : (base >> 6) & 1];
+                        *way = *into;
+                    }
                 } else if (memo_found) {
                     *memo_found = {}; // bound another way now
                 }
@@ -747,7 +808,8 @@ static bool QuietTextureBinds() {
 
 void NativeRenderer::BindTextures(const Shader::Info& stage, const AmdGpu::Regs& regs,
                                   Shader::Backend::Bindings& binding, DrawBindings& b) {
-    if (NextMemoEnabled() && stage.images.size() > 1 && !r.FrameDumpCollecting()) {
+    RetainedSlots* const retained_slots = Ctx().active_slots; // FEAT-SGT-083 (M3)
+    if (!retained_slots && NextMemoEnabled() && stage.images.size() > 1 && !r.FrameDumpCollecting()) {
         // PERF-GT7-014 (C): the stage's texture memo slots are fetched into the cache first;
         // each slot's first touch was the costliest line of BindTextures (a 1.4 MB table).
         for (const auto& image_desc : stage.images) {
@@ -980,6 +1042,7 @@ void NativeRenderer::BindTextures(const Shader::Info& stage, const AmdGpu::Regs&
         // OPT-002: the picture and views this T# resolved to last time.
         NATIVE_DIAGNOSTIC(++stats.texture_lookups);
         TextureMemo* memo = nullptr;
+        TextureMemo* shared_texture_memo = nullptr; // FEAT-SGT-083 (M3): when memo is a record's
         std::array<u64, 4> raw_sharp{};
         static_assert(sizeof(tsharp) == sizeof(raw_sharp));
         std::memcpy(raw_sharp.data(), &tsharp, sizeof(raw_sharp));
@@ -989,7 +1052,34 @@ void NativeRenderer::BindTextures(const Shader::Info& stage, const AmdGpu::Regs&
                                ((image_desc.constant_mip_index & 0xff) << 6) |
                                (num_bindings << 16) | (u32(cube_sampling) << 31);
         if (num_bindings <= 4 && stage.pgm_hash != 0xaa3822a3 && !r.FrameDumpCollecting()) {
-            memo = &Ctx().texture_memos[TextureMemoSlot(raw_sharp, memo_flags)];
+            if (retained_slots) {
+                // FEAT-SGT-083 (M3): the retained draw's own memo for this slot; when it holds
+                // another T#, the shared memo's answer is taken into it (then checked as there).
+                // (Sized for the whole draw in BindStages: no slot moves while bound.)
+                const u32 at = Ctx().texture_cursor++;
+                if (at < retained_slots->textures.size()) {
+                    memo = &retained_slots->textures[at];
+                    shared_texture_memo = &Ctx().texture_memos[TextureMemoSlot(raw_sharp, memo_flags)];
+                    const u64 now = registry->Generation() + unmap_generation;
+                    const bool same = memo->entry && memo->flags == memo_flags && memo->sharp == raw_sharp;
+                    if (same && memo->generation == now) {
+                        ++retained.counts[37]; // answered by the record as it is
+                    } else {
+                        // The shared memo's answer when it is this T#'s and current (or this
+                        // slot held another T#): taken into the record, then checked as there.
+                        const TextureMemo& shared = *shared_texture_memo;
+                        if (!same || (shared.entry && shared.flags == memo_flags &&
+                                      shared.sharp == raw_sharp && shared.generation == now)) {
+                            *memo = shared;
+                        }
+                        ++retained.counts[38];
+                    }
+                } else {
+                    memo = &Ctx().texture_memos[TextureMemoSlot(raw_sharp, memo_flags)];
+                }
+            } else {
+                memo = &Ctx().texture_memos[TextureMemoSlot(raw_sharp, memo_flags)];
+            }
             // Revalidate the complete lookup/returned-image range before ever
             // dereferencing the old entry. Unmaps always invalidate it.
             if (memo->entry && memo->flags == memo_flags && memo->sharp == raw_sharp &&
@@ -1343,6 +1433,10 @@ void NativeRenderer::BindTextures(const Shader::Info& stage, const AmdGpu::Regs&
             memo->range_end =
                 std::max(desc.info.guest_address + std::max<u64>(desc.info.guest_size, 1),
                          entry->info.guest_address + std::max<u64>(entry->info.guest_size, 1));
+            if (shared_texture_memo) {
+                *shared_texture_memo = *memo; // FEAT-SGT-083 (M3): the other draws' answer too
+                ++retained.counts[44];
+            }
         }
         (storage ? b.stored : b.sampled).push_back(entry);
         if (!storage && one_off_observer) one_off_observer->Sampled(entry->info.guest_address);
@@ -2135,7 +2229,8 @@ void NativeRenderer::PushBindless(const Pipeline& pipeline, vk::PipelineBindPoin
                                   std::chrono::steady_clock::now() - start).count());
             }
         }
-    } push_timer{RetainedDrawsOn() && !pipeline.IsCompute() ? &retained.push_ns[kept ? 0 : 1] : nullptr,
+    } push_timer{RetainedDrawsOn() && !pipeline.IsCompute() && !binding_retained_verify
+                     ? &retained.push_ns[kept || binding_retained_m3 ? 0 : 1] : nullptr,
                  std::chrono::steady_clock::now()};
     bool check_kept = false;
     if (kept && PushKeptTables(*kept, b, inputs_of())) {

@@ -2040,7 +2040,12 @@ private:
         /// only, 31 kept tables that differed from tables built again (verify), 32 buffers
         /// moved and done again, 33 doing them again refused, 34 sharps other than buffer
         /// addresses changed.
-        std::array<u64, 35> counts{};
+        /// M3: 35 draws bound from a retained draw, 36 retained draws made, 37/38 texture
+        /// slots answered by the record as it was / checked again or taken from the shared
+        /// memo, 39/40 the same for buffer slots, 41 dropped unused, 42 verified, 43 verify
+        /// differed, 44 texture slots looked up in full, 45 buffer slots bound the full way,
+        /// 46 verify: a buffer bound elsewhere.
+        std::array<u64, 47> counts{};
         /// Recorder time (ns) and draws: 0 retained hits, 1 draws binding in full; the commit
         /// or bind, and PushBindless.
         std::array<u64, 2> bind_ns{}, push_ns{}, timed{};
@@ -2086,6 +2091,7 @@ private:
     /// FEAT-SGT-083: the retained draw whose bindings the draw being recorded binds.
     PreparedDraw* binding_retained = nullptr;
     bool binding_retained_verify = false; ///< its kept tables are built again and compared
+    bool binding_retained_m3 = false;     ///< M3: the draw being bound has a retained draw
     /// In PushBindless: the retained draw's kept tables put in the push block when they still
     /// hold (false: built again, then StoreKeptTables).
     bool PushKeptTables(PreparedDraw& kept, DrawBindings& b, const std::array<u64, 3>& inputs);
@@ -2221,6 +2227,15 @@ private:
         u32 frame_try = 0; // frame's low 31 bits; top bit: the full path tried a mirror
     };
     static constexpr u32 BindMemoSets = 256; // two ways each, 32 KB
+    /// FEAT-SGT-083 (M3): a retained draw: its own copy of the buffer and texture memos its
+    /// binds used, in bind order, so a draw seen again reads one record instead of hashing each
+    /// slot into the shared tables (the texture table is 1.4 MB). Each slot keeps every check
+    /// the shared memo makes; a slot that doesn't match takes the shared memo's answer.
+    struct RetainedSlots {
+        std::vector<TextureMemo> textures;
+        std::vector<BufferBindMemo> buffers;
+        u64 frame = 0;
+    };
 
     /// FEAT-SGT-022 step 1: what a recorder thread keeps for itself. The two recorder threads of
     /// the dual recorder each get one; until then there is one, so Ctx() is a plain member read.
@@ -2245,6 +2260,12 @@ private:
         std::array<u64, BindingSlots> binding_jobs{}; ///< each slot's last binder job
         u32 binding_next = 0;
         std::unique_ptr<BufferBindMemo[]> bind_memos;
+        /// FEAT-SGT-083 (M3): this recorder's retained draws by tag and pipeline, the one the
+        /// draw being bound uses (null: none) and where its binds are in it.
+        tsl::robin_map<u64, std::unique_ptr<RetainedSlots>> retained_slots;
+        u64 retained_slots_swept = 0;
+        RetainedSlots* active_slots = nullptr;
+        u32 texture_cursor = 0, buffer_cursor = 0;
         std::array<BufferMemo, 16384> buffer_memos{}; ///< OPT-006: 2048 thrashed
         /// PERF-SGT-120: the frame before's GuestBuffer results in call order, this frame's so
         /// far, the next one expected, and a range's hash -> its place in order_last (~0u: none).
