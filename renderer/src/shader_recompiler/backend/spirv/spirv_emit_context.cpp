@@ -272,13 +272,37 @@ void EmitContext::DefineBufferProperties() {
     }
     if (profile.bindless &&
         (!info.buffers.empty() || !info.images.empty() || !info.samplers.empty())) {
-        // FEAT-SGT-082: the table is fixed for the draw. Load its address, rows 0-1 and each
-        // buffer's row once in main's first block; code in main reuses them (functions defined
-        // before this point load their own).
+        // FEAT-SGT-082: the table is fixed for the draw. Load its address and the words this
+        // shader reads once in main's first block; code in main reuses them (functions defined
+        // before this point, and words left out here, load their own at the use).
+        // Left out: rows 0-1 unless a buffer takes the pointer path, a heap buffer's mode word,
+        // and a mip fallback image's level words (read at word + lod where used).
         bindless_table_address = BindlessTableAddress();
         direct_table_words.resize(SamplerWord(u32(info.samplers.size()))); // rows, slots
-        for (u32 word = 0; word < direct_table_words.size(); ++word) {
-            direct_table_words[word] = DirectTableWord(word);
+        const auto load = [&](u32 word) {
+            if (word < direct_table_words.size()) {
+                direct_table_words[word] = DirectTableWord(word);
+            }
+        };
+        bool any_pointer = false;
+        for (u32 h = 0; h < info.buffers.size(); ++h) {
+            const u32 entry = TableEntry(h);
+            const bool descriptor = BindlessBufferIsDescriptor(h);
+            any_pointer |= !descriptor;
+            for (u32 word = entry; word < entry + (descriptor ? 3u : 4u); ++word) {
+                load(word);
+            }
+        }
+        if (any_pointer) {
+            for (u32 word = 0; word < 6; ++word) {
+                load(word);
+            }
+        }
+        for (u32 i = 0; i < images.size(); ++i) {
+            load(ImageWord(i));
+        }
+        for (u32 j = 0; j < info.samplers.size(); ++j) {
+            load(SamplerWord(j));
         }
     }
     if (!profile.needs_buffer_offsets || profile.bindless) { // FEAT-SGT-082: exact addresses

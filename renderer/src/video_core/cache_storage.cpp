@@ -315,7 +315,7 @@ void DataBase::Open() {
                 }
                 // FEAT-SGT-082: bindless translations (table and heap, no stage sets).
                 if (Common::BindlessOn()) {
-                    parts += ", bindless heap buffers"; // M1b: buffers through heap descriptors
+                    parts += ", bindless heap buffers lazy"; // M1c: only used table words in the prologue
                 }
                 // PERF-GTS-473: direct buffer reads that share one branch per run of reads.
                 if (Shader::Backend::SPIRV::DirectLoadGroupsEnabled()) {
