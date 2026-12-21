@@ -345,7 +345,6 @@ void NativeRenderer::ApplyRewrite(Native::ImageEntry& entry) {
     if (entry.rewrite == Rewrite::None && !entry.stencil_clear_pending) {
         return;
     }
-    KeptTaint(TaintUpload); // FEAT-SGT-081
     // FIX-SGT-072 (review): after an attempt that failed for lack of memory in this frame, a
     // partial 3D fill waits for a later one (a failed allocation can take milliseconds).
     if (entry.volume_fill_failed_frame == frame && entry.rewrite == Rewrite::Clear &&

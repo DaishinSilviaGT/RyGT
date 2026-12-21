@@ -102,7 +102,6 @@ void NativeRenderer::AcquireList(Stream& s) {
             if (auto* list = device->AcquireDeferredCommandList(ring)) {
                 ApplyRingPriority(true);
                 s.list = list;
-                if (kept_active) KeptListAcquired(list, true); // FEAT-SGT-081: before Begin
                 list->Begin();
                 s.cmd = CmdBuf{ring, reinterpret_cast<const vk::CommandBuffer*>(list->NativeHandleSlot())};
                 return;
@@ -111,7 +110,6 @@ void NativeRenderer::AcquireList(Stream& s) {
     }
     ApplyRingPriority(false);
     s.list = device->AcquireCommandList(Native::Rhi::CommandListLevel::Secondary);
-    if (kept_active) KeptListAcquired(s.list, false); // FEAT-SGT-081
     s.list->Begin();
     s.cmd = CmdBuf{vk::CommandBuffer{Handle<VkCommandBuffer_T>(s.list->NativeHandle())}};
 }
@@ -570,7 +568,6 @@ bool NativeRenderer::CaptureLdsReader(LdsReader& reader, const DrawBindings& b) 
 
 void NativeRenderer::BindGraphics(Stream& s, const GraphicsPipeline& pipeline,
                                   const std::shared_ptr<const void>& owner) {
-    if (kept_active) KeptNoteOwner(owner); // FEAT-SGT-081
     const CmdBuf cmdbuf{s.cmd};
     if (pipeline.UsesShaderObjects()) {
         ASSERT_MSG(owner && owner.get() == &pipeline, "Shader object pipeline must outlive deferred recording");

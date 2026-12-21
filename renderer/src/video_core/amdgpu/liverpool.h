@@ -40,7 +40,6 @@
 
 namespace Vulkan {
 class Rasterizer;
-struct KeptUnit; // FEAT-SGT-081
 }
 
 namespace Libraries::VideoOut {
@@ -551,9 +550,6 @@ private:
     // FEAT-SGT-080 (SHADGT_SEEN_SELECT=1): the seen-draw selection is on; a register its state hash
     // reads was written since the last draw; the decoded draw's identity tag.
     bool seen_select{};
-    bool kept_units{}; ///< FEAT-SGT-081
-    void KeptCut();
-    void PushKeptEnd(Vulkan::KeptUnit* unit);
     bool seen_regs_written{true};
     u64 decode_draw_tag{};
     bool read_ahead_stopped_early{};

@@ -214,20 +214,9 @@ static void NoteBoundBytes(VAddr address, u64 size, bool write, int kind, u64 fr
     since = now;
 }
 
-// FEAT-SGT-081 fed: a kept unit notes the mirrors and regions its draws read.
 std::optional<std::pair<vk::Buffer, u64>> NativeRenderer::GuestBuffer(VAddr address, u64 size,
                                                                       bool write, bool mirror,
                                                                       bool copy_small) {
-    auto found = GuestBufferInner(address, size, write, mirror, copy_small);
-    if (found && kept_active && Ctx().last_bound != Bound::InPlace) [[unlikely]] {
-        KeptNoteRange(address, size, Ctx().last_bound == Bound::Mirror);
-    }
-    return found;
-}
-
-std::optional<std::pair<vk::Buffer, u64>> NativeRenderer::GuestBufferInner(VAddr address, u64 size,
-                                                                           bool write, bool mirror,
-                                                                           bool copy_small) {
     if (size == 0) {
         return std::nullopt;
     }
@@ -643,7 +632,6 @@ std::optional<std::pair<vk::Buffer, u64>> NativeRenderer::GuestBufferLookup(VAdd
 }
 
 std::optional<std::pair<vk::Buffer, u64>> NativeRenderer::SnapshotRange(VAddr address, u64 size) {
-    KeptTaint(TaintSnapshot); // FEAT-SGT-081
     Native::OrderedTiming::Scope ordered_timing{Native::OrderedTiming::SnapshotRange}; // DIAG-SGT-023
     // A snapshot of what the range holds now, in the list's upload memory (zeros where the CPU
     // can't read it: NAT-106).
@@ -982,7 +970,6 @@ std::optional<std::pair<vk::Buffer, u64>> NativeRenderer::SnapshotRange(VAddr ad
 }
 
 std::optional<std::pair<vk::Buffer, u64>> NativeRenderer::GatherOnGpu(VAddr address, u64 size) {
-    KeptTaint(TaintSnapshot); // FEAT-SGT-081
     Native::OrderedTiming::Scope ordered_timing{Native::OrderedTiming::GatherOnGpu}; // DIAG-SGT-023
     auto* direct = r.buffer_cache.GetDirectMemory();
     if (!direct || size > 256_MB || !direct->EnsureImported(address, size)) {

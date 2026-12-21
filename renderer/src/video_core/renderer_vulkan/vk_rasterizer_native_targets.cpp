@@ -446,7 +446,6 @@ bool NativeRenderer::ResolveTargets(const AmdGpu::Regs& regs, const GraphicsPipe
         const VAddr cmask = col_buf.CmaskAddress();
         bool is_clear = false;
         if (cmask != 0) {
-            if (kept_active) KeptNoteMeta(cmask, cleared_meta.contains(cmask)); // FEAT-SGT-081
             known_meta.insert(cmask);
             is_clear = cleared_meta.erase(cmask) != 0;
         }
@@ -482,7 +481,6 @@ bool NativeRenderer::ResolveTargets(const AmdGpu::Regs& regs, const GraphicsPipe
             bool fresh = false;
             htile_meta = desc.info.meta_info.htile_addr != 0; // OPT-013
             if (htile != 0) {
-                if (kept_active) KeptNoteMeta(htile, cleared_meta.contains(htile)); // FEAT-SGT-081
                 known_meta.insert(htile);
                 meta_clear = cleared_meta.erase(htile) != 0;
                 // FIX-156: a depth buffer with HTILE the GPU never drew into starts out cleared,

@@ -444,7 +444,7 @@ public:
         return ring ? reinterpret_cast<const u64*>(&cmd) : nullptr;
     }
     Vulkan::CmdBuf C() const { return ring ? Vulkan::CmdBuf{ring, &cmd} : Vulkan::CmdBuf{cmd}; }
-    void BeginHere(bool reuse = false);
+    void BeginHere();
 
     /// Whether the GPU is done with the list (its retire fence reached the value).
     bool Retired() const;
@@ -466,8 +466,6 @@ public:
     const VulkanPipeline* graphics = nullptr;
     const VulkanPipeline* compute = nullptr;
     vk::PipelineBindPoint last_bind = vk::PipelineBindPoint::eGraphics;
-    bool reusable = false; ///< FEAT-SGT-081: begun with SIMULTANEOUS_USE (set before Begin)
-    bool kept = false;     ///< FEAT-SGT-081: out of its pool's books until ReleaseKept
 };
 
 // Command lists are recorded by one thread at a time, so each thread has its own pool; lists the
@@ -546,9 +544,6 @@ public:
     std::unique_ptr<CommandList> WrapCommandBuffer(u64 native_cmdbuf) override;
     void ReleaseUnsubmitted(CommandList* list) override;
     void MarkExecuted(CommandList* list, FenceValue retire) override;
-    bool SetReusable(CommandList* list) override;
-    void Keep(CommandList* list) override;
-    void ReleaseKept(CommandList* list, FenceValue retire) override;
     Queue& GraphicsQueue() override {
         return queue;
     }
@@ -1971,15 +1966,10 @@ CommandList* VulkanDevice::AcquireDeferredCommandList(void* command_ring) {
     }
     for (size_t scanned = 0; !pool->used.empty() && scanned < 64; ++scanned) {
         VulkanCommandList* list = pool->used.front();
-        if (list->kept) {
-            pool->used.pop_front(); // FEAT-SGT-081: ReleaseKept puts it back
-            continue;
-        }
         if (!list->Retired()) {
             break;
         }
         pool->used.pop_front();
-        list->reusable = false;
         if (list->descriptor_pool) {
             std::ignore = device.resetDescriptorPool(list->descriptor_pool);
         }
@@ -2024,27 +2014,6 @@ void VulkanDevice::ReleaseUnsubmitted(CommandList* list) {
     vk_list->timing = nullptr;
 #endif
     vk_list->retire_value.store(0, std::memory_order_release);
-}
-
-bool VulkanDevice::SetReusable(CommandList* list) {
-    auto* vulkan_list = static_cast<VulkanCommandList*>(list);
-    if (!vulkan_list || !vulkan_list->ring) return false; // deferred lists only
-    vulkan_list->reusable = true;
-    return true;
-}
-
-void VulkanDevice::Keep(CommandList* list) {
-    if (auto* vulkan_list = static_cast<VulkanCommandList*>(list)) vulkan_list->kept = true;
-}
-
-void VulkanDevice::ReleaseKept(CommandList* list, FenceValue retire) {
-    auto* vulkan_list = static_cast<VulkanCommandList*>(list);
-    if (!vulkan_list || !vulkan_list->kept) return;
-    // It left used at a reclaim scan, or is still in it: never twice.
-    auto& used = vulkan_list->pool->used;
-    vulkan_list->kept = false;
-    MarkExecuted(list, retire);
-    if (std::find(used.begin(), used.end(), vulkan_list) == used.end()) used.push_back(vulkan_list);
 }
 
 void VulkanDevice::MarkExecuted(CommandList* list, FenceValue retire) {
@@ -2233,14 +2202,14 @@ void VulkanCommandList::Begin() {
     if (ring) {
         // PERF-GT7-018: made or reset and begun where the ring is replayed.
         ring->Record<Vulkan::CmdTarget::Slot>(0, [this](Vulkan::CommandRing::Extra&) {
-            return [list = this, reuse = reusable](vk::CommandBuffer) { list->BeginHere(reuse); };
+            return [list = this](vk::CommandBuffer) { list->BeginHere(); };
         });
         return;
     }
     BeginHere();
 }
 
-void VulkanCommandList::BeginHere(bool reuse) {
+void VulkanCommandList::BeginHere() {
     if (ring) {
         if (!cmd) {
             const auto [result, buffers] =
@@ -2259,9 +2228,7 @@ void VulkanCommandList::BeginHere(bool reuse) {
     // begin and end their own rendering.
     const vk::CommandBufferInheritanceInfo inheritance{};
     std::ignore = cmd.begin(vk::CommandBufferBeginInfo{
-        // FEAT-SGT-081: a kept list runs again in later submissions.
-        .flags = reuse ? vk::CommandBufferUsageFlagBits::eSimultaneousUse
-                       : vk::CommandBufferUsageFlagBits::eOneTimeSubmit,
+        .flags = vk::CommandBufferUsageFlagBits::eOneTimeSubmit,
         .pInheritanceInfo = level == CommandListLevel::Secondary ? &inheritance : nullptr,
     });
 #ifndef NDEBUG

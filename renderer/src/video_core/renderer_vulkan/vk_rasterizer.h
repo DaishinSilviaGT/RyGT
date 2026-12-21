@@ -25,7 +25,6 @@
 #include "video_core/page_manager.h"
 #include "video_core/renderer_vulkan/vk_pipeline_cache.h"
 #include "video_core/renderer_vulkan/vk_scheduler.h"
-#include "video_core/renderer_vulkan/vk_kept_unit.h"
 #include "video_core/texture_cache/texture_cache.h"
 #ifdef RYTY_GPU
 #include "ryty_gpu/ryty_gts_dlss.h"
@@ -132,15 +131,6 @@ public:
     /// since the last call (cleared here).
     SelectedPipelinePtr SelectSeenAhead(u64 tag, bool& regs_written);
     static bool SeenSelectOn();
-    struct SeenTable; ///< FEAT-SGT-080 (vk_rasterizer_seen.cpp)
-    /// FEAT-SGT-081 (SHADGT_KEPT_UNITS=1 with SHADGT_SEEN_SELECT=1): on the command processor.
-    /// KeptNoteDraw: a draw job's unit tag (none: unit null); closed: a unit that ended before
-    /// this draw (its end goes to the recorder first). KeptClose: a job that is not a plain draw
-    /// is next (the open unit ends).
-    static bool KeptOn();
-    KeptTag KeptNoteDraw(const SelectedPipeline* selected, std::span<const u32> delta,
-                         bool eligible, KeptUnit*& closed);
-    KeptUnit* KeptClose();
     /// NAT-030: on a game job thread whose registers Liverpool::SetThreadDrawState installed,
     /// the built pipeline of its draw, or nullptr (special draws, quad lists, not built yet).
     const GraphicsPipeline* LookupJobPipeline(std::shared_ptr<const void>& keepalive,
@@ -589,6 +579,7 @@ private:
     std::atomic<u32> shared_lookup_turn{};  ///< PERF-415
     std::atomic<u32> shared_lookup_draws{}; ///< PERF-415: not yet counted by the cache
     Common::Recycler<SelectedPipelinePtr, 4096> selected_recycler;
+    struct SeenTable; ///< FEAT-SGT-080 (vk_rasterizer_seen.cpp)
     SeenTable* seen_table{};
     void SeenTick(SeenTable& t);
     void SeenWindow(SeenTable& t, bool force_line);
