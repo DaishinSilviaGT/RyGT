@@ -60,11 +60,28 @@ namespace RyGT
         // FEAT-GT7-275: use synthetic metadata and headers, never a player's files.
         static void Update173Checks(string root)
         {
+            // FEAT-GT7-313: a modified input requires a validated local reference.
+            string indexPath = Path.Combine(root, Gt7Update173.IndexName);
+            Directory.CreateDirectory(root);
+            Reject(() => Gt7Update173.ReadReference(indexPath), "Missing index accepted");
+            File.WriteAllBytes(indexPath, new byte[12]);
+            Reject(() => Gt7Update173.ReadReference(indexPath), "Truncated index accepted");
+            File.WriteAllBytes(indexPath, new byte[186784]);
+            Reject(() => Gt7Update173.ReadReference(indexPath), "Damaged index accepted");
+            Check(!Updater.LocalBuild(root), "Local update policy enabled without a marker");
+            Put(root, "launcher/local-build.txt", "");
+            Check(Updater.LocalBuild(root), "Local update policy unavailable");
             var values = new System.Collections.Generic.Dictionary<string, string>();
             Check(GameLayout.UpdateLevel(values) == null, "Missing version");
             values["VERSION"] = "01.71";
             values["APP_VER"] = "01.00";
             Check(!Gt7Update173.Candidate(GameLayout.UpdateLevel(values)), "Standard 1.71 path");
+            values["APP_VER"] = "invalid";
+            Check(GameLayout.UpdateLevel(values) == "01.71", "Lost valid VERSION");
+            values["VERSION"] = "invalid";
+            values["APP_VER"] = "01.71";
+            Check(GameLayout.UpdateLevel(values) == "01.71", "Lost valid APP_VER");
+            values["VERSION"] = "01.71";
             values["APP_VER"] = "01.73";
             Check(Gt7Update173.Candidate(GameLayout.UpdateLevel(values)), "Separate 1.73 update");
             values["APP_VER"] = "01.00";
@@ -153,24 +170,70 @@ namespace RyGT
             Check(File.ReadAllText(local) == original && current(), "Standalone profile has priority");
             File.Delete(exe);
             Check(!current(), "Missing output");
+            Rollback173Checks(root, xml, merged);
+        }
+
+        static void Rollback173Checks(string root, string stock, string merged)
+        {
+            string relative = "patches/CUSA24769.xml";
+            string standalone = "patches/" + Gt7Update173.PatchName;
+            foreach (string scenario in new[] { "replaced", "added", "existing", "invalid" })
+            {
+                string install = Path.Combine(root, "rollback-" + scenario);
+                string backup = Path.Combine(Updater.UpdateFolder(install), "backup-previous");
+                bool added = scenario == "added";
+                string list = "[\"" + relative + "\"]";
+                Put(backup, "rollback.json", "{\"from\":\"previous\",\"to\":\"next\",\"replaced\":" +
+                    (added ? "[]" : list) + ",\"added\":" + (added ? list : "[]") + "}");
+                if (!added) Put(backup, relative, stock);
+                string current = scenario == "invalid" ? merged.Replace("01.73", "01.71") : merged;
+                Put(install, relative, current);
+                string patches = Path.Combine(install, "patches");
+                if (scenario == "invalid")
+                {
+                    Reject(() => Updater.RollBack(install), "Rollback lost an invalid local group");
+                    Check(File.ReadAllText(Path.Combine(install, relative)) == current &&
+                        File.Exists(Path.Combine(backup, relative)), "Failed preservation left files intact");
+                    continue;
+                }
+                if (scenario == "existing")
+                {
+                    OfflinePatch.Preserve173(patches);
+                    Put(install, relative, merged.Replace("Value=\"02\"", "Value=\"03\""));
+                }
+                Updater.RollBack(install);
+                Check(OfflinePatch.Load173(patches).Writes.Single().Value[0] == 2 &&
+                    File.Exists(Path.Combine(install, standalone)), "Rollback kept 1.73: " + scenario);
+                Check(added ? !File.Exists(Path.Combine(install, relative)) :
+                    File.ReadAllText(Path.Combine(install, relative)) == stock, "Restored shared XML: " + scenario);
+            }
         }
 
         static byte[] SaveFixture(bool newer)
         {
-            var added = new[] { "CCNCIV", "FMEVTREC", "LRFMINV", "LRFMEL" };
+            // Independent ID/name fixtures with synthetic one-byte payloads.
+            string records = newer ?
+                "0:BRCRPLY 1:CARCOLIV 3:CCNCIV 6:CARDICIV 7:CUSSTSIV 9:DATALOGGER 10:ETMTIV" +
+                " 12:EVTRECIV 14:FMEVTREC 15:FVTDCAL 16:GAMECTX 17:GMSTATS 19:GARAGE 20:INVITEIV" +
+                " 22:GIFTIV 24:LRDTINV 26:LRFMINV 28:LRFMEL 29:LCLRKG 30:LRTTINV 32:MLSTNACV" +
+                " 33:MISC 34:OPTION 35:PAINTIV 37:PPRECIV 39:PROGRESS 40:QSTARCIV 43:QUEST" +
+                " 44:RACEASST 45:RESID 46:SCAPES 47:STGDBK 50:STOCKPIV 51:DRIVERIV 52:DRFILEIV" +
+                " 54:LIVERYIV 57:STYLEIV 59:VCIV 61:WHEELIV 63:BCWLIV 64:LCWLIV 65:UCWLIV" :
+                "0:BRCRPLY 1:CARCOLIV 4:CARDICIV 5:CUSSTSIV 7:DATALOGGER 8:ETMTIV 10:EVTRECIV" +
+                " 12:FVTDCAL 13:GAMECTX 14:GMSTATS 16:GARAGE 17:INVITEIV 19:GIFTIV 21:LRDTINV" +
+                " 23:LCLRKG 24:LRTTINV 26:MLSTNACV 27:MISC 28:OPTION 29:PAINTIV 31:PPRECIV" +
+                " 33:PROGRESS 34:QSTARCIV 37:QUEST 38:RACEASST 39:RESID 40:SCAPES 41:STGDBK" +
+                " 44:STOCKPIV 45:DRIVERIV 46:DRFILEIV 48:LIVERYIV 51:STYLEIV 53:VCIV 55:WHEELIV" +
+                " 57:BCWLIV 58:LCWLIV 59:UCWLIV";
             using (var data = new MemoryStream())
             using (var writer = new BinaryWriter(data))
             {
-                int common = 0;
-                for (int i = 0; i < (newer ? 42 : 38); ++i)
+                foreach (var pair in records.Split(' '))
                 {
-                    int extra = newer ? Array.IndexOf(new[] { 3, 7, 12, 22 }, i) : -1;
-                    string name = extra >= 0 ? added[extra] : "ITEM" + (common++);
-                    if (i == 0) name = "BRCRPLY";
-                    if (i == (newer ? 19 : 16)) name = "GARAGE";
-                    if (i == (newer ? 37 : 33)) name = "PROGRESS";
+                    string[] fields = pair.Split(':');
+                    string name = fields[1];
                     int at = (int)data.Position;
-                    writer.Write(newer && i >= 37 ? i + 2 : i);
+                    writer.Write(int.Parse(fields[0]));
                     writer.Write(0);
                     writer.Write(1);
                     writer.Write(1);
@@ -202,9 +265,21 @@ namespace RyGT
             var invalid = (byte[])reference.Clone();
             invalid[57 + 24] = (byte)'X';
             Reject(() => Gt7SaveLayout.Upgrade(source, invalid), "Missing common record");
+            foreach (var sample in new[] { source, reference })
+            {
+                for (int at = 0; at < sample.Length; at += 57)
+                {
+                    var changed = (byte[])sample.Clone();
+                    changed[at + 24] = (byte)'X';
+                    Reject(() => Gt7SaveLayout.NeedsTemplate(changed), "Changed record name accepted");
+                    changed[at + 24] = sample[at + 24];
+                    changed[at]++;
+                    Reject(() => Gt7SaveLayout.NeedsTemplate(changed), "Changed record ID accepted");
+                }
+            }
             var upgraded = Gt7SaveLayout.Upgrade(source, reference);
-            Check(!Gt7SaveLayout.NeedsTemplate(upgraded) && upgraded[19 * 57 + 56] == 71 &&
-                upgraded[37 * 57 + 56] == 71 && upgraded[3 * 57 + 56] == 73, "Imported records and template additions");
+            Check(!Gt7SaveLayout.NeedsTemplate(upgraded) && upgraded[12 * 57 + 56] == 71 &&
+                upgraded[25 * 57 + 56] == 71 && upgraded[2 * 57 + 56] == 73, "Imported records and template additions");
             Put(from, Path.Combine(sub, "milestones.bin"), "milestones");
             Put(from, Path.Combine(slot, "download0", "photo.jpg"), "photo");
             Action import = () => LoaderForm.SaveImport173.Import(from, to, template);
@@ -218,6 +293,16 @@ namespace RyGT
             Reject(import, "Mixed versions");
             File.Delete(Path.Combine(from, sub, "gt7s173.bin"));
             Reject(() => LoaderForm.SaveImport173.Import(from, to), "Missing template");
+            string file = Path.Combine(from, sub, "gt7save.bin");
+            File.WriteAllBytes(file, invalid);
+            Reject(() => LoaderForm.SaveImport173.Import(from, to), "Direct 1.73 import accepted damaged names");
+            Reject(() => LoaderForm.SaveImport173.NeedsTemplate(from), "Picker accepted damaged names");
+            Check(!Directory.EnumerateFileSystemEntries(target).Any(), "Bad source wrote to destination");
+            File.WriteAllBytes(file, source);
+            LoaderForm.SaveImport173.Guard(from, false);
+            Put(from, stamp, Gt7Update173.Stamp + "-names171|test");
+            Reject(() => LoaderForm.SaveImport173.Guard(from, true), "Stale stamp accepted a restored 1.71 save");
+            File.Delete(Path.Combine(from, stamp));
             Check(LoaderForm.SaveImport173.Import(from, to, template) == 3, "All save files copied");
             Check(File.ReadAllBytes(Path.Combine(target, "gt7save.bin")).SequenceEqual(upgraded) &&
                 File.ReadAllText(Path.Combine(target, "milestones.bin")) == "milestones", "Same save names as 1.71");
@@ -228,6 +313,15 @@ namespace RyGT
             Reject(() => LoaderForm.SaveImport173.Guard(from, true), "1.73 adopted an existing 1.71 save");
             Reject(() => LoaderForm.SaveImport173.Guard(to, false), "1.71 adopted the 1.73 save");
             LoaderForm.SaveImport173.Guard(to, true);
+            File.Delete(Path.Combine(to, stamp));
+            Reject(() => LoaderForm.SaveImport173.Guard(to, false), "Missing stamp exposed a 1.73 save to 1.71");
+            Put(to, stamp, "damaged");
+            Reject(() => LoaderForm.SaveImport173.Guard(to, false), "Broken stamp exposed a 1.73 save to 1.71");
+            string legacyRoot = Path.Combine(root, "legacyRoot");
+            string legacyPath = Path.Combine(legacyRoot, "_sd", "gt7offline", "gt7save.bin");
+            Directory.CreateDirectory(Path.GetDirectoryName(legacyPath));
+            File.WriteAllBytes(legacyPath, reference);
+            Reject(() => LoaderForm.SaveImport173.Guard(legacyRoot, false), "Legacy root adopted 1.73");
             string old = Path.Combine(root, "legacy173"), fresh = Path.Combine(root, "new173");
             Directory.CreateDirectory(Path.Combine(fresh, sub));
             Put(fresh, stamp, Gt7Update173.Stamp + "-names171|test");

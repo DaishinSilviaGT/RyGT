@@ -275,7 +275,7 @@ namespace RyGT
     }
 
     // FEAT-GT7-275: 1.73 has a different segment layout and different guest addresses.
-    internal static class Gt7Update173
+    internal static partial class Gt7Update173
     {
         internal const string PatchName = "CUSA24769-01.73.xml";
         const string Original = "C9A594AEA8799E6925100B2C60DC6B33886A8C622F2FF594E73B1426E973AA20";
@@ -339,26 +339,18 @@ namespace RyGT
             return File.Exists(source) && stamp == State(FileHash(source), OfflinePatch.Load173(folder), exe);
         }
 
-        internal static byte[] Load(string source, OfflinePatch patch, out string hash)
+        internal static byte[] Load(string source, OfflinePatch patch, out string hash, Action<string> log, string folder)
         {
-            long size = new FileInfo(source).Length;
-            if (size != 109151205 && size != 109123973 && size != 109146949 && size != 108949893 && size != 108966277)
-                throw new InvalidDataException("Unrecognized GT7 1.73 executable size.");
-            byte[] bytes = File.ReadAllBytes(source);
+            var bytes = Read173(source);
             hash = GameLayout.Sha256(bytes);
-            if (hash == "61289458379F2E42D4372F02DAA0CD9313A137C718334DA9B3528FD321B3D8F0" ||
-                hash == Prepatched || hash == Prepared)
-            {
-                var image = Self.RelroToLoad(Self.ToElf(bytes, "eboot.bin"));
-                NormalizeModule(image);
-                Verify(image, patch);
-                return WithStandardNames(image);
-            }
-            if (hash != Original && hash != Extended &&
-                hash != "6AB7F168969C8696B70F6CCE34D467E94F3930F40B0754B84705FF6C51E9149E" &&
-                hash != "CB8CEDA6BF6D1C061EC374B37B73778AE7E57EAE8BF73170B7627BB23B077157")
-                throw new InvalidDataException("Unknown GT7 1.73 input. Check the CUSA24769 dump.");
-            return WithStandardNames(Prepare(Self.RelroToLoad(Self.ToElf(bytes, "eboot.bin")), patch));
+            CheckProfile(patch);
+            string indexPath = Path.Combine(folder, IndexName);
+            var image = Compatible173(bytes, patch, log, indexPath);
+            if (Self.HeaderProblem(image) != null || !Embedded(image, patch))
+                throw new InvalidDataException("The prepared GT7 1.73 image does not match the selected profile.");
+            if (!File.Exists(indexPath) && GameLayout.Sha256(image) == Prepared)
+                SaveReference(image, indexPath, log);
+            return WithStandardNames(image);
         }
 
         internal static byte[] Prepare(byte[] elf, OfflinePatch patch)
@@ -368,24 +360,7 @@ namespace RyGT
                 throw new InvalidDataException("The executable is not a verified GT7 1.73 image.");
             if (patch == null || patch.Version != "1.73")
                 throw new InvalidDataException("GT7 1.73 needs its matching local offline profile.");
-            if (hash == Original)
-            {
-                // Grow the first PT_LOAD by one aligned page. Move all later file offsets,
-                // including those for non-loadable headers. Guest addresses stay put.
-                var grown = new byte[elf.Length + Page];
-                Buffer.BlockCopy(elf, 0, grown, 0, Split);
-                Buffer.BlockCopy(elf, Split, grown, Split + Page, elf.Length - Split);
-                elf = grown;
-                int ph = (int)BitConverter.ToUInt64(elf, 32);
-                for (int i = 0; i < BitConverter.ToUInt16(elf, 56); i++)
-                {
-                    int at = ph + 56 * i + 8;
-                    long offset = BitConverter.ToInt64(elf, at);
-                    if (offset >= Split) BitConverter.GetBytes(offset + Page).CopyTo(elf, at);
-                }
-                int bss = ph + 2 * 56 + 40;
-                BitConverter.GetBytes(BitConverter.ToInt64(elf, bss) + 16).CopyTo(elf, bss);
-            }
+            if (hash == Original) elf = Grow173(elf);
             else elf = (byte[])elf.Clone();
             NormalizeModule(elf);
             BitConverter.GetBytes((long)CodeSize).CopyTo(elf, 96);
@@ -403,14 +378,11 @@ namespace RyGT
         static void Verify(byte[] elf, OfflinePatch patch)
         {
             string hash = GameLayout.Sha256(elf);
-            if ((hash != Prepared && hash != Prepatched) || Self.HeaderProblem(elf) != null)
+            if (!ReadyImage(hash) || Self.HeaderProblem(elf) != null)
                 throw new InvalidDataException("Mismatched GT7 1.73 executable or offline profile.");
-            if (patch == null || patch.Version != "1.73" || patch.Identity() != Profile)
-                throw new InvalidDataException("The local GT7 1.73 profile does not match the verified build.");
-            foreach (var edit in patch.Writes)
-                for (int i = 0; i < edit.Value.Length; i++)
-                    if (elf[Code + (int)edit.Key + i] != edit.Value[i])
-                        throw new InvalidDataException("The embedded GT7 1.73 profile differs from the selected one.");
+            CheckProfile(patch);
+            if (!Embedded(elf, patch))
+                throw new InvalidDataException("The embedded GT7 1.73 profile differs from the selected one.");
         }
 
         static byte[] WithStandardNames(byte[] elf)
@@ -457,7 +429,43 @@ namespace RyGT
     {
         const int Header = 56;
         const int MaxBytes = 128 * 1024 * 1024;
-        static readonly string[] Added = { "CCNCIV", "FMEVTREC", "LRFMINV", "LRFMEL" };
+        // The IDs are sparse. A negative ID denotes a record absent from 1.71.
+        sealed class Slot
+        {
+            internal readonly string Name;
+            internal readonly int Id171, Id173;
+
+            internal Slot(string name, int id171, int id173)
+            {
+                Name = name;
+                Id171 = id171;
+                Id173 = id173;
+            }
+        }
+
+        static readonly Slot[] Layout = {
+            new Slot("BRCRPLY", 0, 0), new Slot("CARCOLIV", 1, 1),
+            new Slot("CCNCIV", -1, 3), new Slot("CARDICIV", 4, 6),
+            new Slot("CUSSTSIV", 5, 7), new Slot("DATALOGGER", 7, 9),
+            new Slot("ETMTIV", 8, 10), new Slot("EVTRECIV", 10, 12),
+            new Slot("FMEVTREC", -1, 14), new Slot("FVTDCAL", 12, 15),
+            new Slot("GAMECTX", 13, 16), new Slot("GMSTATS", 14, 17),
+            new Slot("GARAGE", 16, 19), new Slot("INVITEIV", 17, 20),
+            new Slot("GIFTIV", 19, 22), new Slot("LRDTINV", 21, 24),
+            new Slot("LRFMINV", -1, 26), new Slot("LRFMEL", -1, 28),
+            new Slot("LCLRKG", 23, 29), new Slot("LRTTINV", 24, 30),
+            new Slot("MLSTNACV", 26, 32), new Slot("MISC", 27, 33),
+            new Slot("OPTION", 28, 34), new Slot("PAINTIV", 29, 35),
+            new Slot("PPRECIV", 31, 37), new Slot("PROGRESS", 33, 39),
+            new Slot("QSTARCIV", 34, 40), new Slot("QUEST", 37, 43),
+            new Slot("RACEASST", 38, 44), new Slot("RESID", 39, 45),
+            new Slot("SCAPES", 40, 46), new Slot("STGDBK", 41, 47),
+            new Slot("STOCKPIV", 44, 50), new Slot("DRIVERIV", 45, 51),
+            new Slot("DRFILEIV", 46, 52), new Slot("LIVERYIV", 48, 54),
+            new Slot("STYLEIV", 51, 57), new Slot("VCIV", 53, 59),
+            new Slot("WHEELIV", 55, 61), new Slot("BCWLIV", 57, 63),
+            new Slot("LCWLIV", 58, 64), new Slot("UCWLIV", 59, 65)
+        };
 
         sealed class Record
         {
@@ -480,41 +488,67 @@ namespace RyGT
 
         static List<Record> Records(byte[] data)
         {
+            using (var stream = new MemoryStream(data, false)) return Records(stream);
+        }
+
+        // On Play, read only the headers. Setup, import and conversion use the same parser.
+        static List<Record> Records(Stream stream)
+        {
+            if (stream.Length < Header || stream.Length > MaxBytes)
+                throw new InvalidDataException("Unexpected GT7 save size.");
             var entries = new List<Record>();
-            var names = new HashSet<string>(StringComparer.Ordinal);
-            int last = -1;
-            for (int at = 0; at < data.Length; )
+            using (var reader = new BinaryReader(stream, Encoding.ASCII, true))
             {
-                if (data.Length - at < Header || entries.Count >= 42)
-                    throw new InvalidDataException("Truncated or unknown GT7 save layout.");
-                int id = BitConverter.ToInt32(data, at), length = BitConverter.ToInt32(data, at + 12);
-                int end = Array.IndexOf(data, (byte)0, at + 24, 32);
-                if (end <= at + 24 || id <= last || length < 0 || length > data.Length - at - Header)
-                    throw new InvalidDataException("Invalid GT7 save record.");
-                string name = Encoding.ASCII.GetString(data, at + 24, end - at - 24);
-                if (!names.Add(name) || name.Any(c => !(c >= 'A' && c <= 'Z') && !(c >= '0' && c <= '9') && c != '_'))
-                    throw new InvalidDataException("Duplicate or invalid GT7 save record name.");
-                entries.Add(new Record { Name = name, Id = id, Offset = at, Size = length + Header });
-                at += length + Header;
-                last = id;
+                while (stream.Position < stream.Length)
+                {
+                    int at = (int)stream.Position;
+                    if (stream.Length - at < Header || entries.Count >= Layout.Length)
+                        throw new InvalidDataException("Truncated or unknown GT7 save layout.");
+                    var header = reader.ReadBytes(Header);
+                    if (header.Length != Header) throw new EndOfStreamException();
+                    int id = BitConverter.ToInt32(header, 0), length = BitConverter.ToInt32(header, 12);
+                    int end = Array.IndexOf(header, (byte)0, 24, 32);
+                    if (end <= 24 || length < 0 || length > stream.Length - at - Header)
+                        throw new InvalidDataException("Invalid GT7 save record.");
+                    string name = Encoding.ASCII.GetString(header, 24, end - 24);
+                    entries.Add(new Record { Name = name, Id = id, Offset = at, Size = length + Header });
+                    stream.Position += length;
+                }
             }
             return entries;
         }
 
         static bool Matches(List<Record> rows, bool newer)
         {
-            return rows.Count == (newer ? 42 : 38) && rows[0].Id == 0 && rows[0].Name == "BRCRPLY" &&
-                rows.Any(x => x.Name == "GARAGE" && x.Id == (newer ? 19 : 16)) &&
-                rows.Any(x => x.Name == "PROGRESS" && x.Id == (newer ? 39 : 33)) &&
-                Added.All(name => rows.Any(x => x.Name == name) == newer);
+            int index = 0;
+            foreach (var slot in Layout)
+            {
+                int id = newer ? slot.Id173 : slot.Id171;
+                if (id < 0) continue;
+                if (index == rows.Count || rows[index].Id != id || rows[index].Name != slot.Name)
+                    return false;
+                index++;
+            }
+            return index == rows.Count;
+        }
+
+        static bool Is173(List<Record> rows)
+        {
+            if (Matches(rows, true)) return true;
+            if (Matches(rows, false)) return false;
+            throw new InvalidDataException("Unknown GT7 record names or IDs. Keep a backup and check the save version.");
+        }
+
+        internal static bool Is173(string path)
+        {
+            if ((File.GetAttributes(path) & FileAttributes.ReparsePoint) != 0)
+                throw new InvalidDataException("Select a local save without links.");
+            using (var stream = File.OpenRead(path)) return Is173(Records(stream));
         }
 
         internal static bool NeedsTemplate(byte[] data)
         {
-            var rows = Records(data);
-            if (Matches(rows, true)) return false;
-            if (Matches(rows, false)) return true;
-            throw new InvalidDataException("Unrecognized GT7 save. Expected a 1.71 or 1.73 offline save.");
+            return !Is173(Records(data));
         }
 
         internal static byte[] Upgrade(byte[] original, byte[] template)
@@ -537,9 +571,8 @@ namespace RyGT
                         output.Write(template, row.Offset, 4);
                         output.Write(original, old.Offset + 4, old.Size - 4);
                     }
-                    else if (Added.Contains(row.Name))
+                    else // Validated layouts guarantee this is a 1.73-only record.
                         output.Write(template, row.Offset, row.Size);
-                    else throw new InvalidDataException("Missing save record " + row.Name + ".");
                     if (output.Length > MaxBytes) throw new InvalidDataException("Converted GT7 save is too large.");
                 }
                 var result = output.ToArray();
@@ -592,6 +625,33 @@ namespace RyGT
             if (!File.Exists(shared) || new FileInfo(shared).Length > 1024 * 1024)
                 throw new InvalidDataException("GT7 1.73 needs a local profile in " + local + " or " + shared + ".");
             return Parse(ReadXml(shared), Group173, true);
+        }
+
+        // FEAT-GT7-313: merge only the staged copy after package verification.
+        internal static void MergeUpdate(string folder, string staged)
+        {
+            var profile = Load173(folder);
+            Gt7Update173.CheckProfile(profile);
+            var incoming = ReadXml(staged);
+            string before = Parse(incoming, GroupName, false).Identity();
+            var local = Path.Combine(folder, Gt7Update173.PatchName);
+            bool separate = File.Exists(local);
+            var current = ReadXml(separate ? local : Path.Combine(folder, GameLayout.TitleId + ".xml"));
+            string name = separate ? GroupName : Group173;
+            var existing = incoming.SelectNodes("/Patch/Metadata[@Name='" + Group173 + "']");
+            if (existing.Count == 0)
+            {
+                var source = current.SelectSingleNode("/Patch/Metadata[@Name='" + name + "']");
+                var copy = (XmlElement)incoming.ImportNode(source, true);
+                copy.SetAttribute("Name", Group173);
+                incoming.DocumentElement.AppendChild(copy);
+                incoming.Save(staged);
+            }
+            var result = ReadXml(staged);
+            if (new FileInfo(staged).Length > 1024 * 1024 ||
+                Parse(result, GroupName, false).Identity() != before ||
+                Parse(result, Group173, true).Identity() != profile.Identity())
+                throw new InvalidDataException("Incompatible GT7 profile update.");
         }
 
         // FEAT-GT7-312: keep the local group when an update replaces the bundled XML.

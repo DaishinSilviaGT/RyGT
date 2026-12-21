@@ -3175,7 +3175,7 @@ namespace RyGT
                 object section, value;
                 var launcher = LoadConfig().TryGetValue("Launcher", out section) ? section as Dictionary<string, object> : null;
                 string channel = launcher != null && launcher.TryGetValue("update_channel", out value) ? value as string : null;
-                return Array.IndexOf(Updater.Channels, channel) >= 0 ? channel : Updater.Stable;
+                return Array.IndexOf(Updater.Channels, channel) >= 0 ? channel : (Updater.LocalBuild(root) ? Updater.Nightly : Updater.Stable);
             }
             catch { return Updater.Stable; }
         }
@@ -3242,12 +3242,57 @@ namespace RyGT
         }
 
 
-        /// Downloads and installs the pending update, then restarts the launcher.
+        // FEAT-GT7-313: closing the window cancels the update.
+        DialogResult AskLocalUpdate(string version)
+        {
+            using (var dialog = new Form())
+            {
+                dialog.Text = "Update RyGT";
+                dialog.Font = Font;
+                dialog.BackColor = Dark.Panel;
+                dialog.ForeColor = Dark.Text;
+                dialog.FormBorderStyle = FormBorderStyle.FixedDialog;
+                dialog.MaximizeBox = dialog.MinimizeBox = dialog.ShowInTaskbar = false;
+                dialog.StartPosition = FormStartPosition.CenterParent;
+                dialog.AutoSize = true;
+                dialog.AutoSizeMode = AutoSizeMode.GrowAndShrink;
+                var layout = new FlowLayoutPanel { FlowDirection = FlowDirection.TopDown, WrapContents = false,
+                    AutoSize = true, Padding = new Padding(20), AutoSizeMode = AutoSizeMode.GrowAndShrink };
+                foreach (string line in new[] {
+                    "Install " + version + "? RyGT will restart after the update.",
+                    "Keep current launcher, renderer, MOZA and the 1.73 profile while updating the remaining files. Newer packages may be incompatible with these files.",
+                    "Full RyGT installs the official package, replacing the custom launcher and renderer. Local features may be lost.",
+                    "Your saves and settings are kept. To undo an update, use Settings > About > Roll back."
+                }) layout.Controls.Add(new Label { Text = line, UseMnemonic = false, AutoSize = true,
+                    MaximumSize = new Size(510,0), Margin = new Padding(4,4,4,10) });
+                var buttons = new FlowLayoutPanel { AutoSize = true, WrapContents = false };
+                foreach (var result in new[] {DialogResult.Yes, DialogResult.No, DialogResult.Cancel})
+                {
+                    var button = new Button { Text = result == DialogResult.Yes ? "Keep current launcher" : result == DialogResult.No ? "Full RyGT" : "Cancel",
+                        DialogResult = result, FlatStyle = FlatStyle.Flat, AutoSize = true, MinimumSize = new Size(132,38),
+                        BackColor = result == DialogResult.Yes ? Dark.Text : Dark.Back,
+                        ForeColor = result == DialogResult.Yes ? Dark.Back : Dark.Text, UseVisualStyleBackColor = false };
+                    if (result == DialogResult.Cancel) dialog.CancelButton = button;
+                    buttons.Controls.Add(button);
+                }
+                layout.Controls.Add(buttons);
+                dialog.Controls.Add(layout);
+                return dialog.ShowDialog(this);
+            }
+        }
+
         void InstallUpdate()
         {
             var release = pendingUpdate;
             if (release == null || busy || Updater.ManagedElsewhere) return; // FIX-RT-071
-            if (MessageBox.Show(this, "Update RyGT to " + Updater.Display(release.Version) + (release.Prerelease ? " (prerelease)" : "") + "?" +
+            bool keepLocal = false;
+            if (Updater.LocalBuild(root))
+            {
+                var choice = AskLocalUpdate(Updater.Display(release.Version));
+                if (choice != DialogResult.Yes && choice != DialogResult.No) return;
+                keepLocal = choice == DialogResult.Yes;
+            }
+            else if (MessageBox.Show(this, "Update RyGT to " + Updater.Display(release.Version) + (release.Prerelease ? " (prerelease)" : "") + "?" +
                                 Environment.NewLine + Environment.NewLine +
                                 "The launcher restarts when it is done. Your game, saves and settings are kept, and you can roll back " +
                                 "from Settings > About.", "Update RyGT", MessageBoxButtons.OKCancel, MessageBoxIcon.Information) != DialogResult.OK)
@@ -3266,7 +3311,7 @@ namespace RyGT
                         if (text == last) return;
                         last = text;
                         BeginInvoke((Action)delegate { status.Text = text; });
-                    });
+                    }, keepLocal);
                 }
                 catch (Exception e) { error = e; }
                 BeginInvoke((Action)delegate
