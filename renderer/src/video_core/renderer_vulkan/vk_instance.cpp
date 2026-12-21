@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: Copyright 2024 shadPS4 Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#include "common/bindless_switch.h"
 #include <algorithm>
 #include <atomic>
 #include <cctype>
@@ -1288,6 +1289,11 @@ bool Instance::CreateDevice() {
                 .shaderStorageImageMultisample = features.shaderStorageImageMultisample,
                 .shaderStorageImageWriteWithoutFormat =
                     xess && features.shaderStorageImageWriteWithoutFormat,
+                // FEAT-SGT-082: the bindless heap's arrays are indexed by a value read from memory.
+                .shaderSampledImageArrayDynamicIndexing =
+                    Common::BindlessOn() && features.shaderSampledImageArrayDynamicIndexing,
+                .shaderStorageImageArrayDynamicIndexing =
+                    Common::BindlessOn() && features.shaderStorageImageArrayDynamicIndexing,
                 .shaderClipDistance = features.shaderClipDistance,
                 .shaderFloat64 = features.shaderFloat64,
                 .shaderInt64 = features.shaderInt64,
@@ -1310,6 +1316,17 @@ bool Instance::CreateDevice() {
             .shaderSharedInt64Atomics = vk12_features.shaderSharedInt64Atomics,
             .shaderFloat16 = vk12_features.shaderFloat16,
             .shaderInt8 = vk12_features.shaderInt8,
+            // FEAT-SGT-082: the bindless heap (descriptors written while lists that bind the heap run).
+            .descriptorIndexing = Common::BindlessOn() && vk12_features.descriptorIndexing,
+            .descriptorBindingSampledImageUpdateAfterBind =
+                Common::BindlessOn() && vk12_features.descriptorBindingSampledImageUpdateAfterBind,
+            .descriptorBindingStorageImageUpdateAfterBind =
+                Common::BindlessOn() && vk12_features.descriptorBindingStorageImageUpdateAfterBind,
+            .descriptorBindingUpdateUnusedWhilePending =
+                Common::BindlessOn() && vk12_features.descriptorBindingUpdateUnusedWhilePending,
+            .descriptorBindingPartiallyBound =
+                Common::BindlessOn() && vk12_features.descriptorBindingPartiallyBound,
+            .runtimeDescriptorArray = Common::BindlessOn() && vk12_features.runtimeDescriptorArray,
             .scalarBlockLayout = vk12_features.scalarBlockLayout,
             .uniformBufferStandardLayout = vk12_features.uniformBufferStandardLayout,
             .separateDepthStencilLayouts = vk12_features.separateDepthStencilLayouts,

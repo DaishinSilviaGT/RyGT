@@ -86,7 +86,7 @@ EmitContext::EmitContext(const Profile& profile_, const RuntimeInfo& runtime_inf
     const bool tes_dump = (info.sw_stage == SwStage::TessellationEval ||
                            info.sw_stage == SwStage::TessellationControl) &&
                           profile.TesDump(info.pgm_hash); // DIAG-SGT-144
-    if (info.uses_dma || info.uses_direct || lds_emulation || tes_dump) {
+    if (info.uses_dma || info.uses_direct || lds_emulation || tes_dump || profile.bindless) {
         SetMemoryModel(spv::AddressingModel::PhysicalStorageBuffer64, spv::MemoryModel::GLSL450);
     } else {
         SetMemoryModel(spv::AddressingModel::Logical, spv::MemoryModel::GLSL450);
@@ -186,13 +186,14 @@ void EmitContext::DefineArithmeticTypes() {
     if (info.uses_fp64) {
         frexp_result_f64 = Name(TypeStruct(F64[1], S32[1]), "frexp_result_f64");
     }
-    if (info.uses_dma || info.uses_direct ||
+    if (info.uses_dma || info.uses_direct || profile.bindless ||
         ((info.sw_stage == SwStage::TessellationEval ||
           info.sw_stage == SwStage::TessellationControl) &&
          profile.TesDump(info.pgm_hash))) {
         physical_pointer_type_u32 = TypePointer(spv::StorageClass::PhysicalStorageBuffer, U32[1]);
     }
-    if (info.uses_direct || (info.sw_stage == SwStage::TessellationControl && runtime_info.sw.tcs.lds_emulation != 0)) { // FIX-227
+    if (info.uses_direct || profile.bindless ||
+        (info.sw_stage == SwStage::TessellationControl && runtime_info.sw.tcs.lds_emulation != 0)) { // FIX-227
         physical_pointer_type_f32 = TypePointer(spv::StorageClass::PhysicalStorageBuffer, F32[1]);
         physical_pointer_type_u64 = TypePointer(spv::StorageClass::PhysicalStorageBuffer, U64);
         if (profile.support_int8) {
@@ -242,14 +243,9 @@ EmitContext::SpirvAttribute EmitContext::GetAttributeInfo(AmdGpu::NumberFormat f
 
 Id EmitContext::GetBufferSize(const u32 sharp_idx) {
     // Can this be done with memory access? Like we do now with ReadConst
-    const auto& srt_flatbuf = buffers[flatbuf_index];
-    ASSERT(srt_flatbuf.buffer_type == BufferType::Flatbuf);
-    const auto [id, pointer_type] = srt_flatbuf.Alias(PointerType::U32);
-
-    const auto rsrc1{
-        OpLoad(U32[1], OpAccessChain(pointer_type, id, u32_zero_value, ConstU32(sharp_idx + 1)))};
-    const auto rsrc2{
-        OpLoad(U32[1], OpAccessChain(pointer_type, id, u32_zero_value, ConstU32(sharp_idx + 2)))};
+    ASSERT(buffers[flatbuf_index].buffer_type == BufferType::Flatbuf);
+    const auto rsrc1{EmitFlatbufferLoad(ConstU32(sharp_idx + 1))};
+    const auto rsrc2{EmitFlatbufferLoad(ConstU32(sharp_idx + 2))};
 
     const auto stride{OpBitFieldUExtract(U32[1], rsrc1, ConstU32(16u), ConstU32(14u))};
     const auto num_records{rsrc2};
@@ -260,7 +256,7 @@ Id EmitContext::GetBufferSize(const u32 sharp_idx) {
 }
 
 void EmitContext::DefineBufferProperties() {
-    if (hw_stage == HwStage::Compute && info.uses_direct) {
+    if (hw_stage == HwStage::Compute && info.uses_direct && !profile.bindless) {
         // The per-dispatch table is immutable. Load scalar-pointer entries in the prologue
         // so their IDs dominate all uses, including dynamic constant reads inside loops.
         direct_table_words.resize(4 + info.buffers.size() * 4);
@@ -274,7 +270,7 @@ void EmitContext::DefineBufferProperties() {
             }
         }
     }
-    if (!profile.needs_buffer_offsets) {
+    if (!profile.needs_buffer_offsets || profile.bindless) { // FEAT-SGT-082: exact addresses
         return;
     }
     for (u32 i = 0; i < buffers.size(); i++) {
@@ -1095,7 +1091,8 @@ EmitContext::BufferSpv EmitContext::DefineBuffer(bool is_written, bool is_cohere
 
 void EmitContext::DefineBuffers() {
     const auto stage = static_cast<u32>(info.sw_stage);
-    if (stage >= StageBufferOffsetCount.size() || info.buffers.size() > StageBufferOffsetCount[stage]) {
+    if (!profile.bindless && // FEAT-SGT-082: no push offsets
+        (stage >= StageBufferOffsetCount.size() || info.buffers.size() > StageBufferOffsetCount[stage])) {
         throw Common::RecoverableFailure{"Shader exceeds its stage's push-offset range"};
     }
     for (const auto& desc : info.buffers) {
@@ -1118,6 +1115,11 @@ void EmitContext::DefineBuffers() {
 
         // Define aliases depending on the shader usage.
         auto& spv_buffer = buffers.emplace_back(binding.buffer++, desc.buffer_type);
+        spv_buffer.coherent = is_coherent;
+        if (profile.bindless) {
+            // FEAT-SGT-082: no buffer variables; BufferPointer reads the stage's table.
+            continue;
+        }
         if (True(desc.used_types & IR::Type::U64)) {
             spv_buffer.Alias(PointerType::U64) =
                 DefineBuffer(desc.is_written, is_coherent, 3, desc.buffer_type, U64);
@@ -1277,12 +1279,18 @@ void EmitContext::DefineImagesAndSamplers() {
             pointee_type = TypeArray(pointee_type, ConstU32(num_bindings));
         }
 
+        Id id{};
+        if (profile.bindless) {
+            // FEAT-SGT-082: read from the heap (ImagePointer).
+            BindlessHeapVariable(image_type, is_storage);
+        } else {
         const Id pointer_type{TypePointer(spv::StorageClass::UniformConstant, pointee_type)};
-        const Id id{AddGlobalVariable(pointer_type, spv::StorageClass::UniformConstant)};
+        id = AddGlobalVariable(pointer_type, spv::StorageClass::UniformConstant);
         Decorate(id, spv::Decoration::Binding, binding.unified);
         binding.unified += num_bindings;
         Decorate(id, spv::Decoration::DescriptorSet, Backend::StageSet(u32(sw_stage))); // SHD-002
         Name(id, fmt::format("{}_{}{}", hw_stage, "img", images.size()));
+        }
         images.push_back({
             .data_types = &data_types,
             .id = id,
@@ -1294,7 +1302,9 @@ void EmitContext::DefineImagesAndSamplers() {
             .native_cube = image_desc.post_op == SharpFetchPostOp::NativeCubeSampling,
             .mip_fallback_mode = mip_fallback_mode,
         });
-        interfaces.push_back(id);
+        if (Sirit::ValidId(id)) {
+            interfaces.push_back(id);
+        }
     }
     if (std::ranges::any_of(info.images,
                             [](const ImageResource& image) { return image.is_atomic; })) {
@@ -1306,6 +1316,18 @@ void EmitContext::DefineImagesAndSamplers() {
     }
     sampler_type = TypeSampler();
     sampler_pointer_type = TypePointer(spv::StorageClass::UniformConstant, sampler_type);
+    if (profile.bindless) {
+        // FEAT-SGT-082: the heap's sampler array (binding 2).
+        heap_samplers = AddGlobalVariable(
+            TypePointer(spv::StorageClass::UniformConstant, TypeRuntimeArray(sampler_type)),
+            spv::StorageClass::UniformConstant);
+        Decorate(heap_samplers, spv::Decoration::Binding, 2U);
+        Decorate(heap_samplers, spv::Decoration::DescriptorSet, 0U);
+        Name(heap_samplers, "heap_samplers");
+        interfaces.push_back(heap_samplers);
+        samplers.resize(info.samplers.size());
+        return;
+    }
     for (const auto& samp_desc : info.samplers) {
         const Id id{AddGlobalVariable(sampler_pointer_type, spv::StorageClass::UniformConstant)};
         Decorate(id, spv::Decoration::Binding, binding.unified++);
@@ -1466,6 +1488,12 @@ Id EmitContext::DirectTableWord(u32 index) {
     if (index < direct_table_words.size() && Sirit::ValidId(direct_table_words[index])) {
         return direct_table_words[index];
     }
+    if (profile.bindless) {
+        // FEAT-SGT-082: the stage's table, at the address in the push constants.
+        const Id address = OpIAdd(U64, BindlessTableAddress(), Constant(U64, u64{index} * 4));
+        return OpLoad(U32[1], OpConvertUToPtr(physical_pointer_type_u32, address),
+                      spv::MemoryAccessMask::Aligned, 4u);
+    }
     const auto& table = buffers[direct_table_index];
     const auto [id, pointer_type] = table.Alias(PointerType::U32);
     return OpLoad(U32[1], OpAccessChain(pointer_type, id, u32_zero_value, ConstU32(index)));
@@ -1507,7 +1535,8 @@ Id EmitContext::DefineDirectTranslate() {
 }
 
 bool EmitContext::IsDirectBuffer(u32 handle) const {
-    return info.uses_direct && handle < info.buffers.size() &&
+    // FEAT-SGT-082: bindless reads take BufferPointer, which picks the direct path per row.
+    return !profile.bindless && info.uses_direct && handle < info.buffers.size() &&
            info.buffers[handle].IsDirectEligible();
 }
 
@@ -1637,10 +1666,7 @@ Id EmitContext::DefineGetBdaPointer() {
     // Get page BDA
     const auto page{OpShiftRightLogical(U64, address, caching_pagebits)};
     const auto page32{OpUConvert(U32[1], page)};
-    const auto& bda_buffer{buffers[bda_pagetable_index]};
-    const auto [bda_buffer_id, bda_pointer_type] = bda_buffer.Alias(PointerType::U64);
-    const auto bda_ptr{OpAccessChain(bda_pointer_type, bda_buffer_id, u32_zero_value, page32)};
-    const auto bda{OpLoad(U64, bda_ptr)};
+    const auto bda{BufferLoad(BufferPointer(u32(bda_pagetable_index), PointerType::U64, page32, false), U64)};
 
     // Check if page is GPU cached
     const auto is_fault{OpIEqual(U1[1], bda, u64_zero_value)};
@@ -1649,16 +1675,13 @@ Id EmitContext::DefineGetBdaPointer() {
 
     // First time acces, mark as fault
     AddLabel(fault_label);
-    const auto& fault_buffer{buffers[fault_buffer_index]};
-    const auto [fault_buffer_id, fault_pointer_type] = fault_buffer.Alias(PointerType::U32);
     const auto page_div32{OpShiftRightLogical(U32[1], page32, ConstU32(5U))};
     const auto page_mod32{OpBitwiseAnd(U32[1], page32, ConstU32(31U))};
     const auto page_mask{OpShiftLeftLogical(U32[1], u32_one_value, page_mod32)};
-    const auto fault_ptr{
-        OpAccessChain(fault_pointer_type, fault_buffer_id, u32_zero_value, page_div32)};
-    const auto fault_value{OpLoad(U32[1], fault_ptr)};
+    const auto fault_ptr{BufferPointer(u32(fault_buffer_index), PointerType::U32, page_div32, true)};
+    const auto fault_value{BufferLoad(fault_ptr, U32[1])};
     const auto fault_value_masked{OpBitwiseOr(U32[1], fault_value, page_mask)};
-    OpStore(fault_ptr, fault_value_masked);
+    BufferStore(fault_ptr, fault_value_masked);
 
     // Return null pointer
     const auto fallback_result{u64_zero_value};
@@ -1706,6 +1729,141 @@ Id EmitContext::DefineReadConst(bool dynamic) {
     OpReturnValue(result);
     OpFunctionEnd();
     return func;
+}
+
+// FEAT-SGT-082: bindless mode.
+Id EmitContext::BindlessTableAddress() {
+    // The stage's table address: 8 bytes of the push block's offset area (stage set * 8 + 16).
+    const u32 set = Backend::StageSet(u32(sw_stage));
+    const Id ptr_type = TypePointer(spv::StorageClass::PushConstant, U32[1]);
+    const Id member = ConstU32(PushData::BufOffsetIndex + set / 2);
+    const u32 comp = (set % 2) * 2;
+    const Id lo = OpLoad(U32[1], OpAccessChain(ptr_type, push_data_block, member, ConstU32(comp)));
+    const Id hi =
+        OpLoad(U32[1], OpAccessChain(ptr_type, push_data_block, member, ConstU32(comp + 1)));
+    return OpBitwiseOr(U64, OpUConvert(U64, lo),
+                       OpShiftLeftLogical(U64, OpUConvert(U64, hi), ConstU32(32U)));
+}
+
+EmitContext::BufferElement EmitContext::BufferPointer(u32 handle, PointerType alias, Id index,
+                                                      bool write) {
+    const auto& buffer = buffers[handle];
+    if (!profile.bindless) {
+        const auto [id, pointer_type] = buffer.Alias(alias);
+        const Id zero = alias == PointerType::U64 ? u64_zero_value : u32_zero_value;
+        return {OpAccessChain(pointer_type, id, zero, index), 0, false};
+    }
+    u32 shift{};
+    Id physical{};
+    switch (alias) {
+    case PointerType::U8:
+        shift = 0, physical = physical_pointer_type_u8;
+        break;
+    case PointerType::U16:
+        shift = 1, physical = physical_pointer_type_u16;
+        break;
+    case PointerType::U32:
+        shift = 2, physical = physical_pointer_type_u32;
+        break;
+    case PointerType::F32:
+        shift = 2, physical = physical_pointer_type_f32;
+        break;
+    case PointerType::U64:
+        shift = 3, physical = physical_pointer_type_u64;
+        break;
+    default:
+        UNREACHABLE_MSG("FEAT-SGT-082: buffer alias {}", u32(alias));
+    }
+    ASSERT_MSG(Sirit::ValidId(physical), "FEAT-SGT-082: no physical pointer type for alias {}",
+               u32(alias));
+    const u32 bytes = 1u << shift;
+    const u32 entry = TableEntry(handle);
+    const Id byte = shift == 0 ? index : OpShiftLeftLogical(U32[1], index, ConstU32(shift));
+    const Id base = DirectTableAddress(entry);
+    const Id size = DirectTableWord(entry + 2);
+    const Id end = OpIAdd(U32[1], byte, ConstU32(bytes));
+    const Id in_bounds = OpLogicalAnd(U1[1], OpULessThanEqual(U1[1], end, size),
+                                      OpUGreaterThanEqual(U1[1], end, byte));
+    const Id address = OpIAdd(U64, base, OpUConvert(U64, byte));
+    // Outside the buffer: reads see the zero page (row 0), writes go to the sink (row 1).
+    const Id outside = DirectTableAddress(write ? 4 : 2);
+    Id device = OpSelect(U64, in_bounds, address, outside);
+    if (!write && Sirit::ValidId(direct_translate) && info.uses_direct &&
+        handle < info.buffers.size() && info.buffers[handle].IsDirectEligible()) {
+        // Mode 1: a guest address, through the direct-memory page table.
+        const Id mode = DirectTableWord(entry + 3);
+        const Id guest = OpFunctionCall(U64, direct_translate,
+                                        OpSelect(U64, in_bounds, address, u64_zero_value));
+        device = OpSelect(U64, OpIEqual(U1[1], mode, u32_one_value), guest, device);
+    }
+    return {OpConvertUToPtr(physical, device), std::min(bytes, 4u), buffer.coherent};
+}
+
+Id EmitContext::BufferLoad(const BufferElement& element, Id type) {
+    if (element.align == 0) {
+        return OpLoad(type, element.pointer);
+    }
+    if (element.is_volatile) {
+        return OpLoad(type, element.pointer,
+                      spv::MemoryAccessMask::Aligned | spv::MemoryAccessMask::Volatile,
+                      element.align);
+    }
+    return OpLoad(type, element.pointer, spv::MemoryAccessMask::Aligned, element.align);
+}
+
+void EmitContext::BufferStore(const BufferElement& element, Id value) {
+    if (element.align == 0) {
+        OpStore(element.pointer, value);
+    } else if (element.is_volatile) {
+        OpStore(element.pointer, value,
+                spv::MemoryAccessMask::Aligned | spv::MemoryAccessMask::Volatile, element.align);
+    } else {
+        OpStore(element.pointer, value, spv::MemoryAccessMask::Aligned, element.align);
+    }
+}
+
+Id EmitContext::BindlessHeapVariable(Id image_type, bool storage) {
+    for (const auto& [type, is_storage, variable] : heap_variables) {
+        if (type == image_type.value && is_storage == storage) {
+            return variable;
+        }
+    }
+    // One runtime array per image type, all on the heap's sampled (0) or storage (1) binding.
+    const Id variable = AddGlobalVariable(
+        TypePointer(spv::StorageClass::UniformConstant, TypeRuntimeArray(image_type)),
+        spv::StorageClass::UniformConstant);
+    Decorate(variable, spv::Decoration::Binding, storage ? 1U : 0U);
+    Decorate(variable, spv::Decoration::DescriptorSet, 0U);
+    Name(variable, fmt::format("heap_{}{}", storage ? "storage" : "sampled", heap_variables.size()));
+    interfaces.push_back(variable);
+    heap_variables.emplace_back(image_type.value, storage, variable);
+    return variable;
+}
+
+Id EmitContext::ImagePointer(u32 image, Id lod) {
+    const auto& texture = images[image];
+    const Id single = TypePointer(spv::StorageClass::UniformConstant, texture.image_type);
+    if (!profile.bindless) {
+        return Sirit::ValidId(lod) ? OpAccessChain(single, texture.id, lod) : texture.id;
+    }
+    Id slot = DirectTableWord(ImageWord(image));
+    if (Sirit::ValidId(lod)) {
+        slot = OpIAdd(U32[1], slot, lod); // mip fallback: consecutive slots
+    }
+    return OpAccessChain(single, BindlessHeapVariable(texture.image_type, texture.is_storage), slot);
+}
+
+Id EmitContext::LoadImage(u32 image) {
+    return OpLoad(images[image].image_type, ImagePointer(image));
+}
+
+Id EmitContext::LoadSampler(u32 sampler) {
+    if (!profile.bindless) {
+        return OpLoad(sampler_type, samplers[sampler]);
+    }
+    const Id slot = DirectTableWord(SamplerWord(sampler));
+    return OpLoad(sampler_type,
+                  OpAccessChain(sampler_pointer_type, heap_samplers, slot));
 }
 
 void EmitContext::DefineFunctions() {

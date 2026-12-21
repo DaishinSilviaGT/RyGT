@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: Copyright 2025-2026 shadPS4 Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#include "common/bindless_switch.h"
 #include <cstdlib>
 #include <fstream>
 #include <stdexcept>
@@ -311,6 +312,10 @@ void DataBase::Open() {
                 if (const char* env = std::getenv("SHADGT_BRANCH_OFF_DESCRIPTORS");
                     env && env[0] == '0') {
                     parts += ", branch-off descriptors read";
+                }
+                // FEAT-SGT-082: bindless translations (table and heap, no stage sets).
+                if (Common::BindlessOn()) {
+                    parts += ", bindless";
                 }
                 // PERF-GTS-473: direct buffer reads that share one branch per run of reads.
                 if (Shader::Backend::SPIRV::DirectLoadGroupsEnabled()) {

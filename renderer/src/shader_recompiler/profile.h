@@ -116,6 +116,9 @@ struct Profile {
     bool needs_unorm_fixup{};
     bool needs_clip_distance_emulation{};
     bool supports_shader_stencil_export{};
+    /// FEAT-SGT-082 (SHADGT_BINDLESS=1): buffers through the per-stage table of device addresses,
+    /// pictures and samplers through the heap (set 0); no per-stage descriptor sets.
+    bool bindless{};
     /// DIAG-GTS-459 (SHADGT_DIAG_LDS_READS=1): GPU address of 64 slots of two u32 counters a hull
     /// shader's emulated LDS reads add to (reads, reads outside the patch); 0: off.
     u64 lds_read_counters{};

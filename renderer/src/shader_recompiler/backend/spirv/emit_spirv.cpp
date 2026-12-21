@@ -516,7 +516,12 @@ void SetupCapabilities(const Info& info, const Profile& profile, const RuntimeIn
     } else if (stage == SwStage::Geometry && info.stores.GetAny(IR::Attribute::ViewportIndex)) {
         ctx.AddCapability(spv::Capability::MultiViewport);
     }
-    if (info.uses_dma || info.uses_direct ||
+    if (profile.bindless && (!info.images.empty() || !info.samplers.empty())) {
+        // FEAT-SGT-082: the heap's runtime arrays, indexed by slots read from the table.
+        ctx.AddCapability(spv::Capability::RuntimeDescriptorArray);
+        ctx.AddExtension("SPV_EXT_descriptor_indexing");
+    }
+    if (info.uses_dma || info.uses_direct || profile.bindless ||
         (stage == SwStage::TessellationControl && runtime_info.sw.tcs.lds_emulation != 0) ||
         ((stage == SwStage::TessellationEval || stage == SwStage::TessellationControl) &&
          profile.TesDump(info.pgm_hash))) { // FIX-227

@@ -192,13 +192,9 @@ public:
     }
 
     Id EmitFlatbufferLoad(Id flatbuf_offset) {
-        const auto& flatbuf_buffer{buffers[flatbuf_index]};
-        ASSERT(flatbuf_buffer.binding >= 0 && flatbuf_buffer.buffer_type == BufferType::Flatbuf);
-        const auto [flatbuf_buffer_id, flatbuf_pointer_type] =
-            flatbuf_buffer.aliases[u32(PointerType::U32)];
-        const auto ptr{
-            OpAccessChain(flatbuf_pointer_type, flatbuf_buffer_id, u32_zero_value, flatbuf_offset)};
-        return OpLoad(U32[1], ptr);
+        ASSERT(buffers[flatbuf_index].buffer_type == BufferType::Flatbuf);
+        return BufferLoad(BufferPointer(u32(flatbuf_index), PointerType::U32, flatbuf_offset, false),
+                          U32[1]);
     }
 
     Info& info;
@@ -359,6 +355,7 @@ public:
     struct BufferDefinition {
         u32 binding;
         BufferType buffer_type;
+        bool coherent = false; ///< FEAT-SGT-082: bindless accesses are volatile
         std::array<Id, u32(PointerSize::NumClass)> offsets;
         std::array<BufferSpv, u32(PointerType::NumAlias)> aliases;
 
@@ -389,6 +386,36 @@ public:
     Id physical_pointer_type_u8;
     Id physical_pointer_type_u16;
     size_t direct_table_index{}; // D2
+    /// FEAT-SGT-082 (Profile::bindless): an element of a buffer. In bindless mode a physical
+    /// pointer from the stage's table (row TableEntry(handle): base, size, mode), out-of-bounds
+    /// reads pointing at the zero page and writes at the sink; else an access chain into the SSBO.
+    struct BufferElement {
+        Id pointer;
+        u32 align; ///< 0: an SSBO access chain
+        bool is_volatile;
+    };
+    /// The first table word of a buffer's row (bindless: after row 0 and row 1).
+    u32 TableEntry(u32 handle) const {
+        return (profile.bindless ? 8u : 4u) + handle * 4u;
+    }
+    /// Bindless: the table word holding image binding i's heap slot, and sampler j's.
+    u32 ImageWord(u32 image) const {
+        return 8u + u32(info.buffers.size()) * 4u + image;
+    }
+    u32 SamplerWord(u32 sampler) const {
+        return 8u + u32(info.buffers.size()) * 4u + u32(info.images.size()) + sampler;
+    }
+    BufferElement BufferPointer(u32 handle, PointerType alias, Id index, bool write);
+    Id BufferLoad(const BufferElement& element, Id type);
+    void BufferStore(const BufferElement& element, Id value);
+    /// A pointer to image binding image (mip fallback: + lod), loaded or for a texel pointer.
+    Id ImagePointer(u32 image, Id lod = {});
+    Id LoadImage(u32 image);
+    Id LoadSampler(u32 sampler);
+    Id BindlessTableAddress();
+    Id BindlessHeapVariable(Id image_type, bool storage);
+    std::vector<std::tuple<u32, bool, Id>> heap_variables; ///< (image type, storage, variable)
+    Id heap_samplers{};
     std::vector<Id> direct_table_words; ///< entry-point IDs; helpers are emitted before these
     Id direct_translate{};
     bool IsDirectBuffer(u32 handle) const;
