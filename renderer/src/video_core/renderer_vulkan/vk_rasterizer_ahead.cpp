@@ -173,6 +173,8 @@ Rasterizer::SelectedPipelinePtr Rasterizer::SelectPipelineAhead(
     selected.vertex_sgpr_offset = indirect ? indirect->vertex_sgpr_offset : 0;
     selected.instance_sgpr_offset = indirect ? indirect->instance_sgpr_offset : 0;
     selected.quad_tess_pipeline = nullptr;
+    selected.seen_tag = 0; // FEAT-SGT-083
+    selected.retained_verify = false;
     std::unique_lock lk{pipeline_cache.LookupMutex()};
     selected.pipeline = pipeline_cache.GetGraphicsPipelineUnlocked(indirect ? *indirect : DrawIndirectParams{
         .vertex_sgpr_offset = 0,
@@ -298,6 +300,8 @@ Rasterizer::SelectedPipelinePtr Rasterizer::SelectComputePipelineAhead() {
     selected.pipeline = nullptr;
     selected.indirect = false;
     selected.is_compute = true;
+    selected.seen_tag = 0; // FEAT-SGT-083
+    selected.retained_verify = false;
     std::scoped_lock lk{pipeline_cache.LookupMutex()};
     selected.compute = pipeline_cache.GetComputePipeline(true);
     if (pipeline_cache.TakeComputeDeferred()) {

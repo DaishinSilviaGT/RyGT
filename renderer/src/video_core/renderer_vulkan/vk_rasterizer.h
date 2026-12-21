@@ -110,6 +110,11 @@ public:
         bool indirect{};
         u16 vertex_sgpr_offset{};
         u32 instance_sgpr_offset{};
+        /// FEAT-SGT-083: the draw's identity tag as SelectSeenAhead saw it (0: none), for the
+        /// recorder's retained draws.
+        u64 seen_tag{};
+        /// FEAT-SGT-083: SHADGT_RETAINED_AB's verify phase (the recorder checks its hits).
+        bool retained_verify{};
     };
     /// PERF-GT7-125: a selection stays where it was made (about 1.4 KB of stage arrays); the
     /// command thread, the draw's job and the recycler pass its pointer. By value it was moved

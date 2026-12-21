@@ -1899,6 +1899,15 @@ private:
             VideoCore::ImageViewInfo view_info;
         };
         std::vector<MissingPicture> missing_pictures;
+        /// FEAT-SGT-083: a retained draw (kept by its identity tag across frames, never put in
+        /// the shards): the tag, the frame it last drew, the sampler border colour base it was
+        /// worked out with, and its images and push block as committed (RecordDraw changes both
+        /// in place: feedback layouts, depth snapshots, sample locations).
+        u64 retained_tag = 0;
+        u64 retained_frame = 0;
+        u64 retained_border = 0;
+        boost::container::static_vector<vk::DescriptorImageInfo, Shader::NUM_IMAGES> retained_images;
+        Shader::PushData retained_push{};
         void Reset();
     };
     /// OPT-010: the guest ranges whose region or mirror was made or dropped, by sequence number
@@ -1989,6 +1998,37 @@ private:
     std::vector<PreparedDraw*> binder_held;
     PreparedDraw* binding_prepared = nullptr;
     void ReleaseBinderHeld();
+    /// FEAT-SGT-083 (M2, SHADGT_RETAINED_DRAWS=1): the recorder's retained draws, a native
+    /// game's draw list. A draw with an identity tag (FEAT-SGT-079/080) keeps its bindings as a
+    /// prepared draw the recorder made itself; the same tag's next draw commits it (the checks
+    /// and the ordered part of OPT-010) instead of binding again. Recorder only, under mutex.
+    struct RetainedDraws {
+        tsl::robin_map<u64, PreparedDraw*> by_tag;
+        u64 swept_frame = 0;
+        /// 0 hits, 1 made, 2 not made (the prepare refused), 3 refused to keep (writes,
+        /// uploads not from user data), 4 commit turned down, 5 vertices turned down, 6 other
+        /// pipeline, 7 border colour, 8 dropped unused, 9 no tag, 10..17 the commit's reasons;
+        /// SHADGT_RETAINED_VERIFY=1: 18 hits checked, 19 full bind failed, 20 buffers, 21
+        /// images, 22 table rows or push offsets, 23 pictures differed.
+        std::array<u64, 24> counts{};
+        std::chrono::steady_clock::time_point since{};
+    };
+    /// The lookups of PrepareJobDraw into p (false: some binding needs the recorder).
+    bool FillPrepared(PreparedDraw& p, const AmdGpu::Regs& regs, const GraphicsPipeline& pipeline,
+                      std::span<const Shader::Info* const> stages, bool is_indexed,
+                      u32 index_offset);
+    /// SHADGT_RETAINED_VERIFY=1: the full bind beside a hit's committed bindings, compared.
+    void VerifyRetained(const PreparedDraw& kept, const AmdGpu::Regs& regs,
+                        const GraphicsPipeline& pipeline);
+    RetainedDraws retained;
+    static bool RetainedDrawsOn();
+    /// Makes a retained draw for the draw being recorded (nullptr when it can't be kept).
+    PreparedDraw* MakeRetained(u64 tag, const AmdGpu::Regs& regs, const GraphicsPipeline& pipeline,
+                               std::shared_ptr<const void> keepalive, bool is_indexed,
+                               u32 index_offset);
+    void DropRetained(PreparedDraw* draw);
+    void SweepRetained();
+    u32 commit_rejected = 0; ///< FEAT-SGT-083: why CommitPrepared last said no
     /// FIX-GTS-393: the recorder, for parallel recording: whether `info` (buffer info
     /// `info_index` of the prepared draw) binds bytes of the arena that hold until the GPU ran
     /// the list being recorded (their segments are marked for it again).

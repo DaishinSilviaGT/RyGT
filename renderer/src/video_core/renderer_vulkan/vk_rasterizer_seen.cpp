@@ -258,7 +258,19 @@ struct Rasterizer::SeenTable {
     bool phase_on{true};
     bool verify_phase{}; ///< SHADGT_SEEN_AB: the fifth phase of each cycle verifies
     u32 phase_index{};
+    /// FEAT-SGT-083 (SHADGT_RETAINED_AB=1 with SHADGT_SEEN_AB): the phases turn the recorder's
+    /// retained draws on and off (and check them in the fifth) while seen-select stays on.
+    bool retained_phase{true};
+    bool retained_verify{};
 };
+
+static bool RetainedAb() {
+    static const bool on = [] {
+        const char* v = std::getenv("SHADGT_RETAINED_AB");
+        return v && v[0] == '1';
+    }();
+    return on;
+}
 
 bool Rasterizer::SeenSelectOn() {
     static const bool on = EnvOn("SHADGT_SEEN_SELECT");
@@ -302,7 +314,9 @@ void Rasterizer::SeenWindow(SeenTable& t, bool force_line) {
                 "FEAT-SGT-080: seen phase {} ({}) {:.2f} ms a frame, {} frames; a frame: draws "
                 "{:.0f} hits {:.0f}; check {:.2f} us a hit, full {:.2f} us a miss, select {:.2f} ms; "
                 "recorded {:.0f} not {:.0f} rehash {:.0f}; verified {} failed {} flat {}",
-                t.phase_index, t.verify_phase ? "verify" : t.phase_on ? "on" : "off",
+                t.phase_index,
+                RetainedAb() ? (t.retained_verify ? "retained verify" : t.retained_phase ? "retained on" : "retained off")
+                             : t.verify_phase ? "verify" : t.phase_on ? "on" : "off",
                 frames ? seconds * 1000.0 / frames : 0.0, frames, s.draws * per_frame,
                 s.hits * per_frame, s.hits ? s.hit_ticks / ticks_per_us / s.hits : 0.0,
                 misses ? s.miss_ticks / ticks_per_us / misses : 0.0,
@@ -328,6 +342,12 @@ void Rasterizer::SeenWindow(SeenTable& t, bool force_line) {
         const u32 in_cycle = t.phase_index % 5;
         t.phase_on = in_cycle == 1 || in_cycle == 3 || in_cycle == 4;
         t.verify_phase = in_cycle == 4;
+        if (RetainedAb()) { // FEAT-SGT-083
+            t.retained_phase = t.phase_on;
+            t.retained_verify = t.verify_phase;
+            t.phase_on = true;
+            t.verify_phase = false;
+        }
     }
 }
 
@@ -375,7 +395,10 @@ Rasterizer::SelectedPipelinePtr Rasterizer::SelectSeenAhead(u64 tag, bool& regs_
         // Lives as long as the rasterizer (the process): it holds pipeline keepalives, which the
         // pipeline cache's own teardown never waits for.
         seen_table = new SeenTable{};
-        if (std::getenv("SHADGT_SEEN_AB")) seen_table->phase_on = false;
+        if (std::getenv("SHADGT_SEEN_AB")) {
+            seen_table->phase_on = RetainedAb(); // FEAT-SGT-083: seen-select stays on
+            seen_table->retained_phase = !RetainedAb();
+        }
     }
     auto& t = *seen_table;
     if (const u64 unmaps = g_guest_unmaps.load(std::memory_order_acquire); unmaps != t.fetch_unmaps) {
@@ -553,6 +576,8 @@ Rasterizer::SelectedPipelinePtr Rasterizer::SelectSeenAhead(u64 tag, bool& regs_
         selected.keepalive[0] = rec.keepalive;
         selected.keepalive[1].reset();
         selected.keepalive[2].reset();
+        selected.seen_tag = t.retained_phase ? tag : 0; // FEAT-SGT-083
+        selected.retained_verify = t.retained_verify;
         rec.last_use = __rdtsc();
         rec.pipeline->NoteRetentionUse(t.coarse_now);
         ++t.hits_unscanned;
@@ -603,6 +628,7 @@ Rasterizer::SelectedPipelinePtr Rasterizer::SelectSeenAhead(u64 tag, bool& regs_
                 }
             }
             RecycleSelectedPipeline(std::move(snapshot));
+            if (full) full->seen_tag = t.retained_phase ? tag : 0; // FEAT-SGT-083
             return full;
         }
         return snapshot;
@@ -691,7 +717,9 @@ Rasterizer::SelectedPipelinePtr Rasterizer::SelectSeenAhead(u64 tag, bool& regs_
     } else {
         ++t.stats.not_recorded;
         ++t.stats.refused[refused];
-    }    if (stats_on) t.stats.miss_ticks += __rdtsc() - start;
+    }
+    if (full) full->seen_tag = t.retained_phase ? tag : 0; // FEAT-SGT-083
+    if (stats_on) t.stats.miss_ticks += __rdtsc() - start;
     return full;
 }
 

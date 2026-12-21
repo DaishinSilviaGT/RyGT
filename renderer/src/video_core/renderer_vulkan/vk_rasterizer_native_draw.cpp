@@ -1064,6 +1064,21 @@ void NativeRenderer::RecordDraw(bool is_indexed, u32 index_offset, const Indirec
         Native::OrderedTiming::NotePrepared(prepared ? Native::OrderedTiming::PreparedFound
                                                      : Native::OrderedTiming::PreparedMissing);
     }
+    // FEAT-SGT-083 (M2): the draw's identity tag, for its retained draw (plain direct draws).
+    static const bool retained_on = RetainedDrawsOn();
+    u64 retained_tag = 0;
+    bool retained_verify = false;
+    if (retained_on && !prepared && !indirect && !quad_list && !world_hud && !use_game_taa && !binder &&
+        !r.FrameDumpCollecting()) {
+        const auto* selection = r.Rec().selected_pipeline;
+        retained_tag = selection && !selection->is_quad_list && !selection->indirect ? selection->seen_tag : 0;
+        static const bool verify_env = [] {
+            const char* env = std::getenv("SHADGT_RETAINED_VERIFY");
+            return env && env[0] == '1';
+        }();
+        retained_verify = retained_tag && (verify_env || selection->retained_verify);
+        retained.counts[9] += retained_tag == 0;
+    }
     if (!late_bound_done.empty()) { // PERF-GTS-398
         for (PreparedDraw* done : late_bound_done) FreePrepared(done);
         late_bound_done.clear();
@@ -1818,6 +1833,40 @@ void NativeRenderer::RecordDraw(bool is_indexed, u32 index_offset, const Indirec
             }
         }
     }
+    // FEAT-SGT-083 (M2): the tag's retained draw, else one made now; committed below as a
+    // prepared draw is (its checks, then the ordered part), instead of binding again.
+    PreparedDraw* retained_draw = nullptr;
+    bool retained_made = false;
+    u64 retained_generation = 0;
+    if (retained_tag && !prepared && !widen_flat && !temporal.display_draw_now) {
+        SweepRetained();
+        retained_generation = registry->Generation(); // read before the checks
+        if (const auto it = retained.by_tag.find(retained_tag); it != retained.by_tag.end()) {
+            PreparedDraw* const kept = it->second;
+            if (kept->pipeline != pipeline) {
+                ++retained.counts[6];
+                DropRetained(kept);
+            } else if (kept->retained_border != u64(regs.ta_bc_base.Address())) {
+                ++retained.counts[7];
+                DropRetained(kept);
+            } else {
+                kept->bindings.images = kept->retained_images;
+                kept->bindings.push = kept->retained_push;
+                kept->bindings.key_layout = nullptr;
+                retained_draw = kept;
+            }
+        }
+        if (!retained_draw) {
+            retained_draw = MakeRetained(retained_tag, regs, *pipeline, pipeline_owner, is_indexed,
+                                         index_offset);
+            if (retained_draw) {
+                retained.by_tag[retained_tag] = retained_draw;
+                retained_made = true;
+                ++retained.counts[1];
+            }
+        }
+        prepared = retained_draw;
+    }
     // OPT-010: the bindings the job thread worked out ahead, when they hold.
     bool from_prepared = false;
     bool buffer_freshness_certified = false;
@@ -1848,6 +1897,28 @@ void NativeRenderer::RecordDraw(bool is_indexed, u32 index_offset, const Indirec
     }
     if (from_prepared) {
         Native::OrderedTiming::NotePrepared(Native::OrderedTiming::PreparedUsed);
+    }
+    if (retained_draw) { // FEAT-SGT-083
+        if (!from_prepared) {
+            ++retained.counts[4];
+            ++retained.counts[10 + std::min<u32>(commit_rejected, 7)];
+            DropRetained(retained_draw);
+            prepared = nullptr;
+            retained_draw = nullptr;
+        } else {
+            if (retained_made) {
+                retained_draw->retained_images = retained_draw->bindings.images;
+                retained_draw->retained_push = retained_draw->bindings.push;
+            } else {
+                ++retained.counts[0];
+                if (retained_verify) VerifyRetained(*retained_draw, regs, *pipeline);
+            }
+            if (retained_draw->has_vertices && !prepared_vertices_valid) ++retained.counts[5];
+            // What the next commit checks from: the changes since these checks.
+            retained_draw->image_generation = retained_generation;
+            retained_draw->buffer_seq = buffer_freshness_seq;
+            retained_draw->retained_frame = frame;
+        }
     }
     DrawBindings& b = from_prepared ? prepared->bindings : NextBindings();
     binding_prepared = from_prepared ? prepared : nullptr; // FEAT-SGT-022: its binds may go to the binder
