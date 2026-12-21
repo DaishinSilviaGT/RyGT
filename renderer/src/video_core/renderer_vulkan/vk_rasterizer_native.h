@@ -1906,6 +1906,10 @@ private:
         u64 retained_tag = 0;
         u64 retained_frame = 0;
         u64 retained_border = 0;
+        /// What its in-place buffer answers also stood on, as PERF-SGT-457's memo has it: the
+        /// imported views' epoch and the end of the game's per-frame memory (the cuts).
+        u64 retained_views = 0;
+        u64 retained_cut = 0;
         boost::container::static_vector<vk::DescriptorImageInfo, Shader::NUM_IMAGES> retained_images;
         Shader::PushData retained_push{};
         void Reset();
@@ -2009,9 +2013,14 @@ private:
         /// uploads not from user data), 4 commit turned down, 5 vertices turned down, 6 other
         /// pipeline, 7 border colour, 8 dropped unused, 9 no tag, 10..17 the commit's reasons;
         /// SHADGT_RETAINED_VERIFY=1: 18 hits checked, 19 full bind failed, 20 buffers, 21
-        /// images, 22 table rows or push offsets, 23 pictures differed.
-        std::array<u64, 24> counts{};
+        /// images, 22 table rows or push offsets, 23 pictures differed, 27 vertices differed;
+        /// 24 dropped for the imported views' epoch, 25 for the per-frame cut, 26 not made
+        /// (backing off after commits turned down in a row).
+        std::array<u64, 28> counts{};
         std::chrono::steady_clock::time_point since{};
+        /// By key (tag and pipeline): commits turned down in a row, and the frame before
+        /// which no retained draw is made for it again.
+        tsl::robin_map<u64, std::pair<u32, u64>> backoff;
     };
     /// The lookups of PrepareJobDraw into p (false: some binding needs the recorder).
     bool FillPrepared(PreparedDraw& p, const AmdGpu::Regs& regs, const GraphicsPipeline& pipeline,
@@ -2019,7 +2028,8 @@ private:
                       u32 index_offset);
     /// SHADGT_RETAINED_VERIFY=1: the full bind beside a hit's committed bindings, compared.
     void VerifyRetained(const PreparedDraw& kept, const AmdGpu::Regs& regs,
-                        const GraphicsPipeline& pipeline);
+                        const GraphicsPipeline& pipeline, bool is_indexed, u32 index_offset,
+                        bool vertices_committed);
     RetainedDraws retained;
     static bool RetainedDrawsOn();
     /// Makes a retained draw for the draw being recorded (nullptr when it can't be kept).

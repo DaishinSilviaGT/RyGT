@@ -1833,21 +1833,31 @@ void NativeRenderer::RecordDraw(bool is_indexed, u32 index_offset, const Indirec
             }
         }
     }
-    // FEAT-SGT-083 (M2): the tag's retained draw, else one made now; committed below as a
-    // prepared draw is (its checks, then the ordered part), instead of binding again.
+    // FEAT-SGT-083 (M2): the retained draw for the tag and pipeline, else one made now;
+    // committed below as a prepared draw is (its checks, then the ordered part), instead of
+    // binding again.
     PreparedDraw* retained_draw = nullptr;
     bool retained_made = false;
     u64 retained_generation = 0;
-    if (retained_tag && !prepared && !widen_flat && !temporal.display_draw_now) {
+    const u64 retained_key =
+        retained_tag ^ (reinterpret_cast<u64>(pipeline) * 0x9E3779B97F4A7C15ull);
+    if (retained_tag && !prepared && !widen_flat && !temporal.display_draw_now &&
+        pipeline->LdsEmulation() == 0) { // FIX-229: not with the hull shader's LDS emulation
         SweepRetained();
         retained_generation = registry->Generation(); // read before the checks
-        if (const auto it = retained.by_tag.find(retained_tag); it != retained.by_tag.end()) {
+        if (const auto it = retained.by_tag.find(retained_key); it != retained.by_tag.end()) {
             PreparedDraw* const kept = it->second;
             if (kept->pipeline != pipeline) {
                 ++retained.counts[6];
                 DropRetained(kept);
             } else if (kept->retained_border != u64(regs.ta_bc_base.Address())) {
                 ++retained.counts[7];
+                DropRetained(kept);
+            } else if (kept->retained_views != VideoCore::DirectMemory::ImportedViewEpoch()) {
+                ++retained.counts[24];
+                DropRetained(kept);
+            } else if (kept->retained_cut != PerFrameEnd()) {
+                ++retained.counts[25];
                 DropRetained(kept);
             } else {
                 kept->bindings.images = kept->retained_images;
@@ -1857,10 +1867,12 @@ void NativeRenderer::RecordDraw(bool is_indexed, u32 index_offset, const Indirec
             }
         }
         if (!retained_draw) {
-            retained_draw = MakeRetained(retained_tag, regs, *pipeline, pipeline_owner, is_indexed,
-                                         index_offset);
-            if (retained_draw) {
-                retained.by_tag[retained_tag] = retained_draw;
+            const auto backing_off = retained.backoff.find(retained_key);
+            if (backing_off != retained.backoff.end() && frame < backing_off->second.second) {
+                ++retained.counts[26];
+            } else if ((retained_draw = MakeRetained(retained_key, regs, *pipeline, pipeline_owner,
+                                                     is_indexed, index_offset))) {
+                retained.by_tag[retained_key] = retained_draw;
                 retained_made = true;
                 ++retained.counts[1];
             }
@@ -1902,6 +1914,10 @@ void NativeRenderer::RecordDraw(bool is_indexed, u32 index_offset, const Indirec
         if (!from_prepared) {
             ++retained.counts[4];
             ++retained.counts[10 + std::min<u32>(commit_rejected, 7)];
+            // Turned down twice in a row: none made for a while (longer each time).
+            auto& [streak, until] = retained.backoff[retained_key];
+            ++streak;
+            until = streak >= 2 ? frame + (u64{30} << std::min<u32>(streak, 6)) : 0;
             DropRetained(retained_draw);
             prepared = nullptr;
             retained_draw = nullptr;
@@ -1911,7 +1927,11 @@ void NativeRenderer::RecordDraw(bool is_indexed, u32 index_offset, const Indirec
                 retained_draw->retained_push = retained_draw->bindings.push;
             } else {
                 ++retained.counts[0];
-                if (retained_verify) VerifyRetained(*retained_draw, regs, *pipeline);
+                if (retained_verify) {
+                    VerifyRetained(*retained_draw, regs, *pipeline, is_indexed, index_offset,
+                                   prepared_vertices_valid);
+                }
+                if (!retained.backoff.empty()) retained.backoff.erase(retained_key);
             }
             if (retained_draw->has_vertices && !prepared_vertices_valid) ++retained.counts[5];
             // What the next commit checks from: the changes since these checks.
