@@ -2083,14 +2083,7 @@ void NativeRenderer::PushBindless(const Pipeline& pipeline, vk::PipelineBindPoin
         b.failed = true;
         return;
     }
-    // Destroyed views and samplers leave the heap before any lookup (their handle values may
-    // come back for new objects).
-    static thread_local std::vector<u64> dead;
-    if (Native::DeadHandles::Take(dead)) {
-        g_buffer_size_epoch.fetch_add(1, std::memory_order_release);
-    } else {
-        dead.clear();
-    }
+
     const u64 zero_page = bindless_pages->GpuAddress();
     const u64 sink = zero_page + 32_KB;
     auto* const memory = r.buffer_cache.GetDirectMemory();
@@ -2193,8 +2186,12 @@ void NativeRenderer::PushBindless(const Pipeline& pipeline, vk::PipelineBindPoin
     }
     slots.resize(handles.size());
     // As DropLongSets: the open list may read a dropped slot, so it frees after that list ran.
-    heap->Slots(dead, handles, kinds, slots, r.scheduler.CurrentTick() + 1,
-                [this](u64 tick) { return r.scheduler.IsFree(tick); });
+    // Destroyed views and samplers leave the heap before the lookup (their handle values may
+    // come back for new objects); a thread's own answers serve while none died.
+    if (heap->Slots(handles, kinds, slots, r.scheduler.CurrentTick() + 1,
+                    [this](u64 tick) { return r.scheduler.IsFree(tick); })) {
+        g_buffer_size_epoch.fetch_add(1, std::memory_order_release); // buffers died too
+    }
     for (size_t i = 0; i < where.size(); ++i) {
         tables[where[i].first][where[i].second] = slots[i];
     }
@@ -2207,9 +2204,19 @@ void NativeRenderer::PushBindless(const Pipeline& pipeline, vk::PipelineBindPoin
     }
     const auto stage_flags =
         pipeline.IsCompute() ? vk::ShaderStageFlagBits::eCompute : AllGraphicsStageBits;
+    // The heap stays bound across the list's pipelines (one compatible layout per bind point);
+    // bound again after the list, a host pass or a shader-object bind forgot it.
     const vk::DescriptorSet heap_set = heap->Set();
-    s.cmd.bindDescriptorSets(bind_point, pipeline.GetLayout(), 0, heap_set, {});
-    s.cmd.pushConstants(pipeline.GetLayout(), stage_flags, 0u, sizeof(b.push), &b.push);
+    const vk::PipelineLayout layout = pipeline.GetLayout();
+    if (std::exchange(s.binding_commands_stale, false)) {
+        s.binding_commands.Invalidate();
+    }
+    s.binding_commands.Prepare(layout, u32(bind_point), 0, s.pipelines.InvalidationEpoch());
+    if (!s.binding_commands.SameSet(0, heap_set)) {
+        s.cmd.bindDescriptorSets(bind_point, layout, 0, heap_set, {});
+        s.binding_commands.NoteSet(0, heap_set);
+    }
+    s.cmd.pushConstants(layout, stage_flags, 0u, sizeof(b.push), &b.push);
 }
 
 void NativeRenderer::PushBindingsWith(const Pipeline& pipeline, vk::PipelineBindPoint bind_point,

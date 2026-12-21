@@ -2423,6 +2423,7 @@ void GraphicsPipeline::BuildDescSetLayout(bool preloading) {
         set_layouts = {};
         set_layouts[0] = heap->Layout();
         num_sets = 1;
+        shared_layout = heap->GraphicsLayout();
         return;
     }    // SHD-002: one set per stage, its bindings numbered from 0.
     std::array<boost::container::small_vector<vk::DescriptorSetLayoutBinding, 32>,

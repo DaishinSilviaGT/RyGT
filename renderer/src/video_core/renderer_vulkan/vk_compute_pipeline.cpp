@@ -87,6 +87,7 @@ ComputePipeline::ComputePipeline(const Instance& instance, Scheduler& scheduler,
     const auto device = instance.GetDevice();
     if (heap) {
         set_layouts[0] = heap->Layout(); // FEAT-SGT-082: the heap, not the stage's own set
+        shared_layout = heap->ComputeLayout();
     } else {
     auto [descriptor_set_result, descriptor_set] =
         device.createDescriptorSetLayoutUnique(desc_layout_ci);

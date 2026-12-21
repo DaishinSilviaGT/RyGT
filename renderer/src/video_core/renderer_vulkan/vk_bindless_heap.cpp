@@ -74,19 +74,27 @@ BindlessHeap::BindlessHeap(vk::Device device_) : device{device_} {
         LOG_ERROR(Render_Vulkan, "FEAT-SGT-082: the heap's set failed: {}", vk::to_string(result));
         return;
     }
-    const vk::PushConstantRange push_range{.stageFlags = vk::ShaderStageFlagBits::eAll,
-                                           .offset = 0,
-                                           .size = sizeof(Shader::PushData)};
-    const vk::PipelineLayoutCreateInfo pipeline_layout_ci{.setLayoutCount = 1,
-                                                          .pSetLayouts = &layout,
-                                                          .pushConstantRangeCount = 1,
-                                                          .pPushConstantRanges = &push_range};
-    if (auto [result, made] = device.createPipelineLayout(pipeline_layout_ci);
-        result == vk::Result::eSuccess) {
-        pipeline_layout = made;
-    } else {
-        LOG_ERROR(Render_Vulkan, "FEAT-SGT-082: the bindless pipeline layout failed: {}",
-                  vk::to_string(result));
+    // The push ranges of the pipelines' own layouts (vk_graphics_pipeline, vk_compute_pipeline).
+    const auto make_layout = [&](vk::ShaderStageFlags stages, vk::PipelineLayout& out) {
+        const vk::PushConstantRange push_range{
+            .stageFlags = stages, .offset = 0, .size = sizeof(Shader::PushData)};
+        const vk::PipelineLayoutCreateInfo pipeline_layout_ci{.setLayoutCount = 1,
+                                                              .pSetLayouts = &layout,
+                                                              .pushConstantRangeCount = 1,
+                                                              .pPushConstantRanges = &push_range};
+        if (auto [result, made] = device.createPipelineLayout(pipeline_layout_ci);
+            result == vk::Result::eSuccess) {
+            out = made;
+            return true;
+        }
+        LOG_ERROR(Render_Vulkan, "FEAT-SGT-082: a bindless pipeline layout failed");
+        return false;
+    };
+    if (!make_layout(vk::ShaderStageFlagBits::eVertex | vk::ShaderStageFlagBits::eTessellationControl |
+                         vk::ShaderStageFlagBits::eTessellationEvaluation |
+                         vk::ShaderStageFlagBits::eGeometry | vk::ShaderStageFlagBits::eFragment,
+                     graphics_layout) ||
+        !make_layout(vk::ShaderStageFlagBits::eCompute, compute_layout)) {
         return;
     }
     // Slot 0 of each array: a null descriptor (robustness2 nullDescriptor), for unbound handles.
@@ -130,7 +138,8 @@ BindlessHeap* BindlessHeap::Get(vk::Device device) {
 }
 
 BindlessHeap::~BindlessHeap() {
-    if (pipeline_layout) device.destroyPipelineLayout(pipeline_layout);
+    if (graphics_layout) device.destroyPipelineLayout(graphics_layout);
+    if (compute_layout) device.destroyPipelineLayout(compute_layout);
     if (default_sampler) device.destroySampler(default_sampler);
     if (pool) device.destroyDescriptorPool(pool);
     if (layout) device.destroyDescriptorSetLayout(layout);
@@ -168,12 +177,65 @@ u32 BindlessHeap::Allocate(Kind kind, u64 current_tick, const std::function<bool
     return 0;
 }
 
-void BindlessHeap::Slots(std::span<const u64> dead, std::span<const u64> handles,
-                         std::span<const u8> kinds, std::span<u32> out, u64 current_tick,
+namespace {
+/// A recorder thread's answers: (handle << 2 | kind) -> slot, of one drop sequence.
+struct SlotCache {
+    static constexpr u32 Size = 2048;
+    std::array<std::pair<u64, u32>, Size> entries{};
+    u64 sequence = ~0ull;
+    static u32 Index(u64 key) {
+        return u32((key >> 4) ^ (key >> 15) ^ (key >> 27)) & (Size - 1);
+    }
+};
+thread_local SlotCache t_slots;
+} // namespace
+
+bool BindlessHeap::Slots(std::span<const u64> handles, std::span<const u8> kinds,
+                         std::span<u32> out, u64 current_tick,
                          const std::function<bool(u64)>& tick_done) {
+    SlotCache& cache = t_slots;
+    // Without the lock: nothing died since this thread's answers and nothing is being dropped.
+    if (!Native::DeadHandles::pending.load(std::memory_order_acquire)) {
+        const u64 sequence = drop_sequence.load(std::memory_order_acquire);
+        if (!(sequence & 1)) {
+            if (cache.sequence != sequence) {
+                cache.entries.fill({});
+                cache.sequence = sequence;
+            }
+            bool all = true;
+            for (size_t i = 0; i < handles.size(); ++i) {
+                if (handles[i] == 0) {
+                    out[i] = 0;
+                    continue;
+                }
+                const u64 key = handles[i] << 2 | kinds[i];
+                const auto& entry = cache.entries[SlotCache::Index(key)];
+                if (entry.first != key) {
+                    all = false;
+                    break;
+                }
+                out[i] = entry.second;
+            }
+            if (all && drop_sequence.load(std::memory_order_acquire) == sequence) {
+                return false;
+            }
+        }
+    }
     std::scoped_lock lock{mutex};
-    if (!dead.empty()) {
-        Drop(dead, current_tick);
+    static thread_local std::vector<u64> dead;
+    bool died = false;
+    if (Native::DeadHandles::pending.load(std::memory_order_acquire)) {
+        drop_sequence.fetch_add(1, std::memory_order_acq_rel); // odd: dropping
+        if (Native::DeadHandles::Take(dead)) {
+            died = true;
+            Drop(dead, current_tick);
+        }
+        drop_sequence.fetch_add(1, std::memory_order_acq_rel);
+    }
+    if (const u64 sequence = drop_sequence.load(std::memory_order_acquire);
+        cache.sequence != sequence) {
+        cache.entries.fill({});
+        cache.sequence = sequence;
     }
     static thread_local std::vector<vk::DescriptorImageInfo> infos;
     static thread_local std::vector<vk::WriteDescriptorSet> writes;
@@ -187,7 +249,8 @@ void BindlessHeap::Slots(std::span<const u64> dead, std::span<const u64> handles
             out[i] = 0;
             continue;
         }
-        const auto [it, made] = slots.try_emplace(handle << 2 | kind, 0u);
+        const u64 key = handle << 2 | kind;
+        const auto [it, made] = slots.try_emplace(key, 0u);
         if (made) {
             const u32 slot = Allocate(kind, current_tick, tick_done);
             if (slot == 0) {
@@ -213,11 +276,13 @@ void BindlessHeap::Slots(std::span<const u64> dead, std::span<const u64> handles
             ++stats.written;
         }
         out[i] = it->second;
+        cache.entries[SlotCache::Index(key)] = {key, it->second};
     }
     if (!writes.empty()) {
         // infos is reserved to the handle count: the pointers above stay valid.
         device.updateDescriptorSets(writes, {});
     }
+    return died;
 }
 
 BindlessHeap::Stats BindlessHeap::TakeStats() {

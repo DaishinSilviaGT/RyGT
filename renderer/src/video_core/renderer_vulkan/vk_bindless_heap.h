@@ -4,6 +4,7 @@
 #pragma once
 
 #include <array>
+#include <atomic>
 #include <deque>
 #include <functional>
 #include <mutex>
@@ -42,19 +43,24 @@ public:
     vk::DescriptorSet Set() const {
         return set;
     }
-    /// The one pipeline layout of every bindless pipeline (the heap and the push block).
-    vk::PipelineLayout PipelineLayout() const {
-        return pipeline_layout;
+    /// The layout every bindless graphics (compute) pipeline is used with: the heap and the
+    /// push block. Each pipeline's own layout is made the same way, so they are compatible and
+    /// the heap stays bound across pipelines.
+    vk::PipelineLayout GraphicsLayout() const {
+        return graphics_layout;
+    }
+    vk::PipelineLayout ComputeLayout() const {
+        return compute_layout;
     }
     bool Valid() const {
-        return set && pipeline_layout;
+        return set && graphics_layout && compute_layout;
     }
 
     /// The slots of a draw's views and samplers (a null handle: slot 0), any recorder thread.
-    /// `dead`: handles destroyed since the last call (Native::DeadHandles), dropped first.
-    void Slots(std::span<const u64> dead, std::span<const u64> handles,
-               std::span<const u8> kinds, std::span<u32> slots, u64 current_tick,
-               const std::function<bool(u64)>& tick_done);
+    /// Handles destroyed since the last call (Native::DeadHandles) are dropped first. A thread's
+    /// own cache answers without the lock while nothing was dropped. True when handles died.
+    bool Slots(std::span<const u64> handles, std::span<const u8> kinds, std::span<u32> slots,
+               u64 current_tick, const std::function<bool(u64)>& tick_done);
 
     struct Stats {
         u64 written = 0, dropped = 0, full = 0;
@@ -70,7 +76,10 @@ private:
     vk::DescriptorSetLayout layout{};
     vk::DescriptorPool pool{};
     vk::DescriptorSet set{};
-    vk::PipelineLayout pipeline_layout{};
+    vk::PipelineLayout graphics_layout{};
+    vk::PipelineLayout compute_layout{};
+    /// Odd while handles are dropped; a thread's cache holds answers of one even value.
+    std::atomic<u64> drop_sequence{0};
     vk::Sampler default_sampler{}; ///< sampler slot 0
 
     std::mutex mutex;
