@@ -2458,8 +2458,21 @@ bool NativeRenderer::KeepFlats(PreparedDraw& kept, const Pipeline& pipeline, Dra
 
 bool NativeRenderer::PushKeptTables(PreparedDraw& kept, DrawBindings& b, u64 inputs) {
     BindlessHeap* const heap = BindlessHeap::Get(r.instance.GetDevice());
-    if (kept.kept_tables == ~0u || !heap || kept.kept_inputs != inputs || !heap->SlotsHold(kept.kept_drop) ||
-        (!kept.uploads.empty() && !(kept.kept_flat_same && kept.kept_flats != ~0u))) {
+    auto& miss = retained.kept_miss;
+    if (kept.kept_tables == ~0u || !heap) {
+        ++miss[0];
+        return false;
+    }
+    if (kept.kept_inputs != inputs) {
+        ++miss[1];
+        return false;
+    }
+    if (!heap->SlotsHold(kept.kept_drop)) {
+        ++miss[2];
+        return false;
+    }
+    if (!kept.uploads.empty() && !(kept.kept_flat_same && kept.kept_flats != ~0u)) {
+        ++miss[kept.kept_flats != ~0u ? 3 : 4];
         return false;
     }
     for (u32 set = 0; set < kept.kept_places.size(); ++set) {

@@ -2033,6 +2033,8 @@ private:
         /// 28 kept tables bound as they were, 29 tables built and kept, 30 built for the list
         /// only, 31 kept tables that differed from tables built again (verify).
         std::array<u64, 32> counts{};
+        std::array<u64, 11> refused_why{}; ///< FillPrepared's no, by its reason
+        std::array<u64, 5> kept_miss{};    ///< kept tables not bound: why
         std::chrono::steady_clock::time_point since{};
         /// By key (tag and pipeline): commits turned down in a row, and the frame before
         /// which no retained draw is made for it again.

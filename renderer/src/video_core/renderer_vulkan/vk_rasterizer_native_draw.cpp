@@ -1902,6 +1902,12 @@ void NativeRenderer::RecordDraw(bool is_indexed, u32 index_offset, const Indirec
                 retained.by_tag[retained_key] = retained_draw;
                 retained_made = true;
                 ++retained.counts[1];
+            } else {
+                // Not keepable (mostly for good: what it binds): not tried again for a while,
+                // longer each time, so a refused draw costs one bind, not two, each frame.
+                auto& [streak, until] = retained.backoff[retained_key];
+                ++streak;
+                until = frame + (u64{60} << std::min<u32>(streak, 5));
             }
         }
         prepared = retained_draw;
