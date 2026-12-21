@@ -1924,7 +1924,13 @@ private:
         std::vector<u32> kept_words;
         std::vector<u8> kept_flat;
         u64 kept_drop = ~u64{0};
-        u64 kept_inputs = 0; ///< what the tables were built from (buffers, rows, images)
+        std::array<u64, 3> kept_inputs{}; ///< what the tables were built from: buffers, rows, images
+        /// FEAT-SGT-083: where the buffer part of its bindings ends (writes, sets: PrepareBuffers
+        /// runs before PrepareTextures), its vertex ranges, and each stage's sharps without the
+        /// buffers' addresses: a draw whose buffers moved has only that part done again.
+        u32 buffer_writes_mark = 0, buffer_sets_mark = 0;
+        std::vector<std::pair<VAddr, VAddr>> retained_vertex_ranges;
+        std::array<u64, Shader::MaxStageTypes> retained_shapes{};
         bool kept_flat_same = false; ///< this draw's flattened user data are kept_flat
         void Reset();
     };
@@ -2031,10 +2037,15 @@ private:
         /// 24 dropped for the imported views' epoch, 25 for the per-frame cut, 26 not made
         /// (backing off after commits turned down in a row).
         /// 28 kept tables bound as they were, 29 tables built and kept, 30 built for the list
-        /// only, 31 kept tables that differed from tables built again (verify).
-        std::array<u64, 32> counts{};
+        /// only, 31 kept tables that differed from tables built again (verify), 32 buffers
+        /// moved and done again, 33 doing them again refused, 34 sharps other than buffer
+        /// addresses changed.
+        std::array<u64, 35> counts{};
+        /// Recorder time (ns) and draws: 0 retained hits, 1 draws binding in full; the commit
+        /// or bind, and PushBindless.
+        std::array<u64, 2> bind_ns{}, push_ns{}, timed{};
         std::array<u64, 11> refused_why{}; ///< FillPrepared's no, by its reason
-        std::array<u64, 5> kept_miss{};    ///< kept tables not bound: why
+        std::array<u64, 7> kept_miss{};    ///< kept tables not bound: why
         std::chrono::steady_clock::time_point since{};
         /// By key (tag and pipeline): commits turned down in a row, and the frame before
         /// which no retained draw is made for it again.
@@ -2077,10 +2088,15 @@ private:
     bool binding_retained_verify = false; ///< its kept tables are built again and compared
     /// In PushBindless: the retained draw's kept tables put in the push block when they still
     /// hold (false: built again, then StoreKeptTables).
-    bool PushKeptTables(PreparedDraw& kept, DrawBindings& b, u64 inputs);
+    bool PushKeptTables(PreparedDraw& kept, DrawBindings& b, const std::array<u64, 3>& inputs);
     bool StoreKeptTables(PreparedDraw& kept, DrawBindings& b,
-                         std::span<const std::vector<u32>> tables, u32 used, u64 inputs,
-                         bool check);
+                         std::span<const std::vector<u32>> tables, u32 used,
+                         const std::array<u64, 3>& inputs, bool check);
+    /// FEAT-SGT-083: the stage's sharps as StageHash has them, without the buffers' addresses.
+    static u64 StageShapeHash(const Shader::Info& info);
+    /// The retained draw's buffer part worked out again (its buffers moved; its pictures and
+    /// samplers stand). False: it can't be kept as it is now.
+    bool RebufferRetained(PreparedDraw& p, const AmdGpu::Regs& regs, const GraphicsPipeline& pipeline);
     /// Before the tables are built: the retained draw's flattened user data moved to kept
     /// memory (false: left where the commit uploaded them).
     bool KeepFlats(PreparedDraw& kept, const Pipeline& pipeline, DrawBindings& b);

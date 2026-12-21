@@ -1,4 +1,5 @@
 // REFACTOR-SGT-308: NativeRenderer's buffer and texture bindings, long-lived sets and late binding, moved from vk_rasterizer_native.cpp.
+#include <chrono>
 #include "video_core/renderer_vulkan/vk_rasterizer_native_internal.h"
 #include "common/bindless_switch.h"
 #include "video_core/renderer_vulkan/vk_bindless_heap.h"
@@ -2110,9 +2111,10 @@ void NativeRenderer::PushBindless(const Pipeline& pipeline, vk::PipelineBindPoin
         binding_retained && &binding_retained->bindings == &b ? binding_retained : nullptr;
     const u64 l1_address = r.buffer_cache.GetDirectMemory() ? r.buffer_cache.GetDirectMemory()->L1Address() : 0;
     const auto inputs_of = [&] {
-        // What the tables are made of (the layouts too: changed rarely, and only a rebuild).
-        u64 h = XXH3_64bits_withSeed(b.buffers.data(), b.buffers.size() * sizeof(b.buffers[0]), l1_address);
-        h = XXH3_64bits_withSeed(b.bindless_rows.data(), b.bindless_rows.size() * sizeof(b.bindless_rows[0]), h);
+        // What the tables are made of: buffers, rows, pictures and samplers.
+        std::array<u64, 3> parts{};
+        parts[0] = XXH3_64bits_withSeed(b.buffers.data(), b.buffers.size() * sizeof(b.buffers[0]), l1_address);
+        parts[1] = XXH3_64bits(b.bindless_rows.data(), b.bindless_rows.size() * sizeof(b.bindless_rows[0]));
         static thread_local std::vector<u64> image_words;
         image_words.clear();
         for (const auto& image : b.images) {
@@ -2120,8 +2122,21 @@ void NativeRenderer::PushBindless(const Pipeline& pipeline, vk::PipelineBindPoin
             image_words.push_back(u64(VkSampler(image.sampler)));
             image_words.push_back(u64(image.imageLayout));
         }
-        return XXH3_64bits_withSeed(image_words.data(), image_words.size() * sizeof(u64), h);
+        parts[2] = XXH3_64bits(image_words.data(), image_words.size() * sizeof(u64));
+        return parts;
     };
+    // FEAT-SGT-083: this table work's time, retained hits apart from the others.
+    struct PushTimer {
+        u64* total;
+        std::chrono::steady_clock::time_point start;
+        ~PushTimer() {
+            if (total) {
+                *total += u64(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                  std::chrono::steady_clock::now() - start).count());
+            }
+        }
+    } push_timer{RetainedDrawsOn() && !pipeline.IsCompute() ? &retained.push_ns[kept ? 0 : 1] : nullptr,
+                 std::chrono::steady_clock::now()};
     bool check_kept = false;
     if (kept && PushKeptTables(*kept, b, inputs_of())) {
         ++retained.counts[28];
@@ -2133,7 +2148,7 @@ void NativeRenderer::PushBindless(const Pipeline& pipeline, vk::PipelineBindPoin
     }
     const bool keep_tables = kept && KeepFlats(*kept, pipeline, b);
     if (kept && !check_kept) ++retained.counts[keep_tables ? 29 : 30];
-    const u64 kept_inputs = keep_tables ? inputs_of() : 0;
+    const std::array<u64, 3> kept_inputs = keep_tables ? inputs_of() : std::array<u64, 3>{};
 
     const u64 zero_page = bindless_pages->GpuAddress();
     const u64 sink = zero_page + 32_KB;
@@ -2456,23 +2471,26 @@ bool NativeRenderer::KeepFlats(PreparedDraw& kept, const Pipeline& pipeline, Dra
     return true;
 }
 
-bool NativeRenderer::PushKeptTables(PreparedDraw& kept, DrawBindings& b, u64 inputs) {
+bool NativeRenderer::PushKeptTables(PreparedDraw& kept, DrawBindings& b,
+                                    const std::array<u64, 3>& inputs) {
     BindlessHeap* const heap = BindlessHeap::Get(r.instance.GetDevice());
     auto& miss = retained.kept_miss;
     if (kept.kept_tables == ~0u || !heap) {
         ++miss[0];
         return false;
     }
-    if (kept.kept_inputs != inputs) {
-        ++miss[1];
+    if (!kept.uploads.empty() && !(kept.kept_flat_same && kept.kept_flats != ~0u)) {
+        ++miss[kept.kept_flats != ~0u ? 1 : 2];
         return false;
+    }
+    for (u32 part = 0; part < inputs.size(); ++part) {
+        if (kept.kept_inputs[part] != inputs[part]) {
+            ++miss[3 + part];
+            return false;
+        }
     }
     if (!heap->SlotsHold(kept.kept_drop)) {
-        ++miss[2];
-        return false;
-    }
-    if (!kept.uploads.empty() && !(kept.kept_flat_same && kept.kept_flats != ~0u)) {
-        ++miss[kept.kept_flats != ~0u ? 3 : 4];
+        ++miss[6];
         return false;
     }
     for (u32 set = 0; set < kept.kept_places.size(); ++set) {
@@ -2482,8 +2500,8 @@ bool NativeRenderer::PushKeptTables(PreparedDraw& kept, DrawBindings& b, u64 inp
 }
 
 bool NativeRenderer::StoreKeptTables(PreparedDraw& kept, DrawBindings& b,
-                                     std::span<const std::vector<u32>> tables, u32 used, u64 inputs,
-                                     bool check) {
+                                     std::span<const std::vector<u32>> tables, u32 used,
+                                     const std::array<u64, 3>& inputs, bool check) {
     BindlessHeap* const heap = BindlessHeap::Get(r.instance.GetDevice());
     const u64 drop = heap ? heap->DropSequence() : 1;
     if (!heap || (drop & 1)) {

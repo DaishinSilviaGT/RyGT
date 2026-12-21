@@ -1840,6 +1840,10 @@ void NativeRenderer::RecordDraw(bool is_indexed, u32 index_offset, const Indirec
     // binding again.
     PreparedDraw* retained_draw = nullptr;
     bool retained_made = false;
+    bool retained_moved = false; // its buffers done again this draw
+    const bool retained_timed = RetainedDrawsOn();
+    const auto retained_bind_start =
+        retained_timed ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
     u64 retained_generation = 0;
     const u64 retained_key =
         retained_tag ^ (reinterpret_cast<u64>(pipeline) * 0x9E3779B97F4A7C15ull);
@@ -1870,9 +1874,42 @@ void NativeRenderer::RecordDraw(bool is_indexed, u32 index_offset, const Indirec
                 kept->bindings.images = kept->retained_images;
                 kept->bindings.push = kept->retained_push;
                 kept->bindings.key_layout = nullptr;
-                // Its flattened user data as kept: the commit then leaves them bound there.
                 kept->kept_flat_same = false;
-                if (kept->kept_flats != ~0u) {
+                // Its buffers moved, the rest of its sharps as they were (GT7's per-frame
+                // constants): that part is worked out again, the pictures and samplers stand.
+                const auto kept_stages = pipeline->GetStages();
+                bool sharps_same = true;
+                for (u32 i = 0; i < kept_stages.size() && i < kept->stage_hashes.size(); ++i) {
+                    if ((kept_stages[i] ? StageHash(*kept_stages[i]) : 0) != kept->stage_hashes[i]) {
+                        sharps_same = false;
+                        break;
+                    }
+                }
+                bool usable = true;
+                if (!sharps_same) {
+                    bool shape_same = true;
+                    for (u32 i = 0; i < kept_stages.size() && i < kept->retained_shapes.size(); ++i) {
+                        if ((kept_stages[i] ? StageShapeHash(*kept_stages[i]) : 0) != kept->retained_shapes[i]) {
+                            shape_same = false;
+                            break;
+                        }
+                    }
+                    if (!shape_same) {
+                        ++retained.counts[34];
+                        usable = false;
+                    } else if (RebufferRetained(*kept, regs, *pipeline)) {
+                        ++retained.counts[32];
+                        retained_moved = true;
+                    } else {
+                        ++retained.counts[33];
+                        usable = false;
+                    }
+                }
+                if (!usable) {
+                    DropRetained(kept); // made again below (or backed off)
+                } else {
+                // Its flattened user data as kept: the commit then leaves them bound there.
+                if (kept->kept_flats != ~0u && !retained_moved) {
                     const auto stages = pipeline->GetStages();
                     size_t at = 0;
                     bool same = true;
@@ -1891,6 +1928,7 @@ void NativeRenderer::RecordDraw(bool is_indexed, u32 index_offset, const Indirec
                     kept->kept_flat_same = same && at == kept->kept_flat.size();
                 }
                 retained_draw = kept;
+                }
             }
         }
         if (!retained_draw) {
@@ -1955,10 +1993,11 @@ void NativeRenderer::RecordDraw(bool is_indexed, u32 index_offset, const Indirec
             prepared = nullptr;
             retained_draw = nullptr;
         } else {
-            if (retained_made) {
+            if (retained_made || retained_moved) {
                 retained_draw->retained_images = retained_draw->bindings.images;
                 retained_draw->retained_push = retained_draw->bindings.push;
-            } else {
+            }
+            if (!retained_made) {
                 ++retained.counts[0];
                 if (retained_verify) {
                     VerifyRetained(*retained_draw, regs, *pipeline, is_indexed, index_offset,
@@ -2028,6 +2067,13 @@ void NativeRenderer::RecordDraw(bool is_indexed, u32 index_offset, const Indirec
         }
         BindStagesStable(pipeline->GetStages(), regs, false, b);
         clamp = {};
+    }
+    if (retained_timed) { // FEAT-SGT-083: what a retained hit costs against a full bind
+        const u32 slot = from_prepared && retained_draw ? 0 : 1;
+        retained.bind_ns[slot] += u64(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                          std::chrono::steady_clock::now() - retained_bind_start)
+                                          .count());
+        ++retained.timed[slot];
     }
     WritebacksBefore(b); // includes worker-prepared bindings
     if (b.failed) {
