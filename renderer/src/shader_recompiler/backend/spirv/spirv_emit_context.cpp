@@ -270,6 +270,17 @@ void EmitContext::DefineBufferProperties() {
             }
         }
     }
+    if (profile.bindless &&
+        (!info.buffers.empty() || !info.images.empty() || !info.samplers.empty())) {
+        // FEAT-SGT-082: the table is fixed for the draw. Load its address, rows 0-1 and each
+        // buffer's row once in main's first block; code in main reuses them (functions defined
+        // before this point load their own).
+        bindless_table_address = BindlessTableAddress();
+        direct_table_words.resize(SamplerWord(u32(info.samplers.size()))); // rows, slots
+        for (u32 word = 0; word < direct_table_words.size(); ++word) {
+            direct_table_words[word] = DirectTableWord(word);
+        }
+    }
     if (!profile.needs_buffer_offsets || profile.bindless) { // FEAT-SGT-082: exact addresses
         return;
     }
@@ -1301,7 +1312,9 @@ void EmitContext::DefineImagesAndSamplers() {
             .is_storage = is_storage,
             .native_cube = image_desc.post_op == SharpFetchPostOp::NativeCubeSampling,
             .mip_fallback_mode = mip_fallback_mode,
+            .table_word = image_words,
         });
+        image_words += num_bindings;
         if (Sirit::ValidId(id)) {
             interfaces.push_back(id);
         }
@@ -1733,11 +1746,15 @@ Id EmitContext::DefineReadConst(bool dynamic) {
 
 // FEAT-SGT-082: bindless mode.
 Id EmitContext::BindlessTableAddress() {
-    // The stage's table address: 8 bytes of the push block's offset area (stage set * 8 + 16).
-    const u32 set = Backend::StageSet(u32(sw_stage));
+    if (Sirit::ValidId(bindless_table_address)) {
+        return bindless_table_address;
+    }
+    // The stage's table address: 8 bytes of the push block's offset area
+    // (PushData::BindlessTableByte), clear of the checkerboard sample offsets (bytes 12-15).
+    const u32 byte = PushData::BindlessTableByte(Backend::StageSet(u32(sw_stage)));
     const Id ptr_type = TypePointer(spv::StorageClass::PushConstant, U32[1]);
-    const Id member = ConstU32(PushData::BufOffsetIndex + set / 2);
-    const u32 comp = (set % 2) * 2;
+    const Id member = ConstU32(PushData::BufOffsetIndex + byte / 16);
+    const u32 comp = (byte % 16) / 4;
     const Id lo = OpLoad(U32[1], OpAccessChain(ptr_type, push_data_block, member, ConstU32(comp)));
     const Id hi =
         OpLoad(U32[1], OpAccessChain(ptr_type, push_data_block, member, ConstU32(comp + 1)));
@@ -1782,19 +1799,29 @@ EmitContext::BufferElement EmitContext::BufferPointer(u32 handle, PointerType al
     const Id base = DirectTableAddress(entry);
     const Id size = DirectTableWord(entry + 2);
     const Id end = OpIAdd(U32[1], byte, ConstU32(bytes));
-    const Id in_bounds = OpLogicalAnd(U1[1], OpULessThanEqual(U1[1], end, size),
+    Id in_bounds = OpLogicalAnd(U1[1], OpULessThanEqual(U1[1], end, size),
                                       OpUGreaterThanEqual(U1[1], end, byte));
     const Id address = OpIAdd(U64, base, OpUConvert(U64, byte));
+    const bool may_be_guest = info.uses_direct && handle < info.buffers.size() &&
+                              info.buffers[handle].IsDirectEligible();
+    const bool walks = !write && Sirit::ValidId(direct_translate) && may_be_guest;
+    if (!walks) {
+        // A guest address (mode 1) is only read, and only where this shader walks the page
+        // table: elsewhere it counts as outside (zero page, sink).
+        in_bounds = OpLogicalAnd(U1[1], in_bounds,
+                                 OpINotEqual(U1[1], DirectTableWord(entry + 3), u32_one_value));
+    }
     // Outside the buffer: reads see the zero page (row 0), writes go to the sink (row 1).
     const Id outside = DirectTableAddress(write ? 4 : 2);
     Id device = OpSelect(U64, in_bounds, address, outside);
-    if (!write && Sirit::ValidId(direct_translate) && info.uses_direct &&
-        handle < info.buffers.size() && info.buffers[handle].IsDirectEligible()) {
-        // Mode 1: a guest address, through the direct-memory page table.
+    if (walks) {
+        // Mode 1: a guest address, through the direct-memory page table. Only an in-bounds
+        // guest address is walked; anything else walks 0 and is not used.
         const Id mode = DirectTableWord(entry + 3);
+        const Id walk = OpLogicalAnd(U1[1], in_bounds, OpIEqual(U1[1], mode, u32_one_value));
         const Id guest = OpFunctionCall(U64, direct_translate,
-                                        OpSelect(U64, in_bounds, address, u64_zero_value));
-        device = OpSelect(U64, OpIEqual(U1[1], mode, u32_one_value), guest, device);
+                                        OpSelect(U64, walk, address, u64_zero_value));
+        device = OpSelect(U64, walk, guest, device);
     }
     return {OpConvertUToPtr(physical, device), std::min(bytes, 4u), buffer.coherent};
 }
@@ -1846,9 +1873,16 @@ Id EmitContext::ImagePointer(u32 image, Id lod) {
     if (!profile.bindless) {
         return Sirit::ValidId(lod) ? OpAccessChain(single, texture.id, lod) : texture.id;
     }
-    Id slot = DirectTableWord(ImageWord(image));
+    Id slot{};
     if (Sirit::ValidId(lod)) {
-        slot = OpIAdd(U32[1], slot, lod); // mip fallback: consecutive slots
+        // Mip fallback: one slot word per level, the level's at word + lod.
+        const Id word = OpIAdd(U32[1], ConstU32(ImageWord(image)), lod);
+        const Id address = OpIAdd(U64, BindlessTableAddress(),
+                                  OpUConvert(U64, OpShiftLeftLogical(U32[1], word, ConstU32(2U))));
+        slot = OpLoad(U32[1], OpConvertUToPtr(physical_pointer_type_u32, address),
+                      spv::MemoryAccessMask::Aligned, 4u);
+    } else {
+        slot = DirectTableWord(ImageWord(image));
     }
     return OpAccessChain(single, BindlessHeapVariable(texture.image_type, texture.is_storage), slot);
 }

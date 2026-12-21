@@ -19,4 +19,13 @@ inline bool BindlessOn() {
     return on;
 }
 
+/// FEAT-SGT-082 diagnosis (SHADGT_BINDLESS_DUMP=1; off by default): every bindless module is
+/// written once to shadgt-bindless-dump\ next to the game, for spirv-val.
+inline bool BindlessDumpOn() {
+    static const bool on = [] {
+        const char* v = std::getenv("SHADGT_BINDLESS_DUMP");
+        return v && v[0] == '1';
+    }();
+    return on;
+}
 } // namespace Common

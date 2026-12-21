@@ -1,0 +1,233 @@
+// SPDX-FileCopyrightText: Copyright 2026 shadPS4 Emulator Project
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+#include <array>
+#include <functional>
+
+#include <mutex>
+
+#include "common/assert.h"
+#include "common/bindless_switch.h"
+#include "ryty_gpu/native/descriptor_dead_handles.h"
+#include "common/logging/log.h"
+#include "shader_recompiler/resource.h"
+#include "video_core/renderer_vulkan/vk_bindless_heap.h"
+
+namespace Vulkan {
+
+namespace {
+constexpr std::array<u32, 3> Capacity{BindlessHeap::SampledSlots, BindlessHeap::StorageSlots,
+                                      BindlessHeap::SamplerSlots};
+constexpr std::array<vk::DescriptorType, 3> Types{vk::DescriptorType::eSampledImage,
+                                                  vk::DescriptorType::eStorageImage,
+                                                  vk::DescriptorType::eSampler};
+} // namespace
+
+BindlessHeap::BindlessHeap(vk::Device device_) : device{device_} {
+    std::array<vk::DescriptorSetLayoutBinding, 3> bindings{};
+    std::array<vk::DescriptorBindingFlags, 3> flags{};
+    for (u32 i = 0; i < 3; ++i) {
+        bindings[i] = {.binding = i,
+                       .descriptorType = Types[i],
+                       .descriptorCount = Capacity[i],
+                       .stageFlags = vk::ShaderStageFlagBits::eAll};
+        flags[i] = vk::DescriptorBindingFlagBits::eUpdateAfterBind |
+                   vk::DescriptorBindingFlagBits::ePartiallyBound |
+                   vk::DescriptorBindingFlagBits::eUpdateUnusedWhilePending;
+    }
+    const vk::DescriptorSetLayoutBindingFlagsCreateInfo flags_ci{
+        .bindingCount = u32(flags.size()), .pBindingFlags = flags.data()};
+    const vk::DescriptorSetLayoutCreateInfo layout_ci{
+        .pNext = &flags_ci,
+        .flags = vk::DescriptorSetLayoutCreateFlagBits::eUpdateAfterBindPool,
+        .bindingCount = u32(bindings.size()),
+        .pBindings = bindings.data()};
+    if (auto [result, made] = device.createDescriptorSetLayout(layout_ci);
+        result == vk::Result::eSuccess) {
+        layout = made;
+    } else {
+        LOG_ERROR(Render_Vulkan, "FEAT-SGT-082: the heap's set layout failed: {}",
+                  vk::to_string(result));
+        return;
+    }
+    std::array<vk::DescriptorPoolSize, 3> sizes{};
+    for (u32 i = 0; i < 3; ++i) {
+        sizes[i] = {.type = Types[i], .descriptorCount = Capacity[i]};
+    }
+    const vk::DescriptorPoolCreateInfo pool_ci{
+        .flags = vk::DescriptorPoolCreateFlagBits::eUpdateAfterBind,
+        .maxSets = 1,
+        .poolSizeCount = u32(sizes.size()),
+        .pPoolSizes = sizes.data()};
+    if (auto [result, made] = device.createDescriptorPool(pool_ci); result == vk::Result::eSuccess) {
+        pool = made;
+    } else {
+        LOG_ERROR(Render_Vulkan, "FEAT-SGT-082: the heap's pool failed: {}", vk::to_string(result));
+        return;
+    }
+    const vk::DescriptorSetAllocateInfo set_ai{
+        .descriptorPool = pool, .descriptorSetCount = 1, .pSetLayouts = &layout};
+    if (auto [result, made] = device.allocateDescriptorSets(set_ai);
+        result == vk::Result::eSuccess && !made.empty()) {
+        set = made[0];
+    } else {
+        LOG_ERROR(Render_Vulkan, "FEAT-SGT-082: the heap's set failed: {}", vk::to_string(result));
+        return;
+    }
+    const vk::PushConstantRange push_range{.stageFlags = vk::ShaderStageFlagBits::eAll,
+                                           .offset = 0,
+                                           .size = sizeof(Shader::PushData)};
+    const vk::PipelineLayoutCreateInfo pipeline_layout_ci{.setLayoutCount = 1,
+                                                          .pSetLayouts = &layout,
+                                                          .pushConstantRangeCount = 1,
+                                                          .pPushConstantRanges = &push_range};
+    if (auto [result, made] = device.createPipelineLayout(pipeline_layout_ci);
+        result == vk::Result::eSuccess) {
+        pipeline_layout = made;
+    } else {
+        LOG_ERROR(Render_Vulkan, "FEAT-SGT-082: the bindless pipeline layout failed: {}",
+                  vk::to_string(result));
+        return;
+    }
+    // Slot 0 of each array: a null descriptor (robustness2 nullDescriptor), for unbound handles.
+    const vk::DescriptorImageInfo null_image{.imageView = {}, .imageLayout = vk::ImageLayout::eGeneral};
+    if (auto [result, made] = device.createSampler(vk::SamplerCreateInfo{}); result == vk::Result::eSuccess) {
+        default_sampler = made;
+    }
+    const vk::DescriptorImageInfo null_sampler{.sampler = default_sampler};
+    std::array<vk::WriteDescriptorSet, 3> writes{};
+    for (u32 i = 0; i < 2; ++i) {
+        writes[i] = {.dstSet = set,
+                     .dstBinding = i,
+                     .dstArrayElement = 0,
+                     .descriptorCount = 1,
+                     .descriptorType = Types[i],
+                     .pImageInfo = &null_image};
+    }
+    writes[2] = {.dstSet = set,
+                 .dstBinding = 2,
+                 .dstArrayElement = 0,
+                 .descriptorCount = 1,
+                 .descriptorType = Types[2],
+                 .pImageInfo = &null_sampler};
+    device.updateDescriptorSets(default_sampler ? 3u : 2u, writes.data(), 0, nullptr);
+    LOG_WARNING(Render_Vulkan,
+                "FEAT-SGT-082: bindless heap made ({} pictures, {} storage pictures, {} samplers)",
+                SampledSlots, StorageSlots, SamplerSlots);
+}
+
+BindlessHeap* BindlessHeap::Get(vk::Device device) {
+    if (!Common::BindlessOn()) {
+        return nullptr;
+    }
+    static std::once_flag once;
+    static BindlessHeap* heap = nullptr; // lives as long as the device (the process)
+    std::call_once(once, [&] {
+        heap = new BindlessHeap(device);
+        Native::DeadHandles::enabled.store(true, std::memory_order_release);
+    });
+    return heap;
+}
+
+BindlessHeap::~BindlessHeap() {
+    if (pipeline_layout) device.destroyPipelineLayout(pipeline_layout);
+    if (default_sampler) device.destroySampler(default_sampler);
+    if (pool) device.destroyDescriptorPool(pool);
+    if (layout) device.destroyDescriptorSetLayout(layout);
+}
+
+void BindlessHeap::Drop(std::span<const u64> dead, u64 current_tick) {
+    for (const u64 handle : dead) {
+        for (u32 kind = 0; kind < 3; ++kind) {
+            const auto it = slots.find(handle << 2 | kind);
+            if (it == slots.end()) {
+                continue;
+            }
+            // The open list may still read the slot: free once the GPU ran it.
+            retiring[kind].emplace_back(current_tick, it->second);
+            slots.erase(it);
+            ++stats.dropped;
+        }
+    }
+}
+
+u32 BindlessHeap::Allocate(Kind kind, u64 current_tick, const std::function<bool(u64)>& tick_done) {
+    auto& queue = retiring[kind];
+    while (!queue.empty() && queue.front().first < current_tick && tick_done(queue.front().first)) {
+        free[kind].push_back(queue.front().second);
+        queue.pop_front();
+    }
+    if (!free[kind].empty()) {
+        const u32 slot = free[kind].back();
+        free[kind].pop_back();
+        return slot;
+    }
+    if (next[kind] < Capacity[kind]) {
+        return next[kind]++;
+    }
+    return 0;
+}
+
+void BindlessHeap::Slots(std::span<const u64> dead, std::span<const u64> handles,
+                         std::span<const u8> kinds, std::span<u32> out, u64 current_tick,
+                         const std::function<bool(u64)>& tick_done) {
+    std::scoped_lock lock{mutex};
+    if (!dead.empty()) {
+        Drop(dead, current_tick);
+    }
+    static thread_local std::vector<vk::DescriptorImageInfo> infos;
+    static thread_local std::vector<vk::WriteDescriptorSet> writes;
+    infos.clear();
+    writes.clear();
+    infos.reserve(handles.size());
+    for (size_t i = 0; i < handles.size(); ++i) {
+        const u64 handle = handles[i];
+        const Kind kind = Kind(kinds[i]);
+        if (handle == 0) {
+            out[i] = 0;
+            continue;
+        }
+        const auto [it, made] = slots.try_emplace(handle << 2 | kind, 0u);
+        if (made) {
+            const u32 slot = Allocate(kind, current_tick, tick_done);
+            if (slot == 0) {
+                slots.erase(it);
+                ++stats.full;
+                out[i] = 0;
+                continue;
+            }
+            it->second = slot;
+            vk::DescriptorImageInfo& info = infos.emplace_back();
+            if (kind == Sampler) {
+                info.sampler = vk::Sampler{reinterpret_cast<VkSampler>(handle)};
+            } else {
+                info.imageView = vk::ImageView{reinterpret_cast<VkImageView>(handle)};
+                info.imageLayout = vk::ImageLayout::eGeneral;
+            }
+            writes.push_back({.dstSet = set,
+                              .dstBinding = u32(kind),
+                              .dstArrayElement = slot,
+                              .descriptorCount = 1,
+                              .descriptorType = Types[kind],
+                              .pImageInfo = &info});
+            ++stats.written;
+        }
+        out[i] = it->second;
+    }
+    if (!writes.empty()) {
+        // infos is reserved to the handle count: the pointers above stay valid.
+        device.updateDescriptorSets(writes, {});
+    }
+}
+
+BindlessHeap::Stats BindlessHeap::TakeStats() {
+    std::scoped_lock lock{mutex};
+    Stats taken = stats;
+    for (u32 kind = 0; kind < 3; ++kind) {
+        taken.used[kind] = next[kind] - 1 - u32(free[kind].size()) - u32(retiring[kind].size());
+    }
+    stats.written = stats.dropped = stats.full = 0;
+    return taken;
+}
+
+} // namespace Vulkan

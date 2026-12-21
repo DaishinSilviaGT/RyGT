@@ -1,0 +1,86 @@
+// SPDX-FileCopyrightText: Copyright 2026 shadPS4 Emulator Project
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+#pragma once
+
+#include <array>
+#include <deque>
+#include <functional>
+#include <mutex>
+#include <span>
+#include <unordered_map>
+#include <vector>
+
+#include "common/types.h"
+#include "video_core/renderer_vulkan/vk_common.h"
+
+namespace Vulkan {
+
+/// FEAT-SGT-082 (SHADGT_BINDLESS=1): the native renderer's one descriptor heap. Set 0 of every
+/// bindless pipeline: binding 0 sampled images, 1 storage images, 2 samplers, each a large array
+/// (update after bind, partially bound). A picture view or a sampler gets a slot the first time
+/// a draw binds it and keeps it until the view or sampler is destroyed; draws pass slots in their
+/// stage tables, so nothing is written or bound per draw. Slot 0 of each array is null.
+class BindlessHeap {
+public:
+    static constexpr u32 SampledSlots = 65536;
+    static constexpr u32 StorageSlots = 16384;
+    static constexpr u32 SamplerSlots = 8192;
+    enum Kind : u32 { Sampled = 0, Storage = 1, Sampler = 2 };
+
+    /// The device's heap, made at the first call (null when bindless mode is off).
+    static BindlessHeap* Get(vk::Device device);
+
+    explicit BindlessHeap(vk::Device device);
+    ~BindlessHeap();
+    BindlessHeap(const BindlessHeap&) = delete;
+    BindlessHeap& operator=(const BindlessHeap&) = delete;
+
+    vk::DescriptorSetLayout Layout() const {
+        return layout;
+    }
+    vk::DescriptorSet Set() const {
+        return set;
+    }
+    /// The one pipeline layout of every bindless pipeline (the heap and the push block).
+    vk::PipelineLayout PipelineLayout() const {
+        return pipeline_layout;
+    }
+    bool Valid() const {
+        return set && pipeline_layout;
+    }
+
+    /// The slots of a draw's views and samplers (a null handle: slot 0), any recorder thread.
+    /// `dead`: handles destroyed since the last call (Native::DeadHandles), dropped first.
+    void Slots(std::span<const u64> dead, std::span<const u64> handles,
+               std::span<const u8> kinds, std::span<u32> slots, u64 current_tick,
+               const std::function<bool(u64)>& tick_done);
+
+    struct Stats {
+        u64 written = 0, dropped = 0, full = 0;
+        u32 used[3]{};
+    };
+    Stats TakeStats();
+
+private:
+    u32 Allocate(Kind kind, u64 current_tick, const std::function<bool(u64)>& tick_done);
+    void Drop(std::span<const u64> dead, u64 current_tick);
+
+    vk::Device device;
+    vk::DescriptorSetLayout layout{};
+    vk::DescriptorPool pool{};
+    vk::DescriptorSet set{};
+    vk::PipelineLayout pipeline_layout{};
+    vk::Sampler default_sampler{}; ///< sampler slot 0
+
+    std::mutex mutex;
+    /// (handle << 2 | kind) -> slot
+    std::unordered_map<u64, u32> slots;
+    std::array<u32, 3> next{1, 1, 1};
+    std::array<std::vector<u32>, 3> free;
+    /// Slots of destroyed handles, free once the GPU ran the list open when they were dropped.
+    std::array<std::deque<std::pair<u64, u32>>, 3> retiring;
+    Stats stats{};
+};
+
+} // namespace Vulkan

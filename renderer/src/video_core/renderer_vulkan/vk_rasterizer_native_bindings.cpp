@@ -1,5 +1,7 @@
 // REFACTOR-SGT-308: NativeRenderer's buffer and texture bindings, long-lived sets and late binding, moved from vk_rasterizer_native.cpp.
 #include "video_core/renderer_vulkan/vk_rasterizer_native_internal.h"
+#include "common/bindless_switch.h"
+#include "video_core/renderer_vulkan/vk_bindless_heap.h"
 
 namespace Vulkan {
 
@@ -143,9 +145,13 @@ void NativeRenderer::BindBuffers(const Shader::Info& stage, const AmdGpu::Regs& 
                             !Common::DiagnosticsBuilt && !Native::OrderedTiming::Enabled();
     const u64 small_copy_bytes = SmallBufferCopyBytes();
     u32 index = 0;
+    static const bool bindless = Common::BindlessOn();
     for (const auto& desc : stage.buffers) {
         const u32 buffer_index = index++;
         vk::DescriptorBufferInfo info{VK_NULL_HANDLE, 0, VK_WHOLE_SIZE};
+        if (bindless && binding.buffer < b.push.buf_offsets.size()) {
+            b.push.buf_offsets[binding.buffer] = 0; // FEAT-SGT-082: this buffer's adjust, if any
+        }
         if (desc.IsSpecial()) {
             switch (desc.buffer_type) {
             case Shader::BufferType::GdsBuffer:
@@ -193,6 +199,9 @@ void NativeRenderer::BindBuffers(const Shader::Info& stage, const AmdGpu::Regs& 
                     Shader::DirectLearning::NoteBind(stage.pgm_hash, table.subspan(1), [&](u32 slot) {
                         return stage.buffers[slot].IsDirectEligible();
                     });
+                }
+                if (bindless) {
+                    break; // FEAT-SGT-082: the stage's bindless table holds these rows
                 }
                 const u32 bytes = static_cast<u32>(table.size_bytes());
                 const auto [buffer, offset] = UploadBytes(upload_slot + 2, table.data(), bytes, alignment);
@@ -697,6 +706,19 @@ void NativeRenderer::BindBuffers(const Shader::Info& stage, const AmdGpu::Regs& 
             } // PERF-SGT-457
         }
         if(SceneTrace::Id())r.FrameDumpEvent(fmt::format("scene-buffer id={} stage={} program={:#x} binding={} descriptor={} special={} written={} handle={:#x} offset={} range={} direct={}",SceneTrace::Id(),u32(stage.sw_stage),stage.pgm_hash,binding.unified,buffer_index,desc.IsSpecial(),desc.is_written,reinterpret_cast<u64>(static_cast<VkBuffer>(info.buffer)),info.offset,info.range,stage.uses_direct));
+        if (bindless) {
+            // FEAT-SGT-082: where PushBindless finds this buffer.
+            std::array<u32, 4> row{};
+            if (direct && buffer_index < direct_entries.size() && direct_entries[buffer_index][3] != 0) {
+                row = direct_entries[buffer_index];
+                row[3] = 1; // the whole range in place (a prefix snapshot is not used)
+            } else if (info.buffer) {
+                row = {binding.buffer < b.push.buf_offsets.size() ? b.push.buf_offsets[binding.buffer]
+                                                                  : 0u,
+                       0, 0, 2};
+            }
+            b.bindless_rows.push_back(row);
+        }
         b.buffers.push_back(info);
         b.write_sets.push_back(u8(Shader::Backend::StageSet(u32(stage.sw_stage)))); // SHD-002
         b.AppendStorageWrite(binding.unified++, in_place_storage_writes);
@@ -1620,6 +1642,7 @@ void NativeRenderer::LongSetsUpkeep() {
 }
 
 bool NativeRenderer::CanBindLate(const Pipeline& pipeline, DrawBindings& b) {
+    if (Common::BindlessOn()) return false; // FEAT-SGT-082: no sets
     if (!LateBindingsOn() || !LongLivedSetsOn() || b.writes.empty()) return false;
     if (!b.groups_ready) b.PrepareWriteGroups();
     if (b.key_layout != pipeline.GetLayout()) b.PrepareDescriptorKeys(pipeline);
@@ -1953,6 +1976,10 @@ void NativeRenderer::RunBindJob(void* owner, BindJob& job, CommandRing&) {
 
 void NativeRenderer::PushBindings(const Pipeline& pipeline, vk::PipelineBindPoint bind_point,
                                   DrawBindings& b) {
+    if (Common::BindlessOn()) {
+        PushBindless(pipeline, bind_point, b); // FEAT-SGT-082: no sets, no binder
+        return;
+    }
     LongSetsUpkeep();
     Stream& s = Ctx().stream;
     RecordContext& c = Ctx();
@@ -2003,6 +2030,172 @@ void NativeRenderer::PushBindings(const Pipeline& pipeline, vk::PipelineBindPoin
         OT::NoteBinder(OT::BinderInline);
     }
     PushBindingsWith(pipeline, bind_point, b, s, s.cmd, TakeBindInputs(s, b));
+}
+
+namespace {
+/// FEAT-SGT-082: the recorder's last looked-up buffer device addresses, emptied when handles die.
+struct BufferAddressCache {
+    std::array<std::pair<u64, u64>, 128> entries{};
+    u64 epoch = 0;
+    u64 Get(vk::Device device, vk::Buffer buffer) {
+        if (const u64 now = g_buffer_size_epoch.load(std::memory_order_acquire); now != epoch) {
+            entries.fill({});
+            epoch = now;
+        }
+        const u64 handle = u64(VkBuffer(buffer));
+        auto& entry = entries[((handle >> 4) ^ (handle >> 11)) & 127];
+        if (entry.first != handle) {
+            entry = {handle, u64(device.getBufferAddress(vk::BufferDeviceAddressInfo{.buffer = buffer}))};
+        }
+        return entry.second;
+    }
+};
+thread_local BufferAddressCache t_buffer_addresses;
+} // namespace
+
+void NativeRenderer::PushBindless(const Pipeline& pipeline, vk::PipelineBindPoint bind_point,
+                                  DrawBindings& b) {
+    namespace Backend = Shader::Backend;
+    Stream& s = Ctx().stream;
+    const vk::Device vk_device = r.instance.GetDevice();
+    BindlessHeap* const heap = BindlessHeap::Get(vk_device);
+    std::call_once(bindless_pages_once, [&] {
+        // Reads outside a buffer see the first half (zeros); writes outside go to the second.
+        bindless_pages = device->CreateBuffer({.size = 64_KB,
+                                               .usage = Native::Rhi::BufferUsageStorage |
+                                                        Native::Rhi::BufferUsageDeviceAddress,
+                                               .memory = Native::Rhi::MemoryKind::Upload,
+                                               .name = "bindless zero page and sink"});
+        if (bindless_pages && bindless_pages->Mapped()) {
+            std::memset(bindless_pages->Mapped(), 0, 64_KB);
+        }
+        if (ParallelRecordingRequested()) {
+            LOG_ERROR(Render_Vulkan, "FEAT-SGT-082: bindless mode does not support "
+                                     "SHADGT_PARALLEL_RECORDING=1 (pass workers bind sets)");
+        }
+    });
+    if (!heap || !heap->Valid() || !bindless_pages) {
+        b.failed = true;
+        return;
+    }
+    // Destroyed views and samplers leave the heap before any lookup (their handle values may
+    // come back for new objects).
+    static thread_local std::vector<u64> dead;
+    if (Native::DeadHandles::Take(dead)) {
+        g_buffer_size_epoch.fetch_add(1, std::memory_order_release);
+    } else {
+        dead.clear();
+    }
+    const u64 zero_page = bindless_pages->GpuAddress();
+    const u64 sink = zero_page + 32_KB;
+    auto* const memory = r.buffer_cache.GetDirectMemory();
+    const u64 l1 = memory ? memory->L1Address() : 0;
+
+    // Each stage set's table: row 0 {L1, zero page}, row 1 {sink}, a row a buffer, then a slot
+    // word a picture binding and a sampler, in the order the stage's writes were made.
+    static thread_local std::array<std::vector<u32>, Backend::MaxDescriptorSets> tables;
+    static thread_local std::vector<u64> handles;
+    static thread_local std::vector<u8> kinds;
+    static thread_local std::vector<u32> slots;
+    static thread_local std::vector<std::pair<u8, u32>> where;
+    std::array<u32, Backend::MaxDescriptorSets> buffer_count{};
+    std::array<u32, Backend::MaxDescriptorSets> buffer_next{};
+    const auto is_buffer = [](vk::DescriptorType type) {
+        return type == vk::DescriptorType::eStorageBuffer ||
+               type == vk::DescriptorType::eUniformBuffer ||
+               type == vk::DescriptorType::eStorageBufferDynamic ||
+               type == vk::DescriptorType::eUniformBufferDynamic;
+    };
+    for (size_t i = 0; i < b.writes.size(); ++i) {
+        if (is_buffer(b.writes[i].descriptorType)) {
+            buffer_count[b.write_sets[i]] += b.writes[i].descriptorCount;
+        }
+    }
+    u32 used = 0;
+    handles.clear();
+    kinds.clear();
+    where.clear();
+    for (size_t i = 0; i < b.writes.size(); ++i) {
+        const auto& write = b.writes[i];
+        const u8 set = b.write_sets[i];
+        auto& table = tables[set];
+        if (!(used & (1u << set))) {
+            used |= 1u << set;
+            table.assign(8 + buffer_count[set] * 4, 0u);
+            table[0] = u32(l1);
+            table[1] = u32(l1 >> 32);
+            table[2] = u32(zero_page);
+            table[3] = u32(zero_page >> 32);
+            table[4] = u32(sink);
+            table[5] = u32(sink >> 32);
+        }
+        if (is_buffer(write.descriptorType)) {
+            for (u32 j = 0; j < write.descriptorCount; ++j) {
+                const size_t k = size_t(write.pBufferInfo + j - b.buffers.data());
+                const u32 entry = 8 + buffer_next[set]++ * 4;
+                if (k >= b.buffers.size() || k >= b.bindless_rows.size()) {
+                    continue;
+                }
+                const auto& row = b.bindless_rows[k];
+                const auto& info = b.buffers[k];
+                if (row[3] == 1) {
+                    std::copy(row.begin(), row.end(), table.begin() + entry);
+                } else if (row[3] == 2 && info.buffer) {
+                    const u64 adjust = row[0];
+                    const u64 address =
+                        t_buffer_addresses.Get(vk_device, info.buffer) + info.offset + adjust;
+                    u64 range = info.range;
+                    if (range == VK_WHOLE_SIZE) {
+                        const u64 whole = Native::BufferSizes::Find(u64(VkBuffer(info.buffer)));
+                        range = whole > info.offset ? whole - info.offset : 0;
+                    }
+                    const u64 size = range > adjust ? std::min<u64>(range - adjust, 0xFFFFFFFFull) : 0;
+                    table[entry] = u32(address);
+                    table[entry + 1] = u32(address >> 32);
+                    table[entry + 2] = u32(size);
+                    table[entry + 3] = 2;
+                }
+            }
+            continue;
+        }
+        const bool sampler = write.descriptorType == vk::DescriptorType::eSampler;
+        const bool storage = write.descriptorType == vk::DescriptorType::eStorageImage;
+        if (!sampler && !storage && write.descriptorType != vk::DescriptorType::eSampledImage) {
+            static std::atomic<u32> logged{};
+            if (logged.fetch_add(1) < 4) {
+                LOG_ERROR(Render_Vulkan, "FEAT-SGT-082: descriptor type {} has no bindless form",
+                          vk::to_string(write.descriptorType));
+            }
+            continue;
+        }
+        for (u32 j = 0; j < write.descriptorCount; ++j) {
+            const auto& image = write.pImageInfo[j];
+            handles.push_back(sampler ? u64(VkSampler(image.sampler))
+                                      : u64(VkImageView(image.imageView)));
+            kinds.push_back(sampler ? u8(BindlessHeap::Sampler)
+                                    : storage ? u8(BindlessHeap::Storage) : u8(BindlessHeap::Sampled));
+            where.emplace_back(set, u32(table.size()));
+            table.push_back(0);
+        }
+    }
+    slots.resize(handles.size());
+    heap->Slots(dead, handles, kinds, slots, r.scheduler.CurrentTick(),
+                [this](u64 tick) { return r.scheduler.IsFree(tick); });
+    for (size_t i = 0; i < where.size(); ++i) {
+        tables[where[i].first][where[i].second] = slots[i];
+    }
+    for (u32 set = 0; set < Backend::MaxDescriptorSets; ++set) {
+        if (!(used & (1u << set))) continue;
+        const u32 bytes = u32(tables[set].size() * sizeof(u32));
+        const auto [buffer, offset, data] = Allocate(bytes, 16);
+        std::memcpy(data, tables[set].data(), bytes);
+        b.push.SetBindlessTable(set, t_buffer_addresses.Get(vk_device, buffer) + offset);
+    }
+    const auto stage_flags =
+        pipeline.IsCompute() ? vk::ShaderStageFlagBits::eCompute : AllGraphicsStageBits;
+    const vk::DescriptorSet heap_set = heap->Set();
+    s.cmd.bindDescriptorSets(bind_point, pipeline.GetLayout(), 0, heap_set, {});
+    s.cmd.pushConstants(pipeline.GetLayout(), stage_flags, 0u, sizeof(b.push), &b.push);
 }
 
 void NativeRenderer::PushBindingsWith(const Pipeline& pipeline, vk::PipelineBindPoint bind_point,

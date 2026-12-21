@@ -15,7 +15,9 @@
 #include <fmt/format.h>
 #include <magic_enum/magic_enum.hpp>
 
+#include <filesystem>
 #include "common/assert.h"
+#include "common/bindless_switch.h"
 #include "common/func_traits.h"
 #include "shader_recompiler/backend/spirv/emit_spirv.h"
 #include "shader_recompiler/backend/spirv/emit_spirv_instructions.h"
@@ -861,6 +863,24 @@ std::vector<u32> EmitSPIRV(const Profile& device_profile, const RuntimeInfo& run
     SetupFloatMode(ctx, profile, runtime_info, main);
     PatchPhiNodes(program, ctx);
     std::vector<u32> code = ctx.Assemble();
+    if (profile.bindless && Common::BindlessDumpOn()) {
+        // FEAT-SGT-082 diagnosis: each bindless module once, for spirv-val.
+        static std::mutex dump_mutex;
+        static std::unordered_set<u64> dumped;
+        static std::atomic<u32> dump_count{};
+        std::scoped_lock lock{dump_mutex};
+        if (dumped.insert(program.info.pgm_hash ^ (u64(program.info.sw_stage) << 60)).second) {
+            std::error_code ec;
+            std::filesystem::create_directories("shadgt-bindless-dump", ec);
+            const std::string name =
+                fmt::format("shadgt-bindless-dump/{:#x}-{}-{}.spv", program.info.pgm_hash,
+                            u32(program.info.sw_stage), dump_count++);
+            if (std::FILE* file = std::fopen(name.c_str(), "wb")) {
+                std::fwrite(code.data(), sizeof(u32), code.size(), file);
+                std::fclose(file);
+            }
+        }
+    }
     if (profile.TesDump(program.info.pgm_hash)) {
         // DIAG-SGT-144: the dump-instrumented module, for spirv-val (NVIDIA's compiler died on
         // it). Written next to the game (the working directory), one file per call.

@@ -327,6 +327,7 @@ public:
         bool is_storage = false;
         bool native_cube = false;
         MipStorageFallbackMode mip_fallback_mode{};
+        u32 table_word = 0; ///< FEAT-SGT-082: its first slot word (one a binding)
     };
 
     enum class PointerType : u32 {
@@ -399,12 +400,14 @@ public:
         return (profile.bindless ? 8u : 4u) + handle * 4u;
     }
     /// Bindless: the table word holding image binding i's heap slot, and sampler j's.
+    /// (One word per binding of each image, so a mip fallback image has one per level.)
     u32 ImageWord(u32 image) const {
-        return 8u + u32(info.buffers.size()) * 4u + image;
+        return 8u + u32(info.buffers.size()) * 4u + images[image].table_word;
     }
     u32 SamplerWord(u32 sampler) const {
-        return 8u + u32(info.buffers.size()) * 4u + u32(info.images.size()) + sampler;
+        return 8u + u32(info.buffers.size()) * 4u + image_words + sampler;
     }
+    u32 image_words = 0;
     BufferElement BufferPointer(u32 handle, PointerType alias, Id index, bool write);
     Id BufferLoad(const BufferElement& element, Id type);
     void BufferStore(const BufferElement& element, Id value);
@@ -416,6 +419,7 @@ public:
     Id BindlessHeapVariable(Id image_type, bool storage);
     std::vector<std::tuple<u32, bool, Id>> heap_variables; ///< (image type, storage, variable)
     Id heap_samplers{};
+    Id bindless_table_address{}; ///< main's, once DefineBufferProperties ran
     std::vector<Id> direct_table_words; ///< entry-point IDs; helpers are emitted before these
     Id direct_translate{};
     bool IsDirectBuffer(u32 handle) const;

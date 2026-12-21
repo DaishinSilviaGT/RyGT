@@ -15,6 +15,8 @@
 #include "video_core/renderer_vulkan/compute_warm_recipe.h"
 #include "video_core/renderer_vulkan/compiler_worker_budget.h"
 #include "video_core/renderer_vulkan/vk_compute_pipeline.h"
+#include "common/bindless_switch.h"
+#include "video_core/renderer_vulkan/vk_bindless_heap.h"
 #include "video_core/renderer_vulkan/vk_instance.h"
 #include "video_core/renderer_vulkan/vk_pipeline_binary_store.h" // FIX-SGT-192
 #include "video_core/renderer_vulkan/vk_scheduler.h"
@@ -68,7 +70,8 @@ ComputePipeline::ComputePipeline(const Instance& instance, Scheduler& scheduler,
         .size = sizeof(Shader::PushData),
     };
 
-    const bool push = binding < instance.MaxPushDescriptors();
+    BindlessHeap* const heap = BindlessHeap::Get(instance.GetDevice()); // FEAT-SGT-082
+    const bool push = !heap && binding < instance.MaxPushDescriptors();
     push_set = push ? 0u : NoPushSet;
     recipe_bindings.assign(bindings.begin(), bindings.end()); // PERF-GT7-037
     recipe_push = push;
@@ -82,6 +85,9 @@ ComputePipeline::ComputePipeline(const Instance& instance, Scheduler& scheduler,
         .pBindings = bindings.data(),
     };
     const auto device = instance.GetDevice();
+    if (heap) {
+        set_layouts[0] = heap->Layout(); // FEAT-SGT-082: the heap, not the stage's own set
+    } else {
     auto [descriptor_set_result, descriptor_set] =
         device.createDescriptorSetLayoutUnique(desc_layout_ci);
     ASSERT_MSG(descriptor_set_result == vk::Result::eSuccess,
@@ -89,6 +95,7 @@ ComputePipeline::ComputePipeline(const Instance& instance, Scheduler& scheduler,
                vk::to_string(descriptor_set_result));
     desc_layouts[0] = std::move(descriptor_set);
     set_layouts[0] = *desc_layouts[0];
+    }
 
     const vk::DescriptorSetLayout set_layout = set_layouts[0];
     const vk::PipelineLayoutCreateInfo layout_info = {
@@ -285,6 +292,9 @@ std::vector<u32> ComputePipeline::AheadRecipe(const Instance& instance,
 bool ComputePipeline::WarmFromWords(const Instance& instance, const Shader::Profile& profile,
                                     vk::PipelineCache cache, std::span<const u32> words,
                                     std::stop_token stop, bool (*wanted)()) {
+    if (Common::BindlessOn()) {
+        return false; // FEAT-SGT-082: recipes are made with stage sets, not the heap
+    }
     if (!ValidateComputeWarmRecipe(words, RecipeSignature(instance, profile),
         instance.MaxPushDescriptors(), profile.supported_spirv,
         instance.IsIntel() && instance.IsSubgroupSizeControlSupported() && instance.SubgroupSize() == 32,

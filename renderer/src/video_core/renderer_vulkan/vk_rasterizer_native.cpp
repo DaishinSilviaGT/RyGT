@@ -184,6 +184,7 @@ void NativeRenderer::DrawBindings::Clear() {
     key_layout = nullptr;
     buffers.clear();
     images.clear();
+    bindless_rows.clear();
     push = {};
     sampled.clear();
     stored.clear();

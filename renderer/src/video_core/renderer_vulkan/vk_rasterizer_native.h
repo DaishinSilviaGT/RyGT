@@ -296,6 +296,9 @@ private:
         void PrepareDescriptorKeys(const Pipeline& pipeline);
         boost::container::static_vector<vk::DescriptorBufferInfo, Shader::NUM_BUFFERS> buffers;
         boost::container::static_vector<vk::DescriptorImageInfo, Shader::NUM_IMAGES> images;
+        /// FEAT-SGT-082 (bindless): each buffer's table row source, by uffers index: {base lo,
+        /// base hi, size, 1} read in place through the page table, or {adjust, 0, 0, 2} bound.
+        boost::container::static_vector<std::array<u32, 4>, Shader::NUM_BUFFERS> bindless_rows;
         Shader::PushData push{};
         std::vector<const Native::ImageEntry*> sampled;
         std::vector<const Native::ImageEntry*> stored;
@@ -1369,6 +1372,10 @@ private:
                       Shader::Backend::Bindings& binding, DrawBindings& b);
     /// Records the draw's push constants and descriptor binds; with the binder on
     /// (FEAT-SGT-022), hands them to the binder thread and records a placeholder for them.
+    /// FEAT-SGT-082 (SHADGT_BINDLESS=1): a draw's stage tables and the heap, in place of sets.
+    void PushBindless(const Pipeline& pipeline, vk::PipelineBindPoint bind_point, DrawBindings& b);
+    std::once_flag bindless_pages_once;
+    std::unique_ptr<Native::Rhi::Buffer> bindless_pages; ///< zero page, then the sink
     void PushBindings(const Pipeline& pipeline, vk::PipelineBindPoint bind_point,
                       DrawBindings& b);
     /// FEAT-SGT-022: what PushBindings reads of the recorder's state that later draws change,

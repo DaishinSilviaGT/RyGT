@@ -41,6 +41,8 @@
 #include "video_core/renderer_vulkan/shader_object_cache.h"
 #include "video_core/renderer_vulkan/shader_object_policy.h"
 #include "video_core/renderer_vulkan/vk_graphics_pipeline.h"
+#include "common/bindless_switch.h"
+#include "video_core/renderer_vulkan/vk_bindless_heap.h"
 #include "video_core/renderer_vulkan/compiler_worker_budget.h"
 #include "video_core/renderer_vulkan/idle_compile_queue.h"
 #include "video_core/renderer_vulkan/shared_pipeline_policy.h"
@@ -1364,7 +1366,8 @@ GraphicsPipeline::GraphicsPipeline(
             for (u32 set = 0; set < num_sets; ++set) {
                 const bool fragment_set = set == Shader::Backend::StageSet(
                                                      u32(Shader::SwStage::Fragment));
-                if (fragment_set == fragment && set_layout_hashes[set] != 0) {
+                // FEAT-SGT-082: in bindless mode both libraries read the heap (set 0).
+                if ((fragment_set == fragment || Common::BindlessOn()) && set_layout_hashes[set] != 0) {
                     sets[set] = set_layouts[set];
                     count = set + 1;
                 }
@@ -2410,7 +2413,18 @@ template void GraphicsPipeline::GetVertexInputs(
     const Shader::Info& vs_info) const;
 
 void GraphicsPipeline::BuildDescSetLayout(bool preloading) {
-    // SHD-002: one set per stage, its bindings numbered from 0.
+    if (BindlessHeap* const heap = BindlessHeap::Get(instance.GetDevice())) {
+        // FEAT-SGT-082: every stage reads the one heap (set 0) and its push table address.
+        push_set = NoPushSet;
+        set_dynamic_buffers = {};
+        set_layout_hashes = {};
+        set_layout_hashes[0] = 0xB1D1E55ull << 8 | 1; // non-zero: both libraries take it
+        desc_layouts = {};
+        set_layouts = {};
+        set_layouts[0] = heap->Layout();
+        num_sets = 1;
+        return;
+    }    // SHD-002: one set per stage, its bindings numbered from 0.
     std::array<boost::container::small_vector<vk::DescriptorSetLayoutBinding, 32>,
                Shader::Backend::MaxDescriptorSets>
         set_bindings;
