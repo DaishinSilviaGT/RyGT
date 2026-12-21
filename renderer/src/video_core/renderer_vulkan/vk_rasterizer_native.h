@@ -1912,6 +1912,20 @@ private:
         u64 retained_cut = 0;
         boost::container::static_vector<vk::DescriptorImageInfo, Shader::NUM_IMAGES> retained_images;
         Shader::PushData retained_push{};
+        /// FEAT-SGT-083: its stage tables and flattened user data in kept memory (blocks of
+        /// the retained arena, ~0u: none), where the push block points (a stage set's window
+        /// slot and offset), the table words and flat bytes written there, and the heap's drop
+        /// sequence its slots were looked up at. A table a list read is never written again: a
+        /// change makes a new block, and the old one goes once the GPU ran that list.
+        u32 kept_tables = ~0u;
+        u32 kept_flats = ~0u;
+        u32 kept_sets = 0;
+        std::array<u64, Shader::Backend::MaxDescriptorSets> kept_places{};
+        std::vector<u32> kept_words;
+        std::vector<u8> kept_flat;
+        u64 kept_drop = ~u64{0};
+        u64 kept_inputs = 0; ///< what the tables were built from (buffers, rows, images)
+        bool kept_flat_same = false; ///< this draw's flattened user data are kept_flat
         void Reset();
     };
     /// OPT-010: the guest ranges whose region or mirror was made or dropped, by sequence number
@@ -2016,7 +2030,9 @@ private:
         /// images, 22 table rows or push offsets, 23 pictures differed, 27 vertices differed;
         /// 24 dropped for the imported views' epoch, 25 for the per-frame cut, 26 not made
         /// (backing off after commits turned down in a row).
-        std::array<u64, 28> counts{};
+        /// 28 kept tables bound as they were, 29 tables built and kept, 30 built for the list
+        /// only, 31 kept tables that differed from tables built again (verify).
+        std::array<u64, 32> counts{};
         std::chrono::steady_clock::time_point since{};
         /// By key (tag and pipeline): commits turned down in a row, and the frame before
         /// which no retained draw is made for it again.
@@ -2031,6 +2047,41 @@ private:
                         const GraphicsPipeline& pipeline, bool is_indexed, u32 index_offset,
                         bool vertices_committed);
     RetainedDraws retained;
+    /// FEAT-SGT-083: kept memory for retained draws' tables and flattened user data: 1 MB
+    /// upload pages, each with a window slot every 32 KB for good, cut into blocks of 256 B to
+    /// 32 KB. A block given back is free once the GPU ran the list open then.
+    struct RetainedArena {
+        static constexpr u64 PageBytes = 1024 * 1024;
+        static constexpr u32 MaxPages = 64;
+        static constexpr u32 Classes = 8; ///< 256 << class bytes
+        struct Page {
+            std::unique_ptr<Native::Rhi::Buffer> buffer;
+            vk::Buffer handle{};
+            u8* mapped = nullptr;
+            std::array<u32, PageBytes / (32 * 1024)> windows{};
+        };
+        std::vector<Page> pages;
+        u64 bump = PageBytes; ///< in the last page
+        std::array<std::vector<u32>, Classes> free;
+        std::deque<std::pair<u64, u32>> retiring; ///< (tick, block)
+        u64 blocks = 0, refused = 0;              ///< in use; not given (full)
+    };
+    RetainedArena kept_arena;
+    /// A block (page << 16 | offset / 256 << 4 | class) of at least `bytes` (~0u: none).
+    u32 KeptAllocate(u32 bytes);
+    void KeptRetire(u32 block);
+    /// FEAT-SGT-083: the retained draw whose bindings the draw being recorded binds.
+    PreparedDraw* binding_retained = nullptr;
+    bool binding_retained_verify = false; ///< its kept tables are built again and compared
+    /// In PushBindless: the retained draw's kept tables put in the push block when they still
+    /// hold (false: built again, then StoreKeptTables).
+    bool PushKeptTables(PreparedDraw& kept, DrawBindings& b, u64 inputs);
+    bool StoreKeptTables(PreparedDraw& kept, DrawBindings& b,
+                         std::span<const std::vector<u32>> tables, u32 used, u64 inputs,
+                         bool check);
+    /// Before the tables are built: the retained draw's flattened user data moved to kept
+    /// memory (false: left where the commit uploaded them).
+    bool KeepFlats(PreparedDraw& kept, const Pipeline& pipeline, DrawBindings& b);
     static bool RetainedDrawsOn();
     /// Makes a retained draw for the draw being recorded (nullptr when it can't be kept).
     PreparedDraw* MakeRetained(u64 tag, const AmdGpu::Regs& regs, const GraphicsPipeline& pipeline,

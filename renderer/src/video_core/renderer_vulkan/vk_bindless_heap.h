@@ -77,6 +77,18 @@ public:
     u32 TableWindow(vk::Buffer buffer, u64 offset, u64 range, u64 retire_tick,
                     const std::function<bool(u64)>& tick_done);
 
+    /// FEAT-SGT-083: a window slot over buffer [offset, offset + range) that is never freed (the
+    /// retained draws' table pages, which live as long as the renderer). 0: the heap is full.
+    u32 KeptWindow(vk::Buffer buffer, u64 offset, u64 range);
+    /// FEAT-SGT-083: moves on whenever handles are dropped (odd while they are): a table whose
+    /// slots were looked up at one even value still holds while it stays.
+    u64 DropSequence() const {
+        return drop_sequence.load(std::memory_order_acquire);
+    }
+    /// Whether slots looked up at drop sequence `sequence` still hold: no handle dropped since
+    /// and none destroyed waiting to be.
+    bool SlotsHold(u64 sequence) const;
+
     struct Stats {
         u64 written = 0, dropped = 0, full = 0;
         u32 used[Kinds]{};

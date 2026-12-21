@@ -1091,6 +1091,8 @@ void NativeRenderer::RecordDraw(bool is_indexed, u32 index_offset, const Indirec
         PreparedDraw* p;
         ~GiveBack() {
             n.binding_prepared = nullptr; // FEAT-SGT-022
+            n.binding_retained = nullptr; // FEAT-SGT-083
+            n.binding_retained_verify = false;
             if (p) {
                 n.FreePrepared(p);
             }
@@ -1841,8 +1843,13 @@ void NativeRenderer::RecordDraw(bool is_indexed, u32 index_offset, const Indirec
     u64 retained_generation = 0;
     const u64 retained_key =
         retained_tag ^ (reinterpret_cast<u64>(pipeline) * 0x9E3779B97F4A7C15ull);
+    // Not for draws into a display buffer (the HUD and composition paths), the composition
+    // FEAT-SGT-189 clamps (bound with the clamp in BindStagesStable), nor with the hull
+    // shader's LDS emulation (FIX-229).
+    const Shader::Info* const retained_fs = pipeline->GetStages()[u32(Shader::SwStage::Fragment)];
     if (retained_tag && !prepared && !widen_flat && !temporal.display_draw_now &&
-        pipeline->LdsEmulation() == 0) { // FIX-229: not with the hull shader's LDS emulation
+        !(targets.colors[0] && IsDisplayAddress(targets.colors[0]->info.guest_address)) &&
+        !(retained_fs && retained_fs->pgm_hash == 0xdf75f23b) && pipeline->LdsEmulation() == 0) {
         SweepRetained();
         retained_generation = registry->Generation(); // read before the checks
         if (const auto it = retained.by_tag.find(retained_key); it != retained.by_tag.end()) {
@@ -1863,6 +1870,26 @@ void NativeRenderer::RecordDraw(bool is_indexed, u32 index_offset, const Indirec
                 kept->bindings.images = kept->retained_images;
                 kept->bindings.push = kept->retained_push;
                 kept->bindings.key_layout = nullptr;
+                // Its flattened user data as kept: the commit then leaves them bound there.
+                kept->kept_flat_same = false;
+                if (kept->kept_flats != ~0u) {
+                    const auto stages = pipeline->GetStages();
+                    size_t at = 0;
+                    bool same = true;
+                    for (const auto& upload : kept->uploads) {
+                        const Shader::Info* const stage =
+                            upload.flat_stage >= 0 && size_t(upload.flat_stage) < stages.size()
+                                ? stages[upload.flat_stage] : nullptr;
+                        const size_t n = stage ? stage->flattened_ud_buf.size() * sizeof(u32) : 0;
+                        if (!stage || n != upload.size || at + n > kept->kept_flat.size() ||
+                            std::memcmp(kept->kept_flat.data() + at, stage->flattened_ud_buf.data(), n) != 0) {
+                            same = false;
+                            break;
+                        }
+                        at += n;
+                    }
+                    kept->kept_flat_same = same && at == kept->kept_flat.size();
+                }
                 retained_draw = kept;
             }
         }
@@ -1938,6 +1965,8 @@ void NativeRenderer::RecordDraw(bool is_indexed, u32 index_offset, const Indirec
             retained_draw->image_generation = retained_generation;
             retained_draw->buffer_seq = buffer_freshness_seq;
             retained_draw->retained_frame = frame;
+            binding_retained = retained_draw; // its kept tables (PushBindless)
+            binding_retained_verify = retained_verify;
         }
     }
     DrawBindings& b = from_prepared ? prepared->bindings : NextBindings();

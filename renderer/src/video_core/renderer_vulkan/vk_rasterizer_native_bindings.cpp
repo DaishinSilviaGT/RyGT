@@ -2086,6 +2086,55 @@ void NativeRenderer::PushBindless(const Pipeline& pipeline, vk::PipelineBindPoin
         return;
     }
 
+    // The heap stays bound across the list's pipelines (one compatible layout per bind point);
+    // bound again after the list, a host pass or a shader-object bind forgot it.
+    const auto bind_and_push = [&] {
+        const auto stage_flags =
+            pipeline.IsCompute() ? vk::ShaderStageFlagBits::eCompute : AllGraphicsStageBits;
+        const vk::DescriptorSet heap_set = heap->Set();
+        const vk::PipelineLayout layout = pipeline.GetLayout();
+        if (std::exchange(s.binding_commands_stale, false)) {
+            s.binding_commands.Invalidate();
+        }
+        s.binding_commands.Prepare(layout, u32(bind_point), 0, s.pipelines.InvalidationEpoch());
+        if (!s.binding_commands.SameSet(0, heap_set)) {
+            s.cmd.bindDescriptorSets(bind_point, layout, 0, heap_set, {});
+            s.binding_commands.NoteSet(0, heap_set);
+        }
+        s.cmd.pushConstants(layout, stage_flags, 0u, sizeof(b.push), &b.push);
+    };
+    // FEAT-SGT-083: a retained draw whose kept tables hold binds them as they are: no table
+    // built, no slot looked up, nothing uploaded. Else its flattened user data and tables are
+    // built and kept anew (below).
+    PreparedDraw* const kept =
+        binding_retained && &binding_retained->bindings == &b ? binding_retained : nullptr;
+    const u64 l1_address = r.buffer_cache.GetDirectMemory() ? r.buffer_cache.GetDirectMemory()->L1Address() : 0;
+    const auto inputs_of = [&] {
+        // What the tables are made of (the layouts too: changed rarely, and only a rebuild).
+        u64 h = XXH3_64bits_withSeed(b.buffers.data(), b.buffers.size() * sizeof(b.buffers[0]), l1_address);
+        h = XXH3_64bits_withSeed(b.bindless_rows.data(), b.bindless_rows.size() * sizeof(b.bindless_rows[0]), h);
+        static thread_local std::vector<u64> image_words;
+        image_words.clear();
+        for (const auto& image : b.images) {
+            image_words.push_back(u64(VkImageView(image.imageView)));
+            image_words.push_back(u64(VkSampler(image.sampler)));
+            image_words.push_back(u64(image.imageLayout));
+        }
+        return XXH3_64bits_withSeed(image_words.data(), image_words.size() * sizeof(u64), h);
+    };
+    bool check_kept = false;
+    if (kept && PushKeptTables(*kept, b, inputs_of())) {
+        ++retained.counts[28];
+        if (!binding_retained_verify) {
+            bind_and_push();
+            return;
+        }
+        check_kept = true; // built again below and compared with what was kept
+    }
+    const bool keep_tables = kept && KeepFlats(*kept, pipeline, b);
+    if (kept && !check_kept) ++retained.counts[keep_tables ? 29 : 30];
+    const u64 kept_inputs = keep_tables ? inputs_of() : 0;
+
     const u64 zero_page = bindless_pages->GpuAddress();
     const u64 sink = zero_page + 32_KB;
     auto* const memory = r.buffer_cache.GetDirectMemory();
@@ -2222,6 +2271,12 @@ void NativeRenderer::PushBindless(const Pipeline& pipeline, vk::PipelineBindPoin
     for (size_t i = 0; i < where.size(); ++i) {
         tables[where[i].first][where[i].second] = slots[i];
     }
+    // FEAT-SGT-083: a retained draw's tables go to its kept memory (the same words as last
+    // time: the block it has).
+    if (keep_tables && StoreKeptTables(*kept, b, tables, used, kept_inputs, check_kept)) {
+        bind_and_push();
+        return;
+    }
     // The tables go to the open list's upload chunk and are read as uniform buffers: a window
     // slot covers 64 KB of the chunk from a 32 KB step, so a table up to 32 KB fits in the
     // window of its start. A thread keeps its window while the list and the chunk stay.
@@ -2273,21 +2328,197 @@ void NativeRenderer::PushBindless(const Pipeline& pipeline, vk::PipelineBindPoin
         const u64 in_window = offset - index * BindlessHeap::WindowStride;
         b.push.SetBindlessTable(set, u64(window.slot) | (in_window << 32));
     }
-    const auto stage_flags =
-        pipeline.IsCompute() ? vk::ShaderStageFlagBits::eCompute : AllGraphicsStageBits;
-    // The heap stays bound across the list's pipelines (one compatible layout per bind point);
-    // bound again after the list, a host pass or a shader-object bind forgot it.
-    const vk::DescriptorSet heap_set = heap->Set();
-    const vk::PipelineLayout layout = pipeline.GetLayout();
-    if (std::exchange(s.binding_commands_stale, false)) {
-        s.binding_commands.Invalidate();
+    bind_and_push();
+}
+
+// FEAT-SGT-083: the retained draws' kept memory.
+namespace {
+u32 BlockPage(u32 block) {
+    return block >> 16;
+}
+u64 BlockOffset(u32 block) {
+    return u64((block >> 4) & 0xfff) << 8;
+}
+} // namespace
+
+u32 NativeRenderer::KeptAllocate(u32 bytes) {
+    auto& a = kept_arena;
+    u32 cls = 0;
+    while (cls < RetainedArena::Classes && (256u << cls) < bytes) ++cls;
+    if (cls == RetainedArena::Classes || bytes == 0) {
+        ++a.refused;
+        return ~0u;
     }
-    s.binding_commands.Prepare(layout, u32(bind_point), 0, s.pipelines.InvalidationEpoch());
-    if (!s.binding_commands.SameSet(0, heap_set)) {
-        s.cmd.bindDescriptorSets(bind_point, layout, 0, heap_set, {});
-        s.binding_commands.NoteSet(0, heap_set);
+    while (!a.retiring.empty() && r.scheduler.IsFree(a.retiring.front().first)) {
+        const u32 block = a.retiring.front().second;
+        a.free[block & 15].push_back(block);
+        a.retiring.pop_front();
     }
-    s.cmd.pushConstants(layout, stage_flags, 0u, sizeof(b.push), &b.push);
+    if (!a.free[cls].empty()) {
+        const u32 block = a.free[cls].back();
+        a.free[cls].pop_back();
+        ++a.blocks;
+        return block;
+    }
+    const u64 size = u64{256} << cls;
+    if (a.bump + size > RetainedArena::PageBytes) {
+        BindlessHeap* const heap = BindlessHeap::Get(r.instance.GetDevice());
+        if (a.pages.size() >= RetainedArena::MaxPages || !heap) {
+            ++a.refused;
+            return ~0u;
+        }
+        RetainedArena::Page page;
+        page.buffer = device->CreateBuffer({.size = RetainedArena::PageBytes,
+                                            .usage = Native::Rhi::BufferUsageStorage |
+                                                     Native::Rhi::BufferUsageUniform |
+                                                     Native::Rhi::BufferUsageDeviceAddress,
+                                            .memory = Native::Rhi::MemoryKind::Upload,
+                                            .name = "retained draw tables"});
+        if (!page.buffer || !page.buffer->Mapped()) {
+            ++a.refused;
+            return ~0u;
+        }
+        page.handle = vk::Buffer{Handle<VkBuffer_T>(page.buffer->NativeHandle())};
+        page.mapped = static_cast<u8*>(page.buffer->Mapped());
+        for (u32 w = 0; w < page.windows.size(); ++w) {
+            const u64 start = u64(w) * BindlessHeap::WindowStride;
+            page.windows[w] = heap->KeptWindow(
+                page.handle, start, std::min<u64>(BindlessHeap::WindowBytes, RetainedArena::PageBytes - start));
+            if (page.windows[w] == 0) {
+                ++a.refused; // (the window slots already taken stay unused)
+                return ~0u;
+            }
+        }
+        a.pages.push_back(std::move(page));
+        a.bump = 0;
+    }
+    const u32 block = u32(a.pages.size() - 1) << 16 | u32(a.bump >> 8) << 4 | cls;
+    a.bump += size;
+    ++a.blocks;
+    return block;
+}
+
+void NativeRenderer::KeptRetire(u32 block) {
+    if (block == ~0u) return;
+    // The list open now may read it: free once the GPU ran that list.
+    kept_arena.retiring.emplace_back(r.scheduler.CurrentTick() + 1, block);
+    --kept_arena.blocks;
+}
+
+bool NativeRenderer::KeepFlats(PreparedDraw& kept, const Pipeline& pipeline, DrawBindings& b) {
+    if (kept.uploads.empty()) {
+        return true;
+    }
+    if (kept.kept_flat_same && kept.kept_flats != ~0u) {
+        return true; // the commit left them bound where they are kept
+    }
+    const auto stages = pipeline.GetStages();
+    u32 total = 0;
+    for (const auto& upload : kept.uploads) {
+        total += u32(Common::AlignUp(u64(upload.size), 256));
+    }
+    // The kept tables point at the flats kept so far: built again from here on.
+    kept.kept_drop = ~u64{0};
+    const auto forget = [&] {
+        // (b's buffers may still name the old block: given back only after this list.)
+        KeptRetire(kept.kept_flats);
+        kept.kept_flats = ~0u;
+        kept.kept_flat.clear();
+        kept.kept_flat_same = false;
+    };
+    const u32 block = KeptAllocate(total);
+    if (block == ~0u) {
+        forget();
+        return false;
+    }
+    auto& page = kept_arena.pages[BlockPage(block)];
+    u64 at = BlockOffset(block);
+    kept.kept_flat.clear();
+    for (const auto& upload : kept.uploads) {
+        const Shader::Info* const stage =
+            upload.flat_stage >= 0 && size_t(upload.flat_stage) < stages.size() ? stages[upload.flat_stage]
+                                                                                : nullptr;
+        if (!stage || stage->flattened_ud_buf.size() * sizeof(u32) != upload.size ||
+            upload.info >= b.buffers.size()) {
+            KeptRetire(block);
+            forget();
+            return false;
+        }
+        const auto* bytes = reinterpret_cast<const u8*>(stage->flattened_ud_buf.data());
+        std::memcpy(page.mapped + at, bytes, upload.size);
+        kept.kept_flat.insert(kept.kept_flat.end(), bytes, bytes + upload.size);
+        b.buffers[upload.info] = vk::DescriptorBufferInfo{page.handle, at, upload.size};
+        at += Common::AlignUp(u64(upload.size), 256);
+    }
+    KeptRetire(kept.kept_flats);
+    kept.kept_flats = block;
+    kept.kept_flat_same = true;
+    return true;
+}
+
+bool NativeRenderer::PushKeptTables(PreparedDraw& kept, DrawBindings& b, u64 inputs) {
+    BindlessHeap* const heap = BindlessHeap::Get(r.instance.GetDevice());
+    if (kept.kept_tables == ~0u || !heap || kept.kept_inputs != inputs || !heap->SlotsHold(kept.kept_drop) ||
+        (!kept.uploads.empty() && !(kept.kept_flat_same && kept.kept_flats != ~0u))) {
+        return false;
+    }
+    for (u32 set = 0; set < kept.kept_places.size(); ++set) {
+        if (kept.kept_sets & (1u << set)) b.push.SetBindlessTable(set, kept.kept_places[set]);
+    }
+    return true;
+}
+
+bool NativeRenderer::StoreKeptTables(PreparedDraw& kept, DrawBindings& b,
+                                     std::span<const std::vector<u32>> tables, u32 used, u64 inputs,
+                                     bool check) {
+    BindlessHeap* const heap = BindlessHeap::Get(r.instance.GetDevice());
+    const u64 drop = heap ? heap->DropSequence() : 1;
+    if (!heap || (drop & 1)) {
+        return false;
+    }
+    static thread_local std::vector<u32> words;
+    words.clear();
+    u32 bytes = 0;
+    for (u32 set = 0; set < tables.size(); ++set) {
+        if (!(used & (1u << set))) continue;
+        words.insert(words.end(), tables[set].begin(), tables[set].end());
+        bytes += u32(Common::AlignUp(tables[set].size() * sizeof(u32), 16));
+    }
+    if (check && (kept.kept_sets != used || words != kept.kept_words)) {
+        ++retained.counts[31]; // the kept tables were not what they are made of now
+        static std::atomic<u32> logged{};
+        if (logged.fetch_add(1) < 16) {
+            LOG_WARNING(Render_Vulkan, "FEAT-SGT-083: retained draw {:#x}: kept tables differ "
+                        "from the tables built again ({} words, {} kept)",
+                        kept.retained_tag, words.size(), kept.kept_words.size());
+        }
+    }
+    if (kept.kept_tables == ~0u || kept.kept_sets != used || words != kept.kept_words) {
+        const u32 block = KeptAllocate(bytes);
+        if (block == ~0u) {
+            return false;
+        }
+        auto& page = kept_arena.pages[BlockPage(block)];
+        u64 at = BlockOffset(block);
+        for (u32 set = 0; set < tables.size(); ++set) {
+            if (!(used & (1u << set))) continue;
+            const u32 table_bytes = u32(tables[set].size() * sizeof(u32));
+            std::memcpy(page.mapped + at, tables[set].data(), table_bytes);
+            const u64 index = at / BindlessHeap::WindowStride;
+            kept.kept_places[set] = u64(page.windows[index]) | ((at - index * BindlessHeap::WindowStride) << 32);
+            at += Common::AlignUp(u64(table_bytes), 16);
+        }
+        KeptRetire(kept.kept_tables);
+        kept.kept_tables = block;
+        kept.kept_sets = used;
+        kept.kept_words = words;
+    }
+    kept.kept_drop = drop;
+    kept.kept_inputs = inputs;
+    for (u32 set = 0; set < kept.kept_places.size(); ++set) {
+        if (used & (1u << set)) b.push.SetBindlessTable(set, kept.kept_places[set]);
+    }
+    return true;
 }
 
 void NativeRenderer::PushBindingsWith(const Pipeline& pipeline, vk::PipelineBindPoint bind_point,

@@ -344,6 +344,30 @@ u32 BindlessHeap::TableWindow(vk::Buffer buffer, u64 offset, u64 range, u64 reti
     return slot;
 }
 
+bool BindlessHeap::SlotsHold(u64 sequence) const {
+    return !(sequence & 1) && !Native::DeadHandles::pending.load(std::memory_order_acquire) &&
+           drop_sequence.load(std::memory_order_acquire) == sequence;
+}
+
+u32 BindlessHeap::KeptWindow(vk::Buffer buffer, u64 offset, u64 range) {
+    std::scoped_lock lock{mutex};
+    const u32 slot = Allocate(Window, 0, [](u64) { return false; });
+    if (slot == 0) {
+        ++stats.full;
+        return 0;
+    }
+    const vk::DescriptorBufferInfo info{buffer, offset, range};
+    const vk::WriteDescriptorSet write{.dstSet = set,
+                                       .dstBinding = u32(Window),
+                                       .dstArrayElement = slot,
+                                       .descriptorCount = 1,
+                                       .descriptorType = Types[Window],
+                                       .pBufferInfo = &info};
+    device.updateDescriptorSets(1u, &write, 0, nullptr);
+    ++stats.written;
+    return slot;
+}
+
 BindlessHeap::Stats BindlessHeap::TakeStats() {
     std::scoped_lock lock{mutex};
     Stats taken = stats;
