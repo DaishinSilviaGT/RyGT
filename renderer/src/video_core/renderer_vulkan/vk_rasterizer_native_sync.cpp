@@ -397,6 +397,7 @@ void NativeRenderer::CheckAndRefreshSources(Native::ImageEntry& texture) {
         }
         return;
     }
+    KeptTaint(TaintSources); // FEAT-SGT-081
     // FIX-207: textures made of a target that is itself made of targets. GT7 draws each
     // reflection probe into a 128x128 cube target and its mips 1-7 as targets of their own
     // (FIX-197 copies those into the cube target), and the lighting samples the probe through a
@@ -1078,7 +1079,22 @@ void NativeRenderer::NoteWrites(const Targets* targets, const DrawBindings& b) {
     }
 #endif
     Stream& s = Ctx().stream;
+    // FEAT-SGT-081: a unit recorded to be kept notes what its draws write and read; a draw
+    // that writes guest memory or storage pictures can't be in one.
+    if (kept_active) [[unlikely]] {
+        if (!b.stored.empty() || !b.gpu_writes.empty() || b.writes_buffers || b.region_writeback) {
+            KeptTaintSlow(TaintWrites);
+        }
+        for (const auto* entry : b.sampled) KeptNoteEntry(const_cast<Native::ImageEntry*>(entry));
+        if (targets) {
+            for (const auto* entry : targets->colors) {
+                KeptNoteEntry(const_cast<Native::ImageEntry*>(entry));
+            }
+            KeptNoteEntry(const_cast<Native::ImageEntry*>(targets->depth));
+        }
+    }
     const auto note = [&](const Native::ImageEntry* entry, const DrawnRange* range = nullptr) {
+        if (kept_active) KeptNoteWrite(entry, range); // FEAT-SGT-081
         if (range && range->mips != 0) {
             WrittenRange(entry, *range); // FIX-208: only the mips and layers drawn
         } else {

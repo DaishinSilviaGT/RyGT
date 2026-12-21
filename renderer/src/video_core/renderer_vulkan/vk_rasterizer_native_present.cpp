@@ -28,6 +28,7 @@ void NativeRenderer::Splice(std::source_location where) {
         }
         return;
     }
+    if (KeptForeignSplice()) KeptTaintSlow(TaintSplice); // FEAT-SGT-081
     DrainBinder(); // FEAT-SGT-022: its jobs use the list's pools and binds
     ReleaseFeedbackHold(s); // PERF-SGT-448: pictures leave the list in GENERAL
     // DIAG-SGT-023: only a splice that ends a list drains (the submit callback after
@@ -95,6 +96,7 @@ void NativeRenderer::Splice(std::source_location where) {
     }
     if (!wrapped) {
         device->MarkExecuted(s.list, {timeline.get(), tick});
+        if (KeptTakesList()) KeptTakeList(s, tick); // FEAT-SGT-081: kept with what it uses
     }
     const u64 retire_tick = std::max(tick, boundary_signal);
     SealTemporalPictures(retire_tick);

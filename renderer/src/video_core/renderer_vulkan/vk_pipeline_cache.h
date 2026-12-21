@@ -295,6 +295,23 @@ public:
     void NoteDrawsWithoutLookup(u32 draws) {
         draws_since_scan += draws;
     }
+    /// FEAT-SGT-080: changes when a selection stored for a seen draw may no longer be what the
+    /// lookup would choose (a program translated again or dropped, modules reloaded).
+    u64 SelectionEpoch() const {
+        return selection_epoch.load(std::memory_order_acquire);
+    }
+    /// FEAT-SGT-080: whether the last lookup's key was made of the old renderer's translations.
+    bool LastKeyUsedLegacy() const {
+        return S().key_uses_legacy;
+    }
+    /// FEAT-SGT-080: what GetGraphicsPipeline does at every draw besides the lookup (the catch-up,
+    /// the read-ahead's queued builds, stored pipelines), for draws the command thread selected
+    /// from their stored selection. Takes the lookup lock.
+    void SeenHousekeeping(u32 hits);
+    /// FEAT-SGT-080: stage infos stored seen-draw selections read; retention keeps them in use.
+    /// Pin adds (lookup lock taken); Repin replaces the whole set with the live records' infos.
+    void SeenPin(std::span<const Shader::Info* const> infos);
+    void SeenRepin(std::vector<const Shader::Info*> infos);
     /// NAT-030: why the last LookupBuiltPipeline found nothing.
     const char* LookupMiss() const {
         return t_last_miss;
@@ -652,6 +669,8 @@ private:
     // PERF-019: pipelines being built ahead of their draws.
     const AmdGpu::Regs* regs_override{};
     u32 draws_since_scan{};
+    std::atomic<u64> selection_epoch{}; ///< FEAT-SGT-080
+    std::unordered_set<const Shader::Info*> seen_pins; ///< FEAT-SGT-080 (lookup lock)
     std::chrono::steady_clock::time_point last_pipeline_miss{};
     /// PERF-021: register states already evaluated by the read-ahead, so reading the same
     /// commands again (every command buffer start re-reads what follows) costs only a hash.

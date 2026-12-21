@@ -50,6 +50,13 @@ DrawFilter ClassifyDraw(const AmdGpu::Regs& regs, bool& depth_copy, bool& stenci
 } // namespace
 
 
+// FEAT-SGT-080: a draw FilterDraw would draw (no clear, decompress, resolve or copy).
+bool SeenPlainDraw(const AmdGpu::Regs& regs) {
+    bool depth_copy;
+    bool stencil_copy;
+    return ClassifyDraw(regs, depth_copy, stencil_copy) == DrawFilter::Draw;
+}
+
 bool Rasterizer::FilterDraw() {
     const auto& regs = liverpool->DrawRegs();
     bool depth_copy;

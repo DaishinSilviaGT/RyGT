@@ -560,6 +560,13 @@ public:
     virtual CommandList* AcquireDeferredCommandList(void* command_ring) {
         return nullptr;
     }
+    /// FEAT-SGT-081 (kept lists): a deferred list begun for use in more than one submission
+    /// (SIMULTANEOUS_USE), set before its Begin. Keep: the list leaves its pool's books (it is
+    /// not recycled nor waited for) until ReleaseKept gives it back, to retire at retire.
+    /// The acquiring thread calls all three. Unsupported: false (the list is used once).
+    virtual bool SetReusable(CommandList* list) { return false; }
+    virtual void Keep(CommandList* list) {}
+    virtual void ReleaseKept(CommandList* list, FenceValue retire) {}
     /// Wraps an externally managed command buffer (e.g. from the scheduler's primary session).
     virtual std::unique_ptr<CommandList> WrapCommandBuffer(u64 native_cmdbuf) { return nullptr; }
     virtual void ReleaseUnsubmitted(CommandList* list) = 0;

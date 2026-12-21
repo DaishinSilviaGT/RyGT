@@ -1850,6 +1850,7 @@ void NativeRenderer::RecordDraw(bool is_indexed, u32 index_offset, const Indirec
         Native::OrderedTiming::NotePrepared(Native::OrderedTiming::PreparedUsed);
     }
     DrawBindings& b = from_prepared ? prepared->bindings : NextBindings();
+    if (from_prepared) KeptTaint(TaintFeed); // FEAT-SGT-081: bound ahead, outside the unit's memory
     binding_prepared = from_prepared ? prepared : nullptr; // FEAT-SGT-022: its binds may go to the binder
     // GT7-UW: a HUD draw showing a small picture drawn with depth this frame (the race's maps).
     // DLSS-GT7-001: the same sign, without a HUD layer, tells the prototype a race is on.
@@ -4724,6 +4725,7 @@ void NativeRenderer::RecordDraw(bool is_indexed, u32 index_offset, const Indirec
             s.fb_restore = feedback_barriers(vk::ImageLayout::eAttachmentFeedbackLoopOptimalEXT,
                                              vk::ImageLayout::eGeneral);
             s.fb_held = true;
+        KeptTaint(TaintFeedback); // FEAT-SGT-081
             hold_ring->SetPreRecord(&FlushFeedbackHold, &s);
             s.buffers_written = true;
         } else {

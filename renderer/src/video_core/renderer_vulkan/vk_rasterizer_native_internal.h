@@ -2246,11 +2246,13 @@ public:
         if (o->book.IsOpen() && (regs.reg_array[DbCountControl] & 1) == 0) {
             query = o->book.CountDraw(s.rendering);
             if (query != OcclusionQueryBook::NoSlot) {
+                native.KeptTaint(TaintQuery); // FEAT-SGT-081
                 pool = o->pool;
                 cmd.beginQuery(pool, query);
             }
         }
         if (o->predicate != OcclusionQueryBook::NoSlot) {
+            native.KeptTaint(TaintQuery); // FEAT-SGT-081
             predicated = true;
             cmd.beginConditionalRenderingEXT(
                 vk::Buffer{Handle<VkBuffer_T>(o->words->NativeHandle())},

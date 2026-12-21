@@ -451,6 +451,9 @@ void Liverpool::StartDrawPipe() {
     recorder->cb_extent = last_cb_extent;
     recorder->db_extent = last_db_extent;
     regs_dirty = {};
+    seen_select = Vulkan::Rasterizer::SeenSelectOn();
+    kept_units = Vulkan::Rasterizer::KeptOn(); // FEAT-SGT-081 // FEAT-SGT-080
+    seen_regs_written = true;
     // PERF-034: the pipeline read-ahead goes on with the draw pipe; -DisablePerf 49 (or 19)
     // turns it off.
     if (Common::PerfFeatureEnabled(49) && Common::PerfFeatureEnabled(19)) {
@@ -516,6 +519,7 @@ void Liverpool::Record(Common::UniqueFunction<void>&& work, const char* reason) 
         UnsafeWindow(reason);
     }
     if (draw_pipe) {
+        KeptCut(); // FEAT-SGT-081
         DrawPipe::SetPushTag(reason ? reason : "record"); // DIAG-069
         draw_pipe->Push(std::move(work));
     } else {
@@ -540,6 +544,7 @@ void Liverpool::RecordDma(Common::UniqueFunction<void>&& work, VAddr src, u64 sr
             record.seq.store(seq, std::memory_order_release);
             labels_pushed.store(seq, std::memory_order_release);
         }
+        KeptCut(); // FEAT-SGT-081
         draw_pipe->Push(
             [this, seq, work = std::move(work)]() mutable {
                 RecorderParts::Scope part{RecorderParts::Part::Dmas}; // DIAG-GT7-005
@@ -570,6 +575,7 @@ void Liverpool::RecordDma(Common::UniqueFunction<void>&& work, VAddr src, u64 sr
     }
     // Covered by the window's capture, but a barrier for the buffer stage (it changes buffers).
     DrawPipe::SetPushTag("captured dma"); // DIAG-069
+    KeptCut(); // FEAT-SGT-081
     draw_pipe->Push([this, work = std::move(work), capture = window_capture]() mutable {
         RecorderParts::Scope part{RecorderParts::Part::Dmas}; // DIAG-GT7-005
         rasterizer->SetReadCapture(capture.get());
@@ -580,10 +586,31 @@ void Liverpool::RecordDma(Common::UniqueFunction<void>&& work, VAddr src, u64 sr
 
 void Liverpool::RecordSafe(Common::UniqueFunction<void>&& work) {
     if (draw_pipe) {
+        KeptCut(); // FEAT-SGT-081
         draw_pipe->Push(std::move(work), DrawPipe::JobKind::Neutral);
     } else {
         work();
     }
+}
+
+// FEAT-SGT-081: the open unit ends before a job that is not a plain draw; its end goes to the
+// recorder in order with the jobs.
+void Liverpool::KeptCut() {
+#ifdef RYTY_GPU
+    if (!kept_units || !rasterizer || !draw_pipe) return;
+    if (auto* unit = rasterizer->KeptClose()) PushKeptEnd(unit);
+#endif
+}
+
+void Liverpool::PushKeptEnd(Vulkan::KeptUnit* unit) {
+#ifdef RYTY_GPU
+    DrawPipe::SetPushTag("kept unit end"); // DIAG-069
+    draw_pipe->Push(
+        [this, unit] {
+            if (auto* native = rasterizer->Native()) native->KeptUnitEnd(unit);
+        },
+        DrawPipe::JobKind::Neutral);
+#endif
 }
 
 // Captures go back to the pool when the last job reading them is done. The pool outlives
@@ -906,9 +933,11 @@ void Liverpool::RecordDraw(Common::UniqueFunction<void>&& draw, bool compute, bo
     }
     decode_draw_packet = nullptr;
 #endif
+    const u64 draw_tag = std::exchange(decode_draw_tag, 0); // FEAT-SGT-080
     if (direct_draw && rasterizer->SelectsPipelinesAhead() && !prepared_draw) {
-        selected = compute ? rasterizer->SelectComputePipelineAhead()
-                           : rasterizer->SelectPipelineAhead();
+        selected = compute       ? rasterizer->SelectComputePipelineAhead()
+                   : seen_select ? rasterizer->SelectSeenAhead(draw_tag, seen_regs_written)
+                                 : rasterizer->SelectPipelineAhead();
     }
     // PERF-GT7-031: an indirect draw's pipeline is selected now too, with its parameters (its
     // arguments, in GPU memory, don't change it). In GT7's pause menu a fifth of the draws are
@@ -1028,6 +1057,19 @@ void Liverpool::RecordDraw(Common::UniqueFunction<void>&& draw, bool compute, bo
         DrawPipe::SetPushTag(compute ? (direct_draw ? "dispatch not selected" : "indirect dispatch")
                                      : (direct_draw ? "draw not selected" : "indirect draw"));
     }
+    // FEAT-SGT-081: the draw's unit; a unit that ends here ends before this job.
+    Vulkan::KeptTag kept_tag{};
+#ifdef RYTY_GPU
+    if (kept_units) {
+        Vulkan::KeptUnit* closed = nullptr;
+        const auto* sel_now = staged ? staged->selected.get() : selected.get();
+        const bool eligible = !compute && direct_draw && !prepared_draw && !indirect &&
+                              !indirect_selected && sel_now && !FilteredDraw(regs);
+        kept_tag = rasterizer->KeptNoteDraw(sel_now, std::span<const u32>{delta.data(), delta.size()},
+                                            eligible, closed);
+        if (closed) PushKeptEnd(closed);
+    }
+#endif
     DrawPipe::Work order;
     if (staged) {
         order = [this, staged] { rasterizer->OrderBuffersAhead(*staged->selected, staged->plan); };
@@ -1041,7 +1083,8 @@ void Liverpool::RecordDraw(Common::UniqueFunction<void>&& draw, bool compute, bo
     DrawPipe::Work job{[this, delta = std::move(delta), cs, cb_extent = last_cb_extent,
                      db_extent = last_db_extent, expected = std::move(expected),
                      selected = std::move(selected), draw = std::move(draw),
-                     decode_epoch, capture = std::move(capture), staged, indirect_selected, ahead_sequence
+                     decode_epoch, capture = std::move(capture), staged, indirect_selected, ahead_sequence,
+                     kept_tag
 #ifndef NDEBUG
                      , trace_id, pair_token
 #endif
@@ -1074,6 +1117,11 @@ void Liverpool::RecordDraw(Common::UniqueFunction<void>&& draw, bool compute, bo
         rasterizer->SetDrawEpoch(sel && !indirect_selected ? decode_epoch : 0);
         rasterizer->SetReadCapture(capture.get());
         rasterizer->SetBufferPlan(staged ? &staged->plan : nullptr);
+#ifdef RYTY_GPU
+        // FEAT-SGT-081: a draw of a unit whose kept list ran instead is not recorded.
+        auto* kept_native = kept_tag.unit ? rasterizer->Native() : nullptr;
+        if (!kept_native || !kept_native->KeptDraw(kept_tag))
+#endif
         draw();
 #ifndef NDEBUG
         if (trace_id) GeometryTrace::Record("recorder_end", trace_id);
@@ -1253,6 +1301,7 @@ void Liverpool::RecordLabelWrite(VAddr address, std::vector<u8> value,
         record.seq.store(label_seq, std::memory_order_release);
         labels_pushed.store(label_seq, std::memory_order_release);
     }
+    KeptCut(); // FEAT-SGT-081
     DrawPipe::SetPushTag("label write"); // DIAG-069
     draw_pipe->Push([this, address, job, label_seq, work = std::move(work)] {
         RecorderParts::Scope part{RecorderParts::Part::Labels}; // DIAG-GT7-005
@@ -1564,6 +1613,7 @@ void Liverpool::ProcessCommands() {
             // PERF-063: flips and fault flushes read no guest memory for the window's work (a
             // barrier for the buffer stage all the same).
             if (draw_pipe) {
+                KeptCut(); // FEAT-SGT-081
                 draw_pipe->Push(std::move(callback));
             } else {
                 callback();
@@ -2218,6 +2268,7 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<c
                 regs.SetDefaults();
                 regs_dirty.MarkAll();
                 pipeline_regs_written = true;
+                seen_regs_written = true; // FEAT-SGT-080
                 break;
             }
             case PM4ItOpcode::SetConfigReg: {
@@ -2398,6 +2449,7 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<c
                 const auto cmd_address = reinterpret_cast<const void*>(header);
                 staged_index_offset = 0; // MT-005
                 decode_draw_packet = cmd_address; // OPT-012
+                decode_draw_tag = seen_select ? PM4CmdNop::DrawTagOf(lookahead_dcb) : 0; // FEAT-SGT-080
                 const bool world_hud = PM4CmdNop::FollowsWorldSpaceDraw(lookahead_dcb);
                 RecordDraw(
                     [this, cmd_address, world_hud] {
@@ -2437,6 +2489,7 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<c
                 const u32 index_offset = draw_index_off->index_offset;
                 staged_index_offset = index_offset; // MT-005
                 decode_draw_packet = cmd_address; // OPT-012
+                decode_draw_tag = seen_select ? PM4CmdNop::DrawTagOf(lookahead_dcb) : 0; // FEAT-SGT-080
                 const bool world_hud = PM4CmdNop::FollowsWorldSpaceDraw(lookahead_dcb);
                 RecordDraw(
                     [this, cmd_address, index_offset, world_hud] {
@@ -2471,6 +2524,7 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<c
                 }
                 const auto cmd_address = reinterpret_cast<const void*>(header);
                 decode_draw_packet = cmd_address; // OPT-012
+                decode_draw_tag = seen_select ? PM4CmdNop::DrawTagOf(lookahead_dcb) : 0; // FEAT-SGT-080
                 const bool world_hud = PM4CmdNop::FollowsWorldSpaceDraw(lookahead_dcb);
                 RecordDraw(
                     [this, cmd_address, world_hud] {

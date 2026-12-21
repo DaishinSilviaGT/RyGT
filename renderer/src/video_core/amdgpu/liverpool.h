@@ -40,6 +40,7 @@
 
 namespace Vulkan {
 class Rasterizer;
+struct KeptUnit; // FEAT-SGT-081
 }
 
 namespace Libraries::VideoOut {
@@ -547,6 +548,14 @@ private:
     // PERF-034: the pipeline read-ahead with the draw pipe, on the command thread.
     std::unique_ptr<ReadAheadStates> read_ahead_states;
     bool pipeline_regs_written{};
+    // FEAT-SGT-080 (SHADGT_SEEN_SELECT=1): the seen-draw selection is on; a register its state hash
+    // reads was written since the last draw; the decoded draw's identity tag.
+    bool seen_select{};
+    bool kept_units{}; ///< FEAT-SGT-081
+    void KeptCut();
+    void PushKeptEnd(Vulkan::KeptUnit* unit);
+    bool seen_regs_written{true};
+    u64 decode_draw_tag{};
     bool read_ahead_stopped_early{};
     struct {
         u64 scans;
@@ -619,8 +628,9 @@ private:
     bool WritesLiveCommands(VAddr address, u64 size) const;
     void MarkRegs(u32 first, u32 count) {
         regs_dirty.Mark(first, count);
-        if (read_ahead_states && ReadAheadStates::AffectsPipeline(first, count)) {
+        if ((read_ahead_states || seen_select) && ReadAheadStates::AffectsPipeline(first, count)) {
             pipeline_regs_written = true; // PERF-034
+            seen_regs_written = true;     // FEAT-SGT-080
         }
     }
     template <typename T>

@@ -68,6 +68,7 @@
 #include "video_core/texture_cache/image_info.h"
 #include "video_core/texture_cache/image_view.h"
 #include "video_core/renderer_vulkan/vk_graphics_pipeline.h" // SO-010
+#include "video_core/renderer_vulkan/vk_kept_unit.h" // FEAT-SGT-081
 
 namespace AmdGpu {
 union Regs;
@@ -163,6 +164,12 @@ public:
     /// buffer (called before anything else is recorded there or it is submitted).
     /// DIAG-SGT-023: `where` names the most frequent callers.
     void Splice(std::source_location where = std::source_location::current());
+
+    /// FEAT-SGT-081 (vk_rasterizer_native_kept.cpp, vk_kept_unit.h): KeptDraw, from a draw job
+    /// of a unit: true when its kept list ran instead (the draw is not recorded). KeptUnitEnd:
+    /// the unit's end, in order with the jobs.
+    bool KeptDraw(const KeptTag& tag);
+    void KeptUnitEnd(KeptUnit* unit);
 
     /// FIX-SGT-266: queues the CPU write-backs recorded so far to run once `tick` is done.
     void QueueCpuWritebacks(u64 tick);
@@ -717,6 +724,44 @@ private:
         u64 late_hits = 0, late_made = 0, late_not_kept = 0;
     };
     LongSets long_sets;
+    // FEAT-SGT-081: kept units (recorder thread).
+    struct KeptCopy;
+    struct KeptState;
+    KeptState* kept_state = nullptr; ///< lives as long as the renderer (kept lists are never freed at exit)
+    bool kept_active = false;        ///< a unit is being recorded into a list of its own
+    bool KeptStampsOk(const KeptCopy& copy, u32& failed);
+    void KeptTaintSlow(u32 why);
+    void KeptTaint(u32 why) {
+        if (kept_active) [[unlikely]] KeptTaintSlow(why);
+    }
+    void KeptNoteEntry(Native::ImageEntry* entry);
+    void KeptNoteWrite(const Native::ImageEntry* entry, const DrawnRange* range);
+    void KeptNoteMeta(VAddr address, bool cleared);
+    void KeptNoteOwner(const std::shared_ptr<const void>& owner);
+    void KeptListAcquired(Native::Rhi::CommandList* list, bool deferred);
+    void KeptBeginRecording(KeptUnit* unit, u32 occ);
+    void KeptEndRecording(bool keep_it);
+    void KeptRestoreChunks();
+    void KeptTakeList(Stream& s, u64 tick);
+    void KeptRun(KeptCopy& copy);
+    void KeptCollect();
+    void KeptDrop(KeptCopy& copy); ///< out of its unit's slot; let go once the GPU ran it
+    bool KeptHoldsList() const;      ///< the unit's own list is open and clean: nothing ends it
+    bool KeptForeignSplice() const;  ///< a Splice not of the kept code, inside a unit
+    bool KeptTakesList() const;      ///< Splice moves the list's resources into a copy
+    // FEAT-SGT-081 fed: what a kept unit's draws upload that is fed again at each reuse, and the
+    // mirrors and regions they read (checked for CPU writes at each reuse).
+    bool KeptCapturing() const;
+    void KeptNoteFlat(u32 sw, void* data, u32 bytes);
+    void KeptNoteTable(u32 sw, void* data, u32 bytes);
+    void KeptNoteSlot(u32 sw, u32 slot, bool direct, u32 size);
+    void KeptNoteRange(VAddr base, u64 size, bool mirror);
+    bool KeptRangesClean(const KeptCopy& copy);
+    bool KeptFeed(KeptCopy& copy, const KeptUnit& unit, u32 occ, u32& failed, bool write);
+    bool KeptFeedMatches(const KeptCopy& copy, const KeptUnit& unit, u32 occ);
+    bool KeptFeedWalk(KeptCopy& copy, const KeptUnit& unit, u32 occ, u32& failed, int mode);
+    /// The size a buffer would be bound with through the direct table at this address, 0: not.
+    u64 KeptDirectSize(VAddr base, u64 sharp_size);
     static constexpr size_t LongSetLimit = 200000;
     alignas(64) std::atomic<bool> long_sets_over_limit{false};
     bool skip_empty_long_sets_upkeep = false;
@@ -1258,6 +1303,8 @@ private:
     std::optional<std::pair<vk::Buffer, u64>> GuestBuffer(VAddr address, u64 size, bool write,
                                                           bool mirror = false,
                                                           bool copy_small = false);
+    std::optional<std::pair<vk::Buffer, u64>> GuestBufferInner(VAddr address, u64 size, bool write,
+                                                               bool mirror, bool copy_small);
 
     /// OPT-013: the targets the previous draw resolved, by the registers that name them, while
     /// the registry made or dropped no picture and no memory was unmapped. Clears, rewrites,
@@ -1378,6 +1425,7 @@ private:
         u64 pipeline_epoch = 0; ///< the list's pipeline bind epoch
         bool invalidate = false; ///< a shader-object bind forgot the list's binds (FIX-GTS-420)
         bool on_binder = false;
+        bool kept = false; ///< FEAT-SGT-081: recorded into a list that is kept
 #if !defined(NDEBUG)
         bool timed = false; ///< PERF-SGT-335: the recorder times this draw (one in 16)
 #endif

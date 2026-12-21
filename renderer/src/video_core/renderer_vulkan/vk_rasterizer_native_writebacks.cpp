@@ -36,6 +36,7 @@ static bool GtsCpuWritebackNow(const Native::ImageEntry* entry) {
 // copy, a tiling dispatch and their barriers each) took 17% of the GPU's time in a GPU Trace.
 // SHADGT_NATIVE_WRITEBACK_EACH=1: after each draw, as before.
 void NativeRenderer::QueueWriteback(const Native::ImageEntry* entry) {
+    KeptTaint(TaintWriteback); // FEAT-SGT-081
     static const bool each = [] {
         const char* env = std::getenv("SHADGT_NATIVE_WRITEBACK_EACH");
         return env && env[0] == '1';
@@ -745,6 +746,7 @@ void NativeRenderer::PrepareImages(std::span<const Native::ImageEntry* const> sa
     if (!init && !uploads) {
         return;
     }
+    KeptTaint(TaintUpload); // FEAT-SGT-081
     Stream& s = Ctx().stream;
     trace.Next(2);
     EndRendering();
@@ -774,6 +776,7 @@ void NativeRenderer::PrepareImages(std::span<const Native::ImageEntry* const> sa
 }
 
 void NativeRenderer::ChunkFlushCheck() {
+    if (KeptHoldsList()) return; // FEAT-SGT-081: a kept unit's list ends at the unit's end
     // Long lists are run and submitted as they grow, so the GPU starts on them (as the old
     // path's SubmitChunkIfNeeded does).
     if (Ctx().stream.commands >= SpliceAfter) {

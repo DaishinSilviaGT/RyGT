@@ -158,6 +158,10 @@ void NativeRenderer::BindBuffers(const Shader::Info& stage, const AmdGpu::Regs& 
                     std::memcpy(data, stage.flattened_ud_buf.data(), size);
                     if (widen_flat && stage.sw_stage == Shader::SwStage::Vertex) {
                         WidenFlattened(stage.pgm_hash, reinterpret_cast<u8*>(data), size); // WIDE-030
+                        KeptTaint(TaintFeed); // FEAT-SGT-081: not what is fed
+                    }
+                    if (kept_active && KeptCapturing()) [[unlikely]] {
+                        KeptNoteFlat(u32(stage.sw_stage), data, size); // FEAT-SGT-081 fed
                     }
                     info = {buffer, offset, size};
                 }
@@ -195,8 +199,16 @@ void NativeRenderer::BindBuffers(const Shader::Info& stage, const AmdGpu::Regs& 
                     });
                 }
                 const u32 bytes = static_cast<u32>(table.size_bytes());
-                const auto [buffer, offset] = UploadBytes(upload_slot + 2, table.data(), bytes, alignment);
-                info = {buffer, offset, bytes};
+                if (kept_active && KeptCapturing()) [[unlikely]] {
+                    // FEAT-SGT-081 fed: a table of its own (fed again at each reuse), not shared.
+                    const auto [buffer, offset, data] = Allocate(bytes, alignment);
+                    std::memcpy(data, table.data(), bytes);
+                    KeptNoteTable(u32(stage.sw_stage), data, bytes);
+                    info = {buffer, offset, bytes};
+                } else {
+                    const auto [buffer, offset] = UploadBytes(upload_slot + 2, table.data(), bytes, alignment);
+                    info = {buffer, offset, bytes};
+                }
                 break;
             }
             case Shader::BufferType::SharedMemory: {
@@ -702,7 +714,42 @@ void NativeRenderer::BindBuffers(const Shader::Info& stage, const AmdGpu::Regs& 
         b.AppendStorageWrite(binding.unified++, in_place_storage_writes);
         ++binding.buffer;
     }
+    // FEAT-SGT-081 fed: which of a kept unit's buffers were read through the direct table, and
+    // at what size (fed again at each reuse); one that could have been and wasn't makes the unit
+    // exact.
+    if (kept_active && KeptCapturing()) [[unlikely]] {
+        for (u32 slot = 0; slot < stage.buffers.size(); ++slot) {
+            const auto& desc = stage.buffers[slot];
+            if (desc.IsSpecial() || !desc.IsDirectEligible()) continue;
+            const bool in_table = slot < direct_entries.size() && direct_entries[slot][3] == 1u;
+            KeptNoteSlot(u32(stage.sw_stage), slot, in_table,
+                         in_table ? direct_entries[slot][2] : 0);
+        }
+    }
     (void)compute;
+}
+
+u64 NativeRenderer::KeptDirectSize(VAddr base, u64 sharp_size) {
+    constexpr u64 GpuAddressLimit = 1ULL << 40;
+    auto* direct = r.buffer_cache.GetDirectMemory();
+    if (!direct || base == 0 || sharp_size == 0 || base >= GpuAddressLimit) return 0;
+    if (sharp_size >= 1_GB && !r.memory->IsValidMapping(base)) return 0;
+    if (!r.IsMappedStart(base)) return 0;
+    static const bool readable_cut = [] {
+        const char* env = std::getenv("SHADGT_NATIVE_READABLE_CUT");
+        return !(env && env[0] == '0');
+    }();
+    u64 size = r.memory->ClampRangeSize(base, sharp_size);
+    size = Native::ReadableBindingSize(base, size, false, readable_cut, true,
+        [&](u64 a, u64 n) { std::shared_lock lock{buffer_map_mutex}; return RegionOver(a, n) != nullptr; },
+        [&](u64 a, u64 n) { return direct->EnsureImported(a, n); },
+        [&](u64 a, u64 n) { return Native::ReadablePrefix(reinterpret_cast<const void*>(a), n); });
+    size = PerFrameReadCut(base, size, false);
+    size = PerFrameWriteCut(base, size, false);
+    size = ListedReadCut(base, size, false);
+    if (size == 0 || size >= (u64{1} << 32)) return 0;
+    if (RegionOver(base, size) || !direct->EnsureImported(base, size)) return 0;
+    return size;
 }
 
 size_t NativeRenderer::TextureMemoSlot(const std::array<u64, 4>& raw_sharp, u32 flags) const {
@@ -1937,6 +1984,7 @@ NativeRenderer::BindInputs NativeRenderer::TakeBindInputs(Stream& s, const DrawB
     inputs.pipeline_epoch = s.pipelines.InvalidationEpoch();
     inputs.invalidate = std::exchange(s.binding_commands_stale, false);
     inputs.push = b.push;
+    inputs.kept = kept_active; // FEAT-SGT-081: a kept list's sets are its own
     return inputs;
 }
 
@@ -2326,7 +2374,9 @@ void NativeRenderer::PushBindingsWith(const Pipeline& pipeline, vk::PipelineBind
         // serial recorder reuses a million): 11.5 us a draw for 5.6. The worker binds a kept
         // set with its offsets as the recorder does (FIX-GTS-394); a new one's rows are
         // staged and written before the pass is handed over, and before any serial draw.
-        bool long_lived = long_sets_on && dynamic_buffers != 0 && cacheable;
+        // FEAT-SGT-081: a long-lived set is written again once retired, which a kept list that
+        // binds it could not survive.
+        bool long_lived = long_sets_on && dynamic_buffers != 0 && cacheable && !inputs.kept;
         // PERF-GTS-398: held from the lookup until the new set is in the table.
         std::unique_lock<std::mutex> long_lock{long_sets_mutex, std::defer_lock};
         if (long_lived) {

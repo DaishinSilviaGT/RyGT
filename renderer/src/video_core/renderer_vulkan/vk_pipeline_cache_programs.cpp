@@ -490,6 +490,7 @@ PipelineCache::Result PipelineCache::GetProgramImpl(HwStage hw_stage, SwStage sw
             if (!it_pgm.value()->modules.empty()) {
                 // Pipelines already built keep the old modules alive.
                 retired_programs.push_back(std::move(it_pgm.value()));
+                selection_epoch.fetch_add(1, std::memory_order_release); // FEAT-SGT-080
                 it_pgm.value() = std::make_unique<Program>();
             }
         }
@@ -1004,6 +1005,7 @@ std::optional<vk::ShaderModule> PipelineCache::ReplaceShader(vk::ShaderModule mo
             if (std::holds_alternative<GraphicsPipelineKey>(key)) {
                 auto& graphics_key = std::get<GraphicsPipelineKey>(key);
                 graphics_pipelines.erase(graphics_key);
+                selection_epoch.fetch_add(1, std::memory_order_release); // FEAT-SGT-080
                 prewarm_unclaimed.erase(graphics_key); // FIX-GTS-468
             } else if (std::holds_alternative<ComputePipelineKey>(key)) {
                 auto& compute_key = std::get<ComputePipelineKey>(key);

@@ -542,6 +542,7 @@ bool NativeRenderer::RefreshMirror(Mirror& mirror) {
     if (mirror.dirty_pages.empty()) {
         return true;
     }
+    KeptTaint(TaintMirror); // FEAT-SGT-081
     const VAddr mirror_begin = mirror.begin, mirror_end = mirror.end;
     Mirror* const original = &mirror;
     auto* direct = r.buffer_cache.GetDirectMemory();
@@ -626,6 +627,7 @@ void NativeRenderer::MakePendingMirrors() {
     if (pending_mirrors.empty() || !Ctx().stream.list) {
         return;
     }
+    KeptTaint(TaintMirror); // FEAT-SGT-081
     mirror_promotion_budget.BeginFrame(frame);
     const bool mirror_diag=MirrorDiagnosticEnabled();
     if (!mirror_promotion_budget.Available()) {
@@ -1396,6 +1398,7 @@ void NativeRenderer::RefreshRegion(Region& region, VAddr address, u64 size) {
     if (dirty.empty() || size == 0) {
         return;
     }
+    KeptTaint(TaintMirror); // FEAT-SGT-081
     if (!region.dirty_sorted) {
         std::ranges::sort(dirty);
         dirty.erase(std::unique(dirty.begin(), dirty.end()), dirty.end());

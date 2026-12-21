@@ -25,6 +25,7 @@
 #include "video_core/page_manager.h"
 #include "video_core/renderer_vulkan/vk_pipeline_cache.h"
 #include "video_core/renderer_vulkan/vk_scheduler.h"
+#include "video_core/renderer_vulkan/vk_kept_unit.h"
 #include "video_core/texture_cache/texture_cache.h"
 #ifdef RYTY_GPU
 #include "ryty_gpu/ryty_gts_dlss.h"
@@ -125,6 +126,21 @@ public:
         const DrawIndirectParams* indirect = nullptr);
     /// PERF-055: the same for a direct dispatch it is decoding (-DisablePerf 66: none).
     SelectedPipelinePtr SelectComputePipelineAhead();
+    /// FEAT-SGT-080 (SHADGT_SEEN_SELECT=1): on the command thread, a direct draw's selection: the
+    /// one stored for its identity tag when its registers and descriptors are as then, else
+    /// SelectPipelineAhead (and that is stored). regs_written: a pipeline register was written
+    /// since the last call (cleared here).
+    SelectedPipelinePtr SelectSeenAhead(u64 tag, bool& regs_written);
+    static bool SeenSelectOn();
+    struct SeenTable; ///< FEAT-SGT-080 (vk_rasterizer_seen.cpp)
+    /// FEAT-SGT-081 (SHADGT_KEPT_UNITS=1 with SHADGT_SEEN_SELECT=1): on the command processor.
+    /// KeptNoteDraw: a draw job's unit tag (none: unit null); closed: a unit that ended before
+    /// this draw (its end goes to the recorder first). KeptClose: a job that is not a plain draw
+    /// is next (the open unit ends).
+    static bool KeptOn();
+    KeptTag KeptNoteDraw(const SelectedPipeline* selected, std::span<const u32> delta,
+                         bool eligible, KeptUnit*& closed);
+    KeptUnit* KeptClose();
     /// NAT-030: on a game job thread whose registers Liverpool::SetThreadDrawState installed,
     /// the built pipeline of its draw, or nullptr (special draws, quad lists, not built yet).
     const GraphicsPipeline* LookupJobPipeline(std::shared_ptr<const void>& keepalive,
@@ -573,6 +589,9 @@ private:
     std::atomic<u32> shared_lookup_turn{};  ///< PERF-415
     std::atomic<u32> shared_lookup_draws{}; ///< PERF-415: not yet counted by the cache
     Common::Recycler<SelectedPipelinePtr, 4096> selected_recycler;
+    SeenTable* seen_table{};
+    void SeenTick(SeenTable& t);
+    void SeenWindow(SeenTable& t, bool force_line);
     const Common::ReadCapture* read_capture{}; // PERF-063
     const char* capture_failure{};
     std::vector<std::pair<VAddr, u64>> capture_writes; // PERF-070
