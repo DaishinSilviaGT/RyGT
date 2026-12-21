@@ -98,6 +98,150 @@ namespace RyGT
             Check(!File.Exists(Path.Combine(game, MozaModule.Name)), "MOZA check wrote a game file");
         }
 
+        // FEAT-GT7-312: synthetic profiles and independent RyGT installations.
+        static void Nightly173Checks(string root)
+        {
+            string folder = Path.Combine(root, "profiles");
+            string shared = GameLayout.TitleId + ".xml", local = Path.Combine(folder, Gt7Update173.PatchName);
+            string xml = PatchXml(GameLayout.TitleId, OfflinePatch.GroupName,
+                "<Line Type=\"bytes\" Address=\"0x400100\" Value=\"01\"/>");
+            string newer = "<Metadata Name=\"Offline mode (1.73)\" AppVer=\"01.73\" AppElf=\"eboot.bin\" PatchVer=\"1.73\">" +
+                "<PatchList><Line Type=\"bytes\" Address=\"0x400100\" Value=\"02\"/></PatchList></Metadata>";
+            string merged = xml.Replace("</Patch>", newer + "</Patch>");
+            Put(folder, shared, xml);
+            OfflinePatch.Preserve173(folder);
+            Check(!File.Exists(local), "No local profile created for stock 1.71");
+            Reject(() => OfflinePatch.Load173(folder), "1.73 fell back to the 1.71 group");
+            Put(folder, shared, merged.Replace("01.73", "01.71"));
+            Reject(() => OfflinePatch.Load173(folder), "Group with wrong game version accepted");
+            Put(folder, shared, merged.Replace("</Patch>", newer + "</Patch>"));
+            Reject(() => OfflinePatch.Load173(folder), "Duplicate 1.73 profile accepted");
+            Check(OfflinePatch.Load(Path.Combine(folder, shared)).Writes.Single().Value[0] == 1, "1.71 group isolated");
+            Put(folder, shared, merged);
+            var profile = OfflinePatch.Load173(folder);
+            Check(profile.Writes.Single().Value[0] == 2, "Selected 1.73 group");
+            string game = Path.Combine(root, "merged"), update = Path.Combine(root, "separate");
+            string exe = Path.Combine(root, "converted.exe");
+            Put(game, "eboot.bin", "game");
+            Put(update, "eboot.bin", "newer");
+            File.WriteAllText(exe, "output");
+            string stamp = Gt7Update173.State(Gt7Update173.FileHash(Path.Combine(game, "eboot.bin")), profile, exe);
+            Func<bool> current = () => Gt7Update173.Current(stamp, game, null, folder, exe);
+            Check(current(), "Unchanged merged installation");
+            Check(!Gt7Update173.Current(stamp, game, update, folder, exe), "Separate update takes precedence");
+            Check(!Gt7Update173.Current(Gt7Update173.Stamp, game, null, folder, exe), "Legacy stamp needs a refresh");
+            string input = Path.Combine(game, "eboot.bin");
+            var time = File.GetLastWriteTimeUtc(input);
+            Put(game, "eboot.bin", "edit");
+            File.SetLastWriteTimeUtc(input, time);
+            Check(!current(), "Same-size edit with restored timestamp");
+            Put(game, "eboot.bin", "game");
+            File.WriteAllText(exe, "edited");
+            Check(!current(), "Changed converted executable");
+            File.WriteAllText(exe, "output");
+            Put(folder, shared, merged.Replace("Value=\"02\"", "Value=\"03\""));
+            Check(!current(), "Changed 1.73 profile");
+            Put(folder, shared, merged.Replace("Value=\"01\"", "Value=\"04\""));
+            Check(current(), "Unrelated 1.71 change ignored");
+            OfflinePatch.Preserve173(folder);
+            Check(File.Exists(local) && !File.ReadAllText(local).Contains("Unlock Vehicle"), "Only 1.73 saved");
+            Put(folder, shared, xml);
+            Check(current(), "Profile survives Nightly replacement");
+            string original = File.ReadAllText(local);
+            Put(folder, shared, merged.Replace("Value=\"02\"", "Value=\"05\""));
+            OfflinePatch.Preserve173(folder);
+            Check(File.ReadAllText(local) == original && current(), "Standalone profile has priority");
+            File.Delete(exe);
+            Check(!current(), "Missing output");
+        }
+
+        static byte[] SaveFixture(bool newer)
+        {
+            var added = new[] { "CCNCIV", "FMEVTREC", "LRFMINV", "LRFMEL" };
+            using (var data = new MemoryStream())
+            using (var writer = new BinaryWriter(data))
+            {
+                int common = 0;
+                for (int i = 0; i < (newer ? 42 : 38); ++i)
+                {
+                    int extra = newer ? Array.IndexOf(new[] { 3, 7, 12, 22 }, i) : -1;
+                    string name = extra >= 0 ? added[extra] : "ITEM" + (common++);
+                    if (i == 0) name = "BRCRPLY";
+                    if (i == (newer ? 19 : 16)) name = "GARAGE";
+                    if (i == (newer ? 37 : 33)) name = "PROGRESS";
+                    int at = (int)data.Position;
+                    writer.Write(newer && i >= 37 ? i + 2 : i);
+                    writer.Write(0);
+                    writer.Write(1);
+                    writer.Write(1);
+                    writer.Write(0L);
+                    writer.Write(Encoding.ASCII.GetBytes(name));
+                    while (data.Position < at + 56) writer.Write((byte)0);
+                    writer.Write((byte)(newer ? 73 : 71));
+                }
+                return data.ToArray();
+            }
+        }
+
+        static void SaveImportChecks(string root)
+        {
+            string from = Path.Combine(root, "save171"), to = Path.Combine(root, "save173");
+            string slot = Path.Combine("user", "savedata", GameLayout.TitleId);
+            string sub = Path.Combine(slot, "_sd", "gt7offline");
+            string stamp = Path.Combine("convert", GameLayout.TitleId, "offline-patch.txt");
+            string target = Path.Combine(to, sub);
+            Directory.CreateDirectory(target);
+            Directory.CreateDirectory(Path.Combine(from, sub));
+            byte[] source = SaveFixture(false), reference = SaveFixture(true);
+            string template = Path.Combine(root, "reference.bin");
+            File.WriteAllBytes(template, reference);
+            File.WriteAllBytes(Path.Combine(from, sub, "gt7save.bin"), source);
+            Check(Gt7SaveLayout.NeedsTemplate(source) && !Gt7SaveLayout.NeedsTemplate(reference), "Source and target layouts");
+            Reject(() => Gt7SaveLayout.Upgrade(source, source), "1.71 used as a 1.73 template");
+            Reject(() => Gt7SaveLayout.NeedsTemplate(source.Take(source.Length - 1).ToArray()), "Truncated save");
+            var invalid = (byte[])reference.Clone();
+            invalid[57 + 24] = (byte)'X';
+            Reject(() => Gt7SaveLayout.Upgrade(source, invalid), "Missing common record");
+            var upgraded = Gt7SaveLayout.Upgrade(source, reference);
+            Check(!Gt7SaveLayout.NeedsTemplate(upgraded) && upgraded[19 * 57 + 56] == 71 &&
+                upgraded[37 * 57 + 56] == 71 && upgraded[3 * 57 + 56] == 73, "Imported records and template additions");
+            Put(from, Path.Combine(sub, "milestones.bin"), "milestones");
+            Put(from, Path.Combine(slot, "download0", "photo.jpg"), "photo");
+            Action import = () => LoaderForm.SaveImport173.Import(from, to, template);
+            Reject(import, "Unprepared destination");
+            Put(to, stamp, Gt7Update173.Stamp + "-names171|test");
+            Reject(() => LoaderForm.SaveImport173.Import(to, to), "Shared source and destination");
+            Put(from, Path.Combine(sub, "pending.tmp"), "busy");
+            Reject(import, "Unfinished source save");
+            File.Delete(Path.Combine(from, sub, "pending.tmp"));
+            Put(from, Path.Combine(sub, "gt7s173.bin"), "mixed");
+            Reject(import, "Mixed versions");
+            File.Delete(Path.Combine(from, sub, "gt7s173.bin"));
+            Reject(() => LoaderForm.SaveImport173.Import(from, to), "Missing template");
+            Check(LoaderForm.SaveImport173.Import(from, to, template) == 3, "All save files copied");
+            Check(File.ReadAllBytes(Path.Combine(target, "gt7save.bin")).SequenceEqual(upgraded) &&
+                File.ReadAllText(Path.Combine(target, "milestones.bin")) == "milestones", "Same save names as 1.71");
+            Check(File.ReadAllText(Path.Combine(to, slot, "download0", "photo.jpg")) == "photo", "Nested save data");
+            Check(File.ReadAllBytes(Path.Combine(from, sub, "gt7save.bin")).SequenceEqual(source) &&
+                File.Exists(Path.Combine(from, sub, "milestones.bin")), "Source preserved");
+            Reject(import, "Existing destination overwritten");
+            Reject(() => LoaderForm.SaveImport173.Guard(from, true), "1.73 adopted an existing 1.71 save");
+            Reject(() => LoaderForm.SaveImport173.Guard(to, false), "1.71 adopted the 1.73 save");
+            LoaderForm.SaveImport173.Guard(to, true);
+            string old = Path.Combine(root, "legacy173"), fresh = Path.Combine(root, "new173");
+            Directory.CreateDirectory(Path.Combine(fresh, sub));
+            Put(fresh, stamp, Gt7Update173.Stamp + "-names171|test");
+            Directory.CreateDirectory(Path.Combine(old, sub));
+            File.WriteAllBytes(Path.Combine(old, sub, "gt7s173.bin"), reference);
+            Put(old, Path.Combine(sub, "milest_173.bin"), "records");
+            Put(old, Path.Combine(sub, "workout_history.bin"), "history");
+            Check(LoaderForm.SaveImport173.Import(old, fresh) == 3, "Older 1.73 save imported");
+            Check(File.ReadAllBytes(Path.Combine(fresh, sub, "gt7save.bin")).SequenceEqual(reference) &&
+                File.ReadAllText(Path.Combine(fresh, sub, "milestones.bin")) == "records" &&
+                File.ReadAllText(Path.Combine(fresh, sub, "workout_history.bin")) == "history" &&
+                File.Exists(Path.Combine(old, sub, "gt7s173.bin")), "Only the legacy copy is renamed");
+        }
+
         static void OfflineChecks(string root)
         {
             string xml = Path.Combine(root, "offline.xml");
@@ -233,6 +377,8 @@ namespace RyGT
             try
             {
                 Update173Checks(root);
+                Nightly173Checks(root);
+                SaveImportChecks(root);
                 Dump(baseDir);
                 var merged = new GameLayout(baseDir, null, runtime);
                 Check(merged.Version == "01.00", "Merged version");

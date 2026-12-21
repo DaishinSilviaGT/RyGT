@@ -511,6 +511,7 @@ namespace RyGT
         {
             string path = relative.Replace('/', '\\').TrimStart('\\');
             if (path.Contains("..") || Path.IsPathRooted(path)) return true;
+            if (path.Equals(@"patches\" + Gt7Update173.PatchName, StringComparison.OrdinalIgnoreCase)) return true;
             foreach (var folder in ProtectedFolders)
                 if (path.StartsWith(folder + "\\", StringComparison.OrdinalIgnoreCase)) return true;
             // GAME-005: the old save folders the runtime set aside (_sd.moved-<date>, download0.moved-<date>).
@@ -663,6 +664,10 @@ namespace RyGT
             }
             files = files.Where(f => !VersionFiles.Contains(f, StringComparer.OrdinalIgnoreCase))
                          .Concat(files.Where(f => VersionFiles.Contains(f, StringComparer.OrdinalIgnoreCase))).ToList();
+
+            // FEAT-GT7-312: leave the downloaded file and its checksum unchanged.
+            if (files.Contains(@"patches\CUSA24769.xml", StringComparer.OrdinalIgnoreCase))
+                OfflinePatch.Preserve173(Path.Combine(root, "patches"));
 
             string installed = InstalledVersion(root) ?? "unknown";
             string backup = Path.Combine(folder, "backup-" + installed);

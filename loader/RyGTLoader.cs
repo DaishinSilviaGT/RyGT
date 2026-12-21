@@ -2845,6 +2845,13 @@ namespace RyGT
             open.Click += delegate { OpenFolder(); };
             actions.Controls.Add(setup);
             actions.Controls.Add(open);
+            if (target == GameKind.GT7)
+            {
+                // FEAT-GT7-312: visible after setting up the 1.73 installation.
+                importGt7Save = new Button { Text = "Import GT7 save", AutoSize = true, Visible = false, Margin = new Padding(10, 0, 0, 0) };
+                importGt7Save.Click += delegate { ImportGt7Save(); };
+                actions.Controls.Add(importGt7Save);
+            }
             gamePage.Controls.Add(actions);
             var gameStatus = new Label { AutoSize = true, MaximumSize = new Size(860, 0), ForeColor = Dark.DimText, Tag = "heading", Margin = new Padding(1, 12, 0, 0), Text = status.Text };
             gamePage.Controls.Add(gameStatus);

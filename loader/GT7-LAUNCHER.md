@@ -23,9 +23,10 @@ the selected base/merged game. It converts into a staging folder first, preservi
 executable if conversion fails. When replacing `app0`, the previous tree is retained as
 `app0.previous-<timestamp>`; source dumps and saves are left intact.
 
-**Verified dump: the local CUSA24769 dump with `APP_VER` metadata `01.00`.** Separate-update selection and overlays are tested,
-but later game updates have not been verified for conversion or gameplay. The known 1.00 conversion
-fix is gated by the complete ELF's SHA-256 and cannot be applied accidentally to another executable.
+For experimental 1.73 setup, use a separate RyGT folder. Both game versions use the same
+title ID and save filenames. Keep your 1.71 installation and backups intact. Setup checks the
+executable against known builds, including one already prepared variant. An unknown executable
+is rejected even when its size matches.
 
 The release must include the open-source converter, GT7 runtime libraries, renderer, and their
 redistributable dependencies. Players provide all game files, firmware modules, and fonts.
@@ -33,7 +34,36 @@ No game, firmware, saves, GT Sport scripts, or game shader packs belong in a rel
 The generic project icon is original artwork; GT7's own window icon and background are read from
 the player's game files after setup.
 
-## Offline mode patch
+## GT7 1.73 and Nightly updates
+
+FEAT-GT7-312. Supply a matching local `patches/CUSA24769-01.73.xml` with one `Offline mode`
+group, or add a separate `Offline mode (1.73)` group to `patches/CUSA24769.xml`. The standalone
+file takes priority. The 1.73 group uses PatchVer 1.73 and targets eboot.bin. The project does
+not supply this profile. Normal setup still verifies the prepared executable and converted ranges.
+
+Play checks the source, the selected profile and the converted executable. A setup from an older
+build needs one refresh. When the updater replaces a combined XML, it keeps a local copy of
+the 1.73 group in the standalone file. The package and rollback files remain unchanged.
+A rebuilt MOZA Windows placeholder is staged again on Play. Unrecognized app0 files stop Play.
+
+### Import an offline save
+
+1. Back up both installations. Close GT7. Set up 1.73 in a fresh RyGT folder and open
+   **Settings > Game > Import GT7 save** before the first Play.
+2. Choose the old RyGT folder containing `user/savedata/CUSA24769`. The entire folder is
+   copied to a staging directory and verified. The destination must have no save files.
+3. For a 1.71 save, select your own fresh 1.73 `gt7save.bin` from a separate installation.
+   The importer maps 38 records by name and copies four additional records from the reference.
+   It preserves the old record contents. Internal game data versions can still differ.
+   A recognized 1.73 save with older filenames only needs its copy renamed.
+4. Start Offline. Check the garage, credits and progress, then quit normally and reopen the game.
+   Keep both originals until the imported save has been tested. The nickname under `data` is separate.
+
+Both installations use `user/savedata/CUSA24769/_sd/gt7offline` under their own RyGT roots.
+The main files are `gt7save.bin`, `milestones.bin` and `workout_history.bin`.
+Import is experimental. It does not synchronize progress or combine two garages.
+
+## Offline mode patch for 1.71
 
 GT7's dealerships ("Failed to get sales list") work with the community **Offline mode** patch, the
 ps-patch-system XML of Proper Offline Patch v1.0 for CUSA24769. Releases include that file as
