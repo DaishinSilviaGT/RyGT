@@ -1290,6 +1290,8 @@ bool Instance::CreateDevice() {
                 .shaderStorageImageWriteWithoutFormat =
                     xess && features.shaderStorageImageWriteWithoutFormat,
                 // FEAT-SGT-082: the bindless heap's arrays are indexed by a value read from memory.
+                .shaderUniformBufferArrayDynamicIndexing =
+                    Common::BindlessOn() && features.shaderUniformBufferArrayDynamicIndexing,
                 .shaderSampledImageArrayDynamicIndexing =
                     Common::BindlessOn() && features.shaderSampledImageArrayDynamicIndexing,
                 .shaderStorageBufferArrayDynamicIndexing =
@@ -1320,6 +1322,8 @@ bool Instance::CreateDevice() {
             .shaderInt8 = vk12_features.shaderInt8,
             // FEAT-SGT-082: the bindless heap (descriptors written while lists that bind the heap run).
             .descriptorIndexing = Common::BindlessOn() && vk12_features.descriptorIndexing,
+            .descriptorBindingUniformBufferUpdateAfterBind =
+                Common::BindlessOn() && vk12_features.descriptorBindingUniformBufferUpdateAfterBind,
             .descriptorBindingSampledImageUpdateAfterBind =
                 Common::BindlessOn() && vk12_features.descriptorBindingSampledImageUpdateAfterBind,
             .descriptorBindingStorageImageUpdateAfterBind =

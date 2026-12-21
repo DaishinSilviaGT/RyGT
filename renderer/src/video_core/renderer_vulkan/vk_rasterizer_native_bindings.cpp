@@ -2222,12 +2222,56 @@ void NativeRenderer::PushBindless(const Pipeline& pipeline, vk::PipelineBindPoin
     for (size_t i = 0; i < where.size(); ++i) {
         tables[where[i].first][where[i].second] = slots[i];
     }
+    // The tables go to the open list's upload chunk and are read as uniform buffers: a window
+    // slot covers 64 KB of the chunk from a 32 KB step, so a table up to 32 KB fits in the
+    // window of its start. A thread keeps its window while the list and the chunk stay.
+    struct OpenWindow {
+        VkBuffer buffer = VK_NULL_HANDLE;
+        u64 index = ~0ull;
+        u64 tick = 0;
+        u32 slot = 0;
+    };
+    static thread_local OpenWindow window;
+    const u64 list_tick = r.scheduler.CurrentTick() + 1;
     for (u32 set = 0; set < Backend::MaxDescriptorSets; ++set) {
         if (!(used & (1u << set))) continue;
         const u32 bytes = u32(tables[set].size() * sizeof(u32));
+        if (bytes > BindlessHeap::WindowStride) {
+            static std::atomic<u32> logged{};
+            if (logged.fetch_add(1) < 4) {
+                LOG_ERROR(Render_Vulkan, "FEAT-SGT-082: a stage table of {} bytes is over 32 KB",
+                          bytes);
+            }
+            b.failed = true;
+            return;
+        }
         const auto [buffer, offset, data] = Allocate(bytes, 16);
+        if (!data) {
+            b.failed = true;
+            return;
+        }
         std::memcpy(data, tables[set].data(), bytes);
-        b.push.SetBindlessTable(set, t_buffer_addresses.Get(vk_device, buffer) + offset);
+        const u64 index = offset / BindlessHeap::WindowStride;
+        if (window.buffer != VkBuffer(buffer) || window.index != index || window.tick != list_tick) {
+            const u64 start = index * BindlessHeap::WindowStride;
+            // Allocate took the table from the stream's newest chunk.
+            const u64 whole = s.chunks.empty() ? 0 : s.chunks.back().buffer->Size();
+            const u64 range = std::min<u64>(BindlessHeap::WindowBytes,
+                                            whole > start ? whole - start : offset + bytes - start);
+            const u32 slot = heap->TableWindow(buffer, start, range, list_tick,
+                                               [this](u64 tick) { return r.scheduler.IsFree(tick); });
+            if (slot == 0) {
+                static std::atomic<u32> logged{};
+                if (logged.fetch_add(1) < 4) {
+                    LOG_ERROR(Render_Vulkan, "FEAT-SGT-082: no table window slot left");
+                }
+                b.failed = true;
+                return;
+            }
+            window = {VkBuffer(buffer), index, list_tick, slot};
+        }
+        const u64 in_window = offset - index * BindlessHeap::WindowStride;
+        b.push.SetBindlessTable(set, u64(window.slot) | (in_window << 32));
     }
     const auto stage_flags =
         pipeline.IsCompute() ? vk::ShaderStageFlagBits::eCompute : AllGraphicsStageBits;

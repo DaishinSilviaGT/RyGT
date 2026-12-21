@@ -525,6 +525,12 @@ void SetupCapabilities(const Info& info, const Profile& profile, const RuntimeIn
         ctx.AddCapability(spv::Capability::StorageImageArrayDynamicIndexing);
         ctx.AddExtension("SPV_EXT_descriptor_indexing");
     }
+    if (profile.bindless) {
+        // FEAT-SGT-082: stage tables are read from the heap's uniform buffer windows.
+        ctx.AddCapability(spv::Capability::RuntimeDescriptorArray);
+        ctx.AddCapability(spv::Capability::UniformBufferArrayDynamicIndexing);
+        ctx.AddExtension("SPV_EXT_descriptor_indexing");
+    }
     if (profile.bindless && !info.buffers.empty()) {
         // FEAT-SGT-082: the heap's buffer array (binding 3), indexed by slots from the table.
         ctx.AddCapability(spv::Capability::RuntimeDescriptorArray);

@@ -18,10 +18,11 @@ namespace Vulkan {
 namespace {
 constexpr std::array<u32, BindlessHeap::Kinds> Capacity{
     BindlessHeap::SampledSlots, BindlessHeap::StorageSlots, BindlessHeap::SamplerSlots,
-    BindlessHeap::BufferSlots};
+    BindlessHeap::BufferSlots, BindlessHeap::WindowSlots};
 constexpr std::array<vk::DescriptorType, BindlessHeap::Kinds> Types{
     vk::DescriptorType::eSampledImage, vk::DescriptorType::eStorageImage,
-    vk::DescriptorType::eSampler, vk::DescriptorType::eStorageBuffer};
+    vk::DescriptorType::eSampler, vk::DescriptorType::eStorageBuffer,
+    vk::DescriptorType::eUniformBuffer};
 } // namespace
 
 BindlessHeap::BindlessHeap(vk::Device device_) : device{device_} {
@@ -132,10 +133,14 @@ BindlessHeap::BindlessHeap(vk::Device device_) : device{device_} {
         device.updateDescriptorSets(1u, &writes[2], 0, nullptr);
     }
     device.updateDescriptorSets(1u, &writes[3], 0, nullptr);
+    writes[4] = writes[3];
+    writes[4].dstBinding = 4;
+    writes[4].descriptorType = Types[4];
+    device.updateDescriptorSets(1u, &writes[4], 0, nullptr);
     LOG_WARNING(Render_Vulkan,
                 "FEAT-SGT-082: bindless heap made ({} pictures, {} storage pictures, {} samplers, "
-                "{} buffers)",
-                SampledSlots, StorageSlots, SamplerSlots, BufferSlots);
+                "{} buffers, {} table windows)",
+                SampledSlots, StorageSlots, SamplerSlots, BufferSlots, WindowSlots);
 }
 
 BindlessHeap* BindlessHeap::Get(vk::Device device) {
@@ -161,7 +166,7 @@ BindlessHeap::~BindlessHeap() {
 
 void BindlessHeap::Drop(std::span<const u64> dead, u64 current_tick) {
     for (const u64 handle : dead) {
-        for (u32 kind = 0; kind < Kinds; ++kind) {
+        for (u32 kind = 0; kind < u32(Window); ++kind) {
             const auto it = slots.find(handle << 2 | kind);
             if (it == slots.end()) {
                 continue;
@@ -315,6 +320,28 @@ bool BindlessHeap::Slots(std::span<const u64> handles, std::span<const u8> kinds
         device.updateDescriptorSets(writes, {});
     }
     return died;
+}
+
+u32 BindlessHeap::TableWindow(vk::Buffer buffer, u64 offset, u64 range, u64 retire_tick,
+                              const std::function<bool(u64)>& tick_done) {
+    std::scoped_lock lock{mutex};
+    const u32 slot = Allocate(Window, retire_tick, tick_done);
+    if (slot == 0) {
+        ++stats.full;
+        return 0;
+    }
+    // Free again once the list that reads it ran (the list open now, at retire_tick).
+    retiring[Window].emplace_back(retire_tick, slot);
+    const vk::DescriptorBufferInfo info{buffer, offset, range};
+    const vk::WriteDescriptorSet write{.dstSet = set,
+                                       .dstBinding = u32(Window),
+                                       .dstArrayElement = slot,
+                                       .descriptorCount = 1,
+                                       .descriptorType = Types[Window],
+                                       .pBufferInfo = &info};
+    device.updateDescriptorSets(1u, &write, 0, nullptr);
+    ++stats.written;
+    return slot;
 }
 
 BindlessHeap::Stats BindlessHeap::TakeStats() {

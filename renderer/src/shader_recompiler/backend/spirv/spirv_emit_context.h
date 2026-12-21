@@ -415,7 +415,11 @@ public:
     Id ImagePointer(u32 image, Id lod = {});
     Id LoadImage(u32 image);
     Id LoadSampler(u32 sampler);
-    Id BindlessTableAddress();
+    /// The stage's table: {window slot, byte offset in the window} from the push constants.
+    std::pair<Id, Id> BindlessTablePlace();
+    /// Table word word (a u32 value, constant or not), read from the heap's window.
+    Id BindlessTableWord(Id word);
+    Id heap_tables{};
     Id BindlessHeapVariable(Id image_type, bool storage);
     /// The heap's storage-buffer array (binding 3) seen as alias's element type; NonWritable
     /// unless written, Coherent if written and coherent. Second: the element pointer type.
@@ -429,7 +433,8 @@ public:
     }
     std::vector<std::tuple<u32, bool, Id>> heap_variables; ///< (image type, storage, variable)
     Id heap_samplers{};
-    Id bindless_table_address{}; ///< main's, once DefineBufferProperties ran
+    Id bindless_table_slot{}; ///< main's, once DefineBufferProperties ran
+    Id bindless_table_base{}; ///< the table's first uvec4 in the window
     std::vector<Id> direct_table_words; ///< entry-point IDs; helpers are emitted before these
     Id direct_translate{};
     bool IsDirectBuffer(u32 handle) const;

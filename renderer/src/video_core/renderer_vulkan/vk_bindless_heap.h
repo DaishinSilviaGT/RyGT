@@ -28,10 +28,16 @@ public:
     static constexpr u32 StorageSlots = 16384;
     static constexpr u32 SamplerSlots = 8192;
     static constexpr u32 BufferSlots = 32768;
-    static constexpr u32 Kinds = 4;
+    static constexpr u32 WindowSlots = 4096;
+    static constexpr u32 Kinds = 5;
+    /// Binding 4: uniform buffers, each a 64 KB window of an upload chunk holding stage tables
+    /// (read through the constant cache). A window slot lives for one list: it is written when
+    /// a list's first table lands in the window and freed once the GPU ran that list.
+    static constexpr u64 WindowBytes = 64 * 1024;
+    static constexpr u64 WindowStride = WindowBytes / 2; ///< a table up to this size fits
     /// Binding 3: storage buffers, a whole VkBuffer a slot (the draw's offset and size are in
     /// its stage table), read through the descriptor path with robustness2 bounds.
-    enum Kind : u32 { Sampled = 0, Storage = 1, Sampler = 2, Buffer = 3 };
+    enum Kind : u32 { Sampled = 0, Storage = 1, Sampler = 2, Buffer = 3, Window = 4 };
 
     /// The device's heap, made at the first call (null when bindless mode is off).
     static BindlessHeap* Get(vk::Device device);
@@ -66,6 +72,11 @@ public:
     bool Slots(std::span<const u64> handles, std::span<const u8> kinds, std::span<u32> slots,
                u64 current_tick, const std::function<bool(u64)>& tick_done);
 
+    /// A window slot over buffer [offset, offset + range), freed once retire_tick is done
+    /// (0: the heap is full).
+    u32 TableWindow(vk::Buffer buffer, u64 offset, u64 range, u64 retire_tick,
+                    const std::function<bool(u64)>& tick_done);
+
     struct Stats {
         u64 written = 0, dropped = 0, full = 0;
         u32 used[Kinds]{};
@@ -89,7 +100,7 @@ private:
     std::mutex mutex;
     /// (handle << 2 | kind) -> slot
     std::unordered_map<u64, u32> slots;
-    std::array<u32, Kinds> next{1, 1, 1, 1};
+    std::array<u32, Kinds> next{1, 1, 1, 1, 1};
     std::array<std::vector<u32>, Kinds> free;
     /// Slots of destroyed handles, free once the GPU ran the list open when they were dropped.
     std::array<std::deque<std::pair<u64, u32>>, Kinds> retiring;

@@ -277,7 +277,7 @@ void EmitContext::DefineBufferProperties() {
         // before this point, and words left out here, load their own at the use).
         // Left out: rows 0-1 unless a buffer takes the pointer path, a heap buffer's mode word,
         // and a mip fallback image's level words (read at word + lod where used).
-        bindless_table_address = BindlessTableAddress();
+        std::tie(bindless_table_slot, bindless_table_base) = BindlessTablePlace();
         direct_table_words.resize(SamplerWord(u32(info.samplers.size()))); // rows, slots
         const auto load = [&](u32 word) {
             if (word < direct_table_words.size()) {
@@ -1526,10 +1526,8 @@ Id EmitContext::DirectTableWord(u32 index) {
         return direct_table_words[index];
     }
     if (profile.bindless) {
-        // FEAT-SGT-082: the stage's table, at the address in the push constants.
-        const Id address = OpIAdd(U64, BindlessTableAddress(), Constant(U64, u64{index} * 4));
-        return OpLoad(U32[1], OpConvertUToPtr(physical_pointer_type_u32, address),
-                      spv::MemoryAccessMask::Aligned, 4u);
+        // FEAT-SGT-082: the stage's table, a uniform buffer window of the heap.
+        return BindlessTableWord(ConstU32(index));
     }
     const auto& table = buffers[direct_table_index];
     const auto [id, pointer_type] = table.Alias(PointerType::U32);
@@ -1769,23 +1767,45 @@ Id EmitContext::DefineReadConst(bool dynamic) {
 }
 
 // FEAT-SGT-082: bindless mode.
-Id EmitContext::BindlessTableAddress() {
-    if (Sirit::ValidId(bindless_table_address)) {
-        return bindless_table_address;
+std::pair<Id, Id> EmitContext::BindlessTablePlace() {
+    if (Sirit::ValidId(bindless_table_slot)) {
+        return {bindless_table_slot, bindless_table_base};
     }
-    // The stage's table address: 8 bytes of the push block's offset area
-    // (PushData::BindlessTableByte), clear of the checkerboard sample offsets (bytes 12-15).
+    // 8 bytes of the push block's offset area (PushData::BindlessTableByte), clear of the
+    // checkerboard sample offsets (bytes 12-15): the window slot, then the byte offset in it.
     const u32 byte = PushData::BindlessTableByte(Backend::StageSet(u32(sw_stage)));
     const Id ptr_type = TypePointer(spv::StorageClass::PushConstant, U32[1]);
     const Id member = ConstU32(PushData::BufOffsetIndex + byte / 16);
     const u32 comp = (byte % 16) / 4;
-    const Id lo = OpLoad(U32[1], OpAccessChain(ptr_type, push_data_block, member, ConstU32(comp)));
-    const Id hi =
+    const Id slot = OpLoad(U32[1], OpAccessChain(ptr_type, push_data_block, member, ConstU32(comp)));
+    const Id offset =
         OpLoad(U32[1], OpAccessChain(ptr_type, push_data_block, member, ConstU32(comp + 1)));
-    return OpBitwiseOr(U64, OpUConvert(U64, lo),
-                       OpShiftLeftLogical(U64, OpUConvert(U64, hi), ConstU32(32U)));
+    return {slot, OpShiftRightLogical(U32[1], offset, ConstU32(4U))};
 }
 
+Id EmitContext::BindlessTableWord(Id word) {
+    if (!Sirit::ValidId(heap_tables)) {
+        // The heap's binding 4: uniform buffers of 64 KB (a uvec4 array), one per window.
+        const Id array_type = TypeArray(U32[4], ConstU32(4096U));
+        Decorate(array_type, spv::Decoration::ArrayStride, 16U);
+        const Id block = TypeStruct(array_type);
+        Decorate(block, spv::Decoration::Block);
+        MemberName(block, 0, "words");
+        MemberDecorate(block, 0, spv::Decoration::Offset, 0U);
+        heap_tables = AddGlobalVariable(
+            TypePointer(spv::StorageClass::Uniform, TypeRuntimeArray(block)),
+            spv::StorageClass::Uniform);
+        Decorate(heap_tables, spv::Decoration::Binding, 4U);
+        Decorate(heap_tables, spv::Decoration::DescriptorSet, 0U);
+        Name(heap_tables, "heap_tables");
+        interfaces.push_back(heap_tables);
+    }
+    const auto [slot, base] = BindlessTablePlace();
+    const Id vec = OpIAdd(U32[1], base, OpShiftRightLogical(U32[1], word, ConstU32(2U)));
+    const Id comp = OpBitwiseAnd(U32[1], word, ConstU32(3U));
+    const Id pointer = TypePointer(spv::StorageClass::Uniform, U32[1]);
+    return OpLoad(U32[1], OpAccessChain(pointer, heap_tables, slot, u32_zero_value, vec, comp));
+}
 EmitContext::BufferElement EmitContext::BufferPointer(u32 handle, PointerType alias, Id index,
                                                       bool write) {
     const auto& buffer = buffers[handle];
@@ -1976,11 +1996,7 @@ Id EmitContext::ImagePointer(u32 image, Id lod) {
     Id slot{};
     if (Sirit::ValidId(lod)) {
         // Mip fallback: one slot word per level, the level's at word + lod.
-        const Id word = OpIAdd(U32[1], ConstU32(ImageWord(image)), lod);
-        const Id address = OpIAdd(U64, BindlessTableAddress(),
-                                  OpUConvert(U64, OpShiftLeftLogical(U32[1], word, ConstU32(2U))));
-        slot = OpLoad(U32[1], OpConvertUToPtr(physical_pointer_type_u32, address),
-                      spv::MemoryAccessMask::Aligned, 4u);
+        slot = BindlessTableWord(OpIAdd(U32[1], ConstU32(ImageWord(image)), lod));
     } else {
         slot = DirectTableWord(ImageWord(image));
     }
