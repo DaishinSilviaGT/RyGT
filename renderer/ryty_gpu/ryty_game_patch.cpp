@@ -1739,6 +1739,8 @@ std::atomic<u64> g_gt7_org_race_ms{0};
 // are never "running" (only the countdown-to-finish time is). The renderer's play state follows
 // it (PERF-GTS-494); SHADGT_RACE_START_SIGNAL=0 leaves the play state to the frame-time measure.
 std::atomic<bool> g_race_running{false};
+std::atomic<bool> g_gt7_race_paused{false}; // FIX-GT7-281: offline pause with the race HUD.
+std::atomic<bool> g_gt7_replay_ready{false}; // FIX-GT7-292: loaded replay outside a live start.
 std::atomic<bool> g_race_signal{false}; ///< GAME-006: a hook reads the start bytes
 /// FIX-SGT-241: for how many of the race module's frames in a row the race has been running.
 std::atomic<u32> g_race_running_frames{0};
@@ -1783,6 +1785,8 @@ void StartRaceSignal() {
                                      "seconds: race not running\n");
             }
             if (last != 0 && GetTickCount64() - last > 5000) {
+                g_gt7_race_paused.store(false, std::memory_order_relaxed);
+                g_gt7_replay_ready.store(false, std::memory_order_relaxed);
                 g_replay_playing.store(false, std::memory_order_relaxed); // FIX-GTS-531
             }
         }
@@ -2045,6 +2049,12 @@ void PS4_SYSV_ABI Gt7OrgRaceHook(void* self) {
         }
         const bool paused = t.paused > 0 && !online;
         const bool running = open && (t.requested != 0 || t.started != 0) && t.type != 3 && !paused;
+        g_gt7_race_paused.store(open && paused && t.type != 3 && (t.requested || t.started),
+                                std::memory_order_relaxed);
+        // FIX-GT7-292: the automatic result replay and the player both reach
+        // phase 3 with a loaded scene. The latter can retain the demo race type.
+        g_gt7_replay_ready.store(open && t.phase == 3 && t.ready == 1 && !t.requested && !t.started,
+                                 std::memory_order_relaxed);
         NoteRaceTrace("GT7", t, running);
         NoteRaceRunning(running, "GT7");
         if (open && (t.phase != 3 || t.ready != 0)) {
@@ -5330,14 +5340,13 @@ void Install(u8* base) {
         if (layout.scene.width ? (w != layout.scene.width || h != layout.scene.height)
                                : (w != 1920 || h != 1080)) return;
     } else {
-        // FEAT-SGT-243: a scene taller than 16:9 (1920x1200 on a 16:10 screen) is laid out the
-        // same way, its menus at the 16:9 of its width. RYGT_GT7_TALL_MENUS=0: wider scenes only,
-        // and the taller scene's finished menu picture is fitted to 16:9 instead.
+        // FIX-GT7-278: fit the finished menu on 16:10 instead of resizing the game's targets.
+        const float aspect = Vulkan::RytyDisplayAspect();
         const char* tall_menus = std::getenv("RYGT_GT7_TALL_MENUS");
         const bool taller = u64(w) * 9 < u64(h) * 16;
         if (h < 360 || h > 2160 || w > 7680 || w % 16 || !Gt7MenuLayout::Shaped(w, h) ||
-            (taller && tall_menus && tall_menus[0] == '0') || u64(w) * h > 3840 * 2160 ||
-            std::abs(Vulkan::RytyDisplayAspect() - float(w) / h) > .01f) return;
+            (taller && !Gt7MenuLayout::NativeTallMenus(aspect, tall_menus)) || u64(w) * h > 3840 * 2160 ||
+            std::abs(aspect - float(w) / h) > .01f) return;
     }
     const u32 display_w = !dlss ? w : layout.output.width ? layout.output.width : 3840;
     const u32 display_h = !dlss ? h : layout.output.height ? layout.output.height : 2160;
@@ -5377,6 +5386,26 @@ void Install(u8* base) {
     std::memcpy(load.data() + 3, &delta, 4);
     patches.push_back({screen_constant, {base + screen_constant, base + screen_constant + 10},
                        load, "GT7 active screen extent"});
+
+    // FIX-GT7-278: the optional native menu path changes scene_size to the 16:9 panel.
+    // HDR re-registers the same flip allocations, which must keep all the track rows.
+    if (display_h > panel_height && Gt7MenuLayout::Is16By10(Vulkan::RytyDisplayAspect())) {
+        for (const auto& [site, reg, size] : {
+                 std::tuple{0x17931c1u, u8{0xb8}, display_w},
+                 std::tuple{0x17931c8u, u8{0xb9}, display_h},
+             }) {
+            const u32 field = scene_size + (reg == 0xb9 ? 4 : 0);
+            const s32 displacement = s32(field) - s32(site + 7);
+            std::vector<u8> original{0x44, 0x8b, u8(reg == 0xb9 ? 0x0d : 0x05)};
+            const auto relative = Bytes(displacement);
+            original.insert(original.end(), relative.begin(), relative.end());
+            std::vector<u8> fixed{0x41, reg};
+            const auto extent = Bytes(size);
+            fixed.insert(fixed.end(), extent.begin(), extent.end());
+            fixed.push_back(0x90);
+            patches.push_back({site, original, fixed, "GT7 HDR flip allocation extent"});
+        }
+    }
 
     if (dlss) {
         // The title's first frame may precede the first GraphicsConfig.apply.
@@ -5704,6 +5733,13 @@ u64 RytyGt7ScreenExtent() {
 bool RytyGt7MenuActive() {
     using namespace Gt7NativeMenu;
     return active_extent.load(std::memory_order_acquire) == PackedExtent(menu_width, menu_height);
+}
+bool RytyGt7RacePaused() {
+    return g_gt7_race_paused.load(std::memory_order_relaxed);
+}
+bool RytyGt7ReplayReady() {
+    return g_gt7_replay_ready.load(std::memory_order_relaxed) &&
+           !Gt7NativeMenu::Rewards::active_stage.load(std::memory_order_acquire);
 }
 // GAME-006: the race runs (from its start countdown to its finish), and whether a hook reads it.
 bool RytyRaceRunning() {
