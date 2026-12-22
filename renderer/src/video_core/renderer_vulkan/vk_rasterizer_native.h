@@ -191,6 +191,8 @@ public:
         /// GT7-UW: the frame's HUD drawn over black and over white (both null without one).
         vk::ImageView hud_black{};
         vk::ImageView hud_white{};
+        std::array<vk::ImageView, 4> hud_map_coefficients{};
+        std::array<std::array<u32, 4>, 2> hud_map_rects{};
         /// GT7-UW: the frame's HUD is a race's (its moved pieces apply; not to menus).
         bool hud_race = false;
         bool center_menu = false;
@@ -198,7 +200,7 @@ public:
         /// anti-aliasing pass was seen in it (RYGT_DLSS_TEMPORAL=1).
         std::optional<RytyUpscale::TemporalInputs> temporal;
         // Keep the views alive between FindDisplay and submission of the presenter's reads.
-        std::array<std::shared_ptr<TemporalScratchImage>, 4> temporal_images{};
+        std::array<std::shared_ptr<TemporalScratchImage>, 8> temporal_images{};
     };
     void NoteTemporalRead(const Display& display, u64 tick);
     std::optional<Display> FindDisplay(const VideoCore::ImageInfo& info, vk::Format view_format,
@@ -520,6 +522,11 @@ private:
     struct HudLayer {
         std::shared_ptr<TemporalScratchImage> black;
         std::shared_ptr<TemporalScratchImage> white;
+        std::array<std::shared_ptr<TemporalScratchImage>, 4> map_coefficients;
+        std::array<vk::Rect2D, 2> map_rects{};
+        u32 map_count{};
+        bool pq_display = false; // FIX-GT7-303: encoding of this HUD layer at record time.
+        u64 map_frame = ~u64{0};
         u64 composite_frame = ~u64{0}; ///< the frame the scene was drawn in
         u64 hud_frame = ~u64{0};       ///< the frame HUD draws went to the layer in
         bool clear_pending = false;    ///< the next HUD draw clears both pictures first

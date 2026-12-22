@@ -58,6 +58,15 @@ static std::pair<Id, bool> OutputAttrComponentType(EmitContext& ctx, IR::Attribu
     }
 }
 
+// FIX-GT7-302: the single-sample map has one buffer and no sample table.
+// The recorder reserves the last word of the fragment offsets for these draws.
+Id EmitGetGt7MapPass(EmitContext& ctx) {
+    const Id ptr = ctx.OpAccessChain(ctx.TypePointer(spv::StorageClass::PushConstant, ctx.U32[1]),
+                                     ctx.push_data_block, ctx.ConstU32(PushData::BufOffsetIndex),
+                                     ctx.ConstU32(PushData::Sample0OffsetsByte / u32(sizeof(u32))));
+    return ctx.OpLoad(ctx.U32[1], ptr);
+}
+
 Id EmitGetUserData(EmitContext& ctx, IR::ScalarReg reg) {
     const Id ud_reg{ctx.EmitFlatbufferLoad(ctx.ConstU32(static_cast<u32>(reg)))};
     ctx.Name(ud_reg, fmt::format("ud_{}", u32(reg)));

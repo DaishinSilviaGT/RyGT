@@ -1,6 +1,10 @@
 // REFACTOR-SGT-308: Rasterizer's dynamic state, markers and GPU thread queries, moved from vk_rasterizer.cpp.
 #include "video_core/renderer_vulkan/vk_rasterizer_internal.h"
 
+#ifdef RYTY_GPU
+#include "ryty_gpu/gt7_pause_backdrop.h"
+#endif
+
 namespace Vulkan {
 
 
@@ -375,8 +379,14 @@ void Rasterizer::UpdateColorBlendingState(const GraphicsPipeline* pipeline) cons
     auto& dynamic_state = DynState(); // NAT-101
 #ifdef RYTY_GPU
     const auto* fragment = pipeline->GetStages()[static_cast<u32>(Shader::SwStage::Fragment)];
-    dynamic_state.SetBlendConstants(
-        RytyGhost::BlendConstantsForDraw(regs, fragment ? fragment->pgm_hash : 0));
+    const u64 fragment_hash = fragment ? fragment->pgm_hash : 0;
+    if (fragment_hash == Gt7PauseBackdrop::FragmentHash &&
+        (!regs.blend_control[0].enable || regs.color_buffers[0].info.blend_bypass) &&
+        pipeline->GetGraphicsKey().blend_controls[0] == Gt7PauseBackdrop::AttenuateColor()) {
+        dynamic_state.SetBlendConstants({1.0f, 1.0f, 1.0f, 1.0f});
+    } else {
+        dynamic_state.SetBlendConstants(RytyGhost::BlendConstantsForDraw(regs, fragment_hash));
+    }
 #else
     dynamic_state.SetBlendConstants(regs.blend_constants);
 #endif

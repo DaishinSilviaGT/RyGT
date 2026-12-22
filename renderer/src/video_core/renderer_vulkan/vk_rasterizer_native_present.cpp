@@ -592,6 +592,19 @@ std::optional<NativeRenderer::Display> NativeRenderer::FindDisplay(const VideoCo
             display.hud_white = View(*it->second.white, hud_view, ViewUse::Sampled);
             display.temporal_images[0] = it->second.black;
             display.temporal_images[1] = it->second.white;
+            if (it->second.map_frame + 1 == frame && it->second.map_coefficients[0] &&
+                it->second.map_coefficients[1]) {
+                for (size_t map = 0; map < it->second.map_count; ++map) {
+                    const auto& rect = it->second.map_rects[map];
+                    display.hud_map_rects[map] = {u32(rect.offset.x), u32(rect.offset.y),
+                                                   rect.extent.width, rect.extent.height};
+                    for (size_t i = 2 * map; i < 2 * map + 2; ++i) {
+                        display.hud_map_coefficients[i] =
+                            View(*it->second.map_coefficients[i], hud_view, ViewUse::Sampled);
+                        display.temporal_images[4 + i] = it->second.map_coefficients[i];
+                    }
+                }
+            }
             display.hud_race = it->second.race_frame + 1 == frame;
         }
     }
@@ -628,6 +641,7 @@ std::optional<NativeRenderer::Display> NativeRenderer::FindDisplay(const VideoCo
     if (mirror_frame && !raw_shown) {
         display.hud_black = vk::ImageView{};
         display.hud_white = vk::ImageView{};
+        display.hud_map_coefficients = {};
     }
     // DLSS-GT7-001: a pass whose result is not the shown picture's size (a picture scaled before
     // it is shown; the PS4 Pro's crop is compared as shown, FIX-SGT-186) cannot give DLSS its
