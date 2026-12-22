@@ -36,7 +36,7 @@ void Rasterizer::UpdateChangedState(const GraphicsPipeline* pipeline, const bool
     const auto& now = versions->at;
     enum : u32 { Viewports = 1, DepthStencil = 2, Primitive = 4, Raster = 8, Blend = 16 };
     u32 kept = 0;
-    bool plain_view = UiHires::Get().scale == 0.0f; // else they depend on more than registers
+    bool plain_view = UiHires::DrawMapping().scale == 0.0f; // else they depend on more than registers
 #ifdef RYTY_GPU
     plain_view = plain_view && !ctx->dlssNativeDraw;
 #endif
@@ -72,7 +72,8 @@ void Rasterizer::UpdateChangedState(const GraphicsPipeline* pipeline, const bool
     if (made.blend == now[Versions::Blend] && made.fragment_hash == fragment_hash) {
         kept |= Blend; // but for what the pipeline and the draw's feedback give
         state.SetColorWriteMasks(pipeline->GetGraphicsKey().write_masks);
-        state.SetAttachmentFeedbackLoopEnabled(ctx->attachment_feedback_loop);
+        state.SetAttachmentFeedbackLoopEnabled(t_feedback_loop ? *t_feedback_loop // FEAT-SGT-079
+                                                               : ctx->attachment_feedback_loop);
     } else {
         UpdateColorBlendingState(pipeline);
         made.blend = now[Versions::Blend];
@@ -240,7 +241,7 @@ void Rasterizer::UpdateViewportScissorState() const {
                                               regs.viewport_scissors[i].bottom_right_y);
         }
         // FEAT-SGT-189: GT7's race HUD clip, made for a 1920x1080 screen, at a smaller one.
-        if (const auto& ui = UiHires::Get(); ui.scale != 0.0f && ui.widen_x_from) {
+        if (const auto& ui = UiHires::DrawMapping(); ui.scale != 0.0f && ui.widen_x_from) {
             if (u32(vp_scsr.bottom_right_x) == ui.widen_x_from) vp_scsr.bottom_right_x = s16(ui.widen_x_to);
             if (u32(vp_scsr.bottom_right_y) == ui.widen_y_from) vp_scsr.bottom_right_y = s16(ui.widen_y_to);
         }
@@ -478,7 +479,8 @@ void Rasterizer::UpdateColorBlendingState(const GraphicsPipeline* pipeline) cons
     dynamic_state.SetBlendConstants(regs.blend_constants);
 #endif
     dynamic_state.SetColorWriteMasks(pipeline->GetGraphicsKey().write_masks);
-    dynamic_state.SetAttachmentFeedbackLoopEnabled(ctx->attachment_feedback_loop);
+    dynamic_state.SetAttachmentFeedbackLoopEnabled(t_feedback_loop ? *t_feedback_loop
+                                                                     : ctx->attachment_feedback_loop);
 }
 
 void Rasterizer::ScopeMarkerBegin(const std::string_view& str, bool from_guest) {

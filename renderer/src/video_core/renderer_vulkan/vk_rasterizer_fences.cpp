@@ -87,6 +87,7 @@ void NoteHeldLabelAbFlip() {
 
 void Rasterizer::FlushDeferredFences() {
     if (deferred_unflushed.exchange(false, std::memory_order_acq_rel)) {
+        const Scheduler::CpuReadScope cpu_reads; // FEAT-SGT-079 (S5, check)
         scheduler.Flush();
 #ifdef RYTY_GPU
         if (native && NativeFenceBatchInterval() > 0) last_native_fence_submit_ns.store(
@@ -259,7 +260,10 @@ bool Rasterizer::DeferFenceSignal(VAddr address, Common::UniqueFunction<void>&& 
 #endif
 #ifdef RYTY_GPU
     // FIX-SGT-266: the work's results reach guest memory before the game sees this fence.
-    if (native) native->QueueCpuWritebacks(scheduler.CurrentTick());
+    if (native) {
+        native->NoteMark(7, scheduler.CurrentTick());
+        native->QueueCpuWritebacks(scheduler.CurrentTick(), true);
+    }
 #endif
     scheduler.DeferPriorityOperation(
         [this, address,
@@ -322,12 +326,16 @@ bool Rasterizer::DeferFenceSignal(VAddr address, Common::UniqueFunction<void>&& 
         // spun-label addresses apply to GT7 only (Gt7SpunLabel), never to GT Sport.
     }
 #endif
+#ifdef RYTY_GPU
+    if (native) native->NoteFenceNumber(submit_now); // FEAT-SGT-079 (count only, opt-in)
+#endif
     if (submit_now) {
 #ifdef RYTY_GPU
         if (HeldLabelMode() == 2) {
             g_held_ab_submits[HeldLabelAbArm()].fetch_add(1, std::memory_order_relaxed);
         }
 #endif
+        const Scheduler::CpuReadScope cpu_reads; // FEAT-SGT-079 (S5, check)
         scheduler.Flush();
         deferred_unflushed.store(false, std::memory_order_relaxed);
     } else {

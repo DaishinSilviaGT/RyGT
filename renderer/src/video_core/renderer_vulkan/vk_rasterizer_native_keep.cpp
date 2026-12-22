@@ -69,8 +69,8 @@ bool NativeRenderer::KeepAllowed() const {
     static constexpr bool allowed = false; // debug builds watch every bind
 #endif
     using std::memory_order_relaxed;
-    return allowed && Native::g_keep_draws.load(memory_order_relaxed) && !binder && !Ctx().active_slots &&
-           !one_off_observer && read_clean_sources && !widen_flat && !per_frame_drop_due &&
+    return allowed && Native::g_keep_draws.load(memory_order_relaxed) && !CtxBinder() && !Ctx().active_slots &&
+           !one_off_observer && read_clean_sources && !Ctx().widen_flat && !per_frame_drop_due &&
            Native::DirectTablesOn() &&
            Native::PictureSetsOn() && (Common::BufferParts() & Common::BufferPlans) &&
            !Native::g_direct_tables_verify.load(memory_order_relaxed) &&
@@ -253,7 +253,7 @@ NativeRenderer::Repeat NativeRenderer::RepeatDraw(const AmdGpu::Regs& regs,
         made.primitive != versions->at[Versions::Primitive] ||
         made.raster != versions->at[Versions::Raster] || made.blend != versions->at[Versions::Blend] ||
         s.dynamic.Pending() ||
-        UiHires::Get().scale != 0.0f || temporal.pending_out || temporal.hud_batch_open ||
+        UiHires::DrawMapping().scale != 0.0f || temporal.pending_out || temporal.hud_batch_open ||
         r.FrameDumpActive() || Rasterizer::ExposureLogOn() || Native::GpuCheckpoints::Requested()) {
         return no(Native::MemoRepeatState);
     }
@@ -337,7 +337,7 @@ NativeRenderer::Repeat NativeRenderer::RepeatDraw(const AmdGpu::Regs& regs,
             RecordVertexIndex(indices);
         }
     }
-    retired_pipeline_owners.Hold(owner);
+    Ctx().retired_pipeline_owners.Hold(owner);
     BindGraphics(s, pipeline, owner);
     const u64 push_start = Native::MemoCountsOn() ? __rdtsc() : 0;
     PushBindings(pipeline, vk::PipelineBindPoint::eGraphics, b);

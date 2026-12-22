@@ -45,6 +45,10 @@ void PipelineCache::ReleaseCompletedPipelineOwners(std::vector<std::shared_ptr<c
 }
 std::shared_ptr<const void> PipelineCache::KeepAlive(const GraphicsPipeline* pipeline) const {
     if (!pipeline) return {};
+    // FEAT-SGT-079 (free44): the selection memo's pipeline, held with its owner (no second find).
+    if (t_select_memo && t_memo.pipeline.get() == pipeline && t_memo.epoch == graphics_epoch) {
+        return t_memo.pipeline;
+    }
     const auto it = graphics_pipelines.find(pipeline->GetGraphicsKey());
     ASSERT(it != graphics_pipelines.end() && it->second.get() == pipeline);
     return it->second;
@@ -234,6 +238,7 @@ void PipelineCache::TrimUnusedPipelines() {
             }
             retired.emplace_back(std::move(it.value()));
             cache.erase(it);
+            ++graphics_epoch; // FEAT-SGT-079 (free44): either map (compute's too: harmless)
         }
     };
     if (under_pressure) {
@@ -322,6 +327,7 @@ void PipelineCache::ReleasePrewarmModules() {
     // use. Translations find programs by hash, and pipelines destroyed later never read their
     // stage metadata, so a draw that needs one lists it from the store again (GetProgram).
     size_t dropped_programs = 0;
+    program_table_gen.fetch_add(1, std::memory_order_relaxed); // FEAT-SGT-079 (free57): programs may go
     for (const u64 pgm_hash : prewarm_programs) {
         const auto it = program_cache.find(pgm_hash);
         if (it == program_cache.end() || !it->second) continue;
@@ -355,6 +361,7 @@ void PipelineCache::ReleasePrewarmModules() {
 // it reads it again, PERF-032), once the pipelines and builds made from it are gone. Lookup mutex
 // held.
 void PipelineCache::ReleaseIdleStoredModules() {
+    program_table_gen.fetch_add(1, std::memory_order_relaxed); // FEAT-SGT-079 (free57): modules and programs may go
     std::unordered_set<const Shader::Info*> in_use;
     const auto add = [&](const auto& pipeline) {
         if (!pipeline) return;
@@ -469,6 +476,7 @@ void PipelineCache::RetireUnclaimedPrewarm(std::vector<std::shared_ptr<const voi
         pipeline_last_use.erase(it->second.get());
         retired.emplace_back(std::move(it.value()));
         graphics_pipelines.erase(it);
+        ++graphics_epoch; // FEAT-SGT-079 (free44)
         prewarm_unclaimed.erase(key);
         NoteReleased(key); // FIX-GTS-498
         ++taken;

@@ -244,7 +244,7 @@ public:
 
     /// PERF-063 (recorder): the capture of the job being recorded, or null.
     void SetReadCapture(const Common::ReadCapture* capture) {
-        read_capture = capture;
+        Rec().read_capture = capture; // FEAT-SGT-079: per recorder thread
         buffer_cache.SetReadCapture(capture);
         Common::t_read_capture = capture;
     }
@@ -254,6 +254,21 @@ public:
         buffer_cache.SetDrawEpoch(epoch);
     }
     /// PERF-047: on the recorder thread, around the draw it selected the pipeline for.
+    /// FEAT-SGT-079: the calling thread is the second recorder: it binds through its own stages.
+    /// FEAT-SGT-079: whether the second record context can take the next draw now.
+    bool SecondRecorderMayTake();
+    void LeaveToOwner(bool second);   ///< FEAT-SGT-079
+    void PublishLateList();           ///< FEAT-SGT-079 (late publish test)
+    bool SecondContextCurrent() const; ///< FEAT-SGT-079
+    /// FEAT-SGT-079 (free6): the calling recorder thread installs, binds and reads through slot
+    /// `slot` (its RecorderStages and each pipeline's draw_stages[slot]); 0 is the first recorder's
+    /// and every other thread's. Static: set at the thread's start, which may come before a
+    /// rasterizer is bound. Before free6 nothing set t_recorder_slot, so every recorder used slot 0
+    /// of each pipeline; and the stages were chosen through `rasterizer`, maybe still null then.
+    static void UseRecorderSlot(u32 slot) {
+        ASSERT(slot < MaxRecorders);
+        t_recorder_slot = slot;
+    }
     void SetSelectedPipeline(SelectedPipeline* selected) {
         Rec().selected_pipeline = selected;
     }
@@ -464,6 +479,9 @@ private:
     /// NAT-101: the dynamic state the Update*State functions fill: the scheduler's, or a native
     /// command list's while native mode records into it.
     static inline thread_local DynamicState* t_dynamic_state = nullptr;
+    /// FEAT-SGT-079: the feedback-loop aspects of the native draw whose state is filled, set
+    /// with t_dynamic_state (the draw's own, not the shared draw context's).
+    static inline thread_local const vk::ImageAspectFlags* t_feedback_loop = nullptr;
     DynamicState& DynState() const {
         return t_dynamic_state ? *t_dynamic_state : scheduler.GetDynamicState();
     }
@@ -571,13 +589,15 @@ private:
         SelectedPipeline* selected_pipeline{}; ///< PERF-047
         BufferPlan* buffer_plan{};             ///< PERF-067
         u64 pixel_run{}; ///< FEAT-SGT-094: SelectedStage::run of the draw's pixel stage
+        const Common::ReadCapture* read_capture{}; ///< PERF-063 (FEAT-SGT-079: per recorder thread)
     };
-    RecorderStages main_recorder_stages;
+    /// FEAT-SGT-079 (free6): one per recorder slot (t_recorder_slot, UseRecorderSlot).
+    std::array<RecorderStages, MaxRecorders> recorder_stages;
     RecorderStages& Rec() {
-        return main_recorder_stages;
+        return recorder_stages[t_recorder_slot];
     }
     const RecorderStages& Rec() const {
-        return main_recorder_stages;
+        return recorder_stages[t_recorder_slot];
     }
     // FIX-077 (under the lookup lock): the identity each cache info was last seeded with.
     tsl::robin_map<const Shader::Info*, u64, Common::PointerHash> seeded_infos; ///< PERF-SGT-026
@@ -603,7 +623,6 @@ public:
     void ForgetPixelRun();
 private:
     void SeenWindow(SeenTable& t, bool force_line);
-    const Common::ReadCapture* read_capture{}; // PERF-063
     const char* capture_failure{};
     std::vector<std::pair<VAddr, u64>> capture_writes; // PERF-070
     std::atomic<u64> guards_dropped{};

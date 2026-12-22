@@ -54,6 +54,7 @@ bool NativeRenderer::MirrorKind(char kind) {
 void NativeRenderer::ResolveVertexBuffers(const GraphicsPipeline& pipeline,
                                           const AmdGpu::Regs& regs, VertexIndexState& v,
                                           const AmdGpu::Buffer* raw) {
+    Native::LockTime::PhaseScope lock_phase{Native::LockTime::PhaseBindVertices}; // FEAT-SGT-079 (LOCKTIME)
     VertexInputs<vk::VertexInputBindingDivisorDescriptionEXT> divisors;
     VertexInputs<AmdGpu::Buffer> guest_buffers;
     pipeline.GetVertexInputs(v.attributes, v.input_bindings, divisors, guest_buffers,
@@ -63,14 +64,18 @@ void NativeRenderer::ResolveVertexBuffers(const GraphicsPipeline& pipeline,
     // nothing to copy in, is bound from it without a lookup (what the lookup would return).
     Mirror* near = nullptr;
     u64 near_generation = 0;
+    v.vertex_path = nullptr; // FEAT-SGT-079 (free14)
+    v.check_index = 0xff;    // FEAT-SGT-079 (free19)
+    v.check_base = 0;
     const bool sampled = InPlaceSampled();
 #ifdef SHADGT_DIAGNOSTICS // PERF-SGT-470
     static const bool probing = [] {
         const char* env = Common::DiagEnv("SHADGT_PROBE_AT");
         return env && *env; // DIAG-170
     }();
-    probe_vertices.clear();
+    Ctx().probe_vertices.clear();
 #endif
+    HitRun hit_run{*this}; // FEAT-SGT-079 (HITS): GuestBuffer's fresh hits' stamps, applied at the end
     for (u32 index = 0; index < guest_buffers.size(); ++index) {
         const auto& guest = guest_buffers[index];
         std::optional<std::pair<vk::Buffer, u64>> found;
@@ -94,7 +99,8 @@ void NativeRenderer::ResolveVertexBuffers(const GraphicsPipeline& pipeline,
         [[maybe_unused]] bool via_near = false; // DIAG-170
         if (near_on && near_allowed && !sampled && base != 0 && sharp_size > 0 &&
             near_generation == buffer_generation && base >= near->begin &&
-            base + sharp_size <= near->end && near->dirty_pages.empty()) {
+            base + sharp_size <= near->end && !near->dirty_any.Any() && // FEAT-SGT-079: no lock
+            !MirrorFilledLater(*near)) { // FEAT-SGT-079 (free34): GuestBuffer below reads it in place
             via_near = true;
             size = sharp_size;
             found = std::pair{vk::Buffer{Handle<VkBuffer_T>(near->buffer->NativeHandle())},
@@ -103,12 +109,21 @@ void NativeRenderer::ResolveVertexBuffers(const GraphicsPipeline& pipeline,
             NATIVE_DIAGNOSTIC(++stats.vertex_near);
         } else if (base != 0 && sharp_size > 0 && r.memory->MappedAreaEnd(base, base + 1) != 0) {
             size = r.memory->ClampRangeSize(base, sharp_size);
+            ChurnScope churn_use{ChurnVertex}; // FEAT-SGT-079 (SHADGT_RECORDER_B_CHURN=1)
             found = GuestBuffer(base, size, false, MirrorKind('v')); // FIX-177
             if (sampled) {
                 in_place.Note(BoundKind(0), base, size); // NAT-142
             }
             near = found ? Ctx().last_mirror : nullptr;
             near_generation = buffer_generation;
+        }
+        if (found && (index == 0 || !v.vertex_path)) { // FEAT-SGT-079 (free14): the first stream's
+            v.vertex_path = via_near ? "vertex stream: the near mirror (OPT-004)" : t_guest_path;
+        }
+        if (found && v.check_index == 0xff && size >= 4) { // FEAT-SGT-079 (free19): the vertex check's stream
+            v.check_index = u32(v.buffers.size());
+            v.check_base = base;
+            v.check_bound = via_near ? 3u : u32(Ctx().last_bound);
         }
         v.buffers.push_back(found ? found->first : vk::Buffer{});
         v.offsets.push_back(found ? found->second : 0);
@@ -166,14 +181,14 @@ void NativeRenderer::ResolveVertexBuffers(const GraphicsPipeline& pipeline,
                 }
             }
         }
-        if (probing && found && probe_vertices.size() < 2) {
+        if (probing && found && Ctx().probe_vertices.size() < 2) {
             std::array<u8, 512> bytes{};
             const u64 length = std::min<u64>(size, 512);
             if (Core::RytyMemory::GuardedCopy(bytes.data(), reinterpret_cast<const void*>(base),
                                               length)) {
                 std::array<u32, 4> head{};
                 std::memcpy(head.data(), bytes.data(), std::min<u64>(length, 16));
-                probe_vertices.push_back({base, length, found->first, found->second,
+                Ctx().probe_vertices.push_back({base, length, found->first, found->second,
                                           XXH3_64bits(bytes.data(), length),
                                           via_near ? 9u : u32(Ctx().last_bound),
                                           head});
@@ -433,14 +448,20 @@ void NativeRenderer::CheckMirrorBind(Mirror& mirror, VAddr base, u64 size) {
                                                             .size = part});
                         });
     s.buffers_written = true;
+    u64 dirty_count;
+    {
+        std::scoped_lock books{write_books_mutex}; // FEAT-SGT-079
+        dirty_count = mirror.dirty_pages.size();
+    }
     mirror_checks.push_back({std::move(buffer), r.scheduler.CurrentTick() + 1, bytes, base,
                              frame, mirror.begin, mirror.end - mirror.begin, mirror.used_frame,
-                             mirror.dirty_pages.size()});
+                             dirty_count});
 #endif
 }
 
 bool NativeRenderer::ResolveIndices(const AmdGpu::Regs& regs, bool is_indexed, u32 index_offset,
                                     bool quad_triangles, VertexIndexState& v) {
+    Native::LockTime::PhaseScope lock_phase{Native::LockTime::PhaseBindVertices}; // FEAT-SGT-079 (LOCKTIME)
     const bool is_index16 = regs.index_buffer_type.index_type == AmdGpu::IndexType::Index16;
     const u32 index_size = is_index16 ? sizeof(u16) : sizeof(u32);
     v.index_type = is_index16 ? vk::IndexType::eUint16 : vk::IndexType::eUint32;
@@ -456,6 +477,9 @@ bool NativeRenderer::ResolveIndices(const AmdGpu::Regs& regs, bool is_indexed, u
                                   quad_triangles ? 5 : 4); // 4 until GuestBuffer finds it
         }
     }
+    v.index_path = "quad indices made (Allocate)"; // FEAT-SGT-079 (free14): GuestBuffer's below
+    v.check_index_base = 0; // FEAT-SGT-079 (free20): set below for an index read through GuestBuffer
+    v.check_index_bytes = 0;
     if (quad_triangles) {
         const auto& corners =
             regs.polygon_control.provoking_vtx_last == AmdGpu::ProvokingVtxLast::Last
@@ -508,8 +532,10 @@ bool NativeRenderer::ResolveIndices(const AmdGpu::Regs& regs, bool is_indexed, u
     }
     const VAddr address =
         regs.index_base_address.Address<VAddr>() + u64(index_offset) * index_size;
-    const auto found =
-        GuestBuffer(address, u64(regs.num_indices) * index_size, false, MirrorKind('i')); // FIX-177
+    const auto found = [&] {
+        ChurnScope churn_use{ChurnIndex}; // FEAT-SGT-079 (SHADGT_RECORDER_B_CHURN=1)
+        return GuestBuffer(address, u64(regs.num_indices) * index_size, false, MirrorKind('i')); // FIX-177
+    }();
     if (!found) {
         return false;
     }
@@ -527,6 +553,10 @@ bool NativeRenderer::ResolveIndices(const AmdGpu::Regs& regs, bool is_indexed, u
     }
     v.index_buffer = found->first;
     v.index_offset = found->second;
+    v.index_path = t_guest_path; // FEAT-SGT-079 (free14)
+    v.check_index_base = address; // FEAT-SGT-079 (free20): the vertex check samples it too
+    v.check_index_bytes = u64(regs.num_indices) * index_size;
+    v.check_index_bound = u32(Ctx().last_bound);
     return true;
 }
 
@@ -555,6 +585,9 @@ void NativeRenderer::RecordVertexIndex(const VertexIndexState& v) {
                           (dynamic_input || (std::ranges::equal(s.vertex_sizes, v.sizes) &&
                                              std::ranges::equal(s.vertex_strides, v.strides)));
         if (!same) {
+            // FEAT-SGT-079 (free14): the handle check's bind path (the outer label stays when set)
+            HandlePath path{t_handle_path ? t_handle_path : "RecordVertexIndex (vertex streams)",
+                            v.vertex_path ? v.vertex_path : "not noted"};
             if (dynamic_input) {
                 cmdbuf.bindVertexBuffers(0, count, v.buffers.data(), v.offsets.data());
             } else {
@@ -575,6 +608,8 @@ void NativeRenderer::RecordIndexBuffer(const VertexIndexState& v, bool known) {
     if (v.index_buffer) {
         if (!known || s.index_buffer != v.index_buffer || s.index_offset != v.index_offset ||
             s.index_type != v.index_type) {
+            HandlePath path{t_handle_path ? t_handle_path : "RecordVertexIndex (index buffer)",
+                            v.index_path ? v.index_path : "not noted (or quad indices made)"}; // FEAT-SGT-079 (free14)
             s.cmd.bindIndexBuffer(v.index_buffer, v.index_offset, v.index_type);
             s.index_buffer = v.index_buffer;
             s.index_offset = v.index_offset;
@@ -589,9 +624,7 @@ void NativeRenderer::RecordIndexBuffer(const VertexIndexState& v, bool known) {
 u64 NativeRenderer::VertexCut() const {
     // As a buffer memo's cut (BindBuffers, by range), without the imported views: a record binds
     // from regions and mirrors only.
-    return PerFrameEnd() + (1 + unmap_generation.load(std::memory_order_acquire) +
-                            (buffer_hard_generation << 32)) *
-                               0x9E3779B97F4A7C15ull;
+    return RangeCut(0);
 }
 
 bool NativeRenderer::OwnsSource(VertexSource& source) {
@@ -704,7 +737,7 @@ const NativeRenderer::VertexRecord* NativeRenderer::FindVertexRecord(
     if (record.cut != VertexCut()) {
         return no(Native::MemoVertexCut);
     }
-    if (record.epoch != buffer_generation) {
+    if (const u64 now = RangeEpoch(); record.epoch != now) { // (read before what it stands for)
         for (u32 i = 0; i < record.sources; ++i) {
             auto& source = record.source[i];
             if (BuffersUntouched(record.epoch, source.Begin(), source.End()) != 1) {
@@ -714,7 +747,7 @@ const NativeRenderer::VertexRecord* NativeRenderer::FindVertexRecord(
                 }
             }
         }
-        record.epoch = buffer_generation;
+        record.epoch = now;
     }
     for (u32 i = 0; i < record.sources; ++i) {
         const auto& source = record.source[i];
@@ -873,6 +906,7 @@ void NativeRenderer::MakeVertexRecord(const GraphicsPipeline& pipeline, const Ve
         }
         made.index_source = u8(source);
     }
+    const u64 epoch = RangeEpoch();
     for (u32 i = 0; i < made.sources; ++i) {
         // GT7's per-frame memory and the listed ranges are read in place or from a region by turns
         // (FIX-GTS-520), and hold new data each frame; a range read in place has no owner, and may
@@ -892,7 +926,7 @@ void NativeRenderer::MakeVertexRecord(const GraphicsPipeline& pipeline, const Ve
         return;
     }
     made.attributes = u8(c.count);
-    made.epoch = buffer_generation;
+    made.epoch = RangeSettled() ? epoch : 0; // FEAT-SGT-079: see RangeEpoch
     made.cut = VertexCut();
     u32 number = c.stale;
     if (number == VertexRecords::None) {
@@ -995,4 +1029,227 @@ void NativeRenderer::VertexRecordsFrame() {
     }
 }
 
+u32 NativeRenderer::VertexCheckEvery() {
+    // FEAT-SGT-079 (free19): SHADGT_RECORDER_B_VERTEX_CHECK=<n> (1 in n draws per recorder thread; 0 off);
+    // 509 (a prime, so no draw pattern lines up with it) by default at a configured FREE of 2 or 3, off below;
+    // set explicitly it runs at any FREE (the baseline: FREE=0 must show none differing).
+    static const u32 every = [] {
+        const char* env = std::getenv("SHADGT_RECORDER_B_VERTEX_CHECK");
+        if (env && *env) return u32(std::strtoul(env, nullptr, 10));
+        return BookKept() ? 509u : 0u;
+    }();
+    return every;
+}
+
+void NativeRenderer::CheckVertexBytes(const GraphicsPipeline& pipeline, const VertexIndexState& v) {
+    const u32 every = VertexCheckEvery();
+    if (every == 0) return;
+    static thread_local u32 seen = 0;
+    if (++seen % every != 0) return;
+    PollVertexChecks(); // on sampled draws only
+    // A draw of the free path (its stretch opened), noted before anything below may take `mutex`.
+    const bool free_draw = Native::LockTime::t_free.m != nullptr;
+    // FEAT-SGT-079 (free20): the region map is `mutex`'s; the page books (cpu_pages, gpu_pages, dirty_pages)
+    // are read under write_books_mutex below as well, as their writers hold it.
+    Native::LockTime::FreeTake(Native::LockTime::FreeBindTail);
+    const auto queue = [&](vk::Buffer buffer, u64 offset, VAddr base, u64 size, u32 bound, u32 stride, u32 stream,
+                           const char* path) {
+        const u64 bytes = std::min<u64>(size, 4096) & ~u64{3};
+        if (!buffer || base == 0 || bytes == 0) return;
+        {
+            std::scoped_lock lock{vertex_check_mutex};
+            if (vertex_checks.size() >= 64) return;
+        }
+        VertexCheckEntry e;
+        e.snapshot.resize(bytes);
+        if (!Core::RytyMemory::GuardedCopy(e.snapshot.data(), reinterpret_cast<const void*>(base), bytes)) return;
+        // free20: a region-bound read: the region the draw finds there, whether the bound buffer and offset
+        // are its own, and per page whether guest memory is the reference (a region holds what GPU work
+        // wrote, which guest memory does not have: only pages the CPU wrote since and no GPU work wrote
+        // since their copy hold guest memory's bytes).
+        if (bound == u32(Bound::Region)) {
+            if (Region* region = RegionOver(base, bytes)) {
+                e.region_found = true;
+                e.region_begin = region->begin;
+                e.region_end = region->end;
+                e.region_made_job = region->made_job;
+                e.region_bound_same = region->buffer &&
+                                      buffer == vk::Buffer{Handle<VkBuffer_T>(region->buffer->NativeHandle())} &&
+                                      offset == base - region->begin;
+                const VAddr first_page = Common::AlignDown(base, 4096);
+                std::scoped_lock books{write_books_mutex};
+                for (u32 p = 0; p < 2; ++p) {
+                    const VAddr page = first_page + VAddr{p} * 4096;
+                    if (page >= base + bytes) break;
+                    const bool cpu = region->cpu_pages && region->cpu_pages->contains(page);
+                    const bool gpu = region->gpu_pages && region->gpu_pages->contains(page);
+                    e.page_ref[p] = gpu ? 2 : cpu ? 1 : 0;
+                    if (std::ranges::find(region->dirty_pages, page) != region->dirty_pages.end()) ++e.region_dirty_now;
+                }
+            }
+        }
+        e.buffer = device->CreateBuffer({.size = bytes + 4,
+                                         .usage = Native::Rhi::BufferUsageStorage | Native::Rhi::BufferUsageTransferDst,
+                                         .memory = Native::Rhi::MemoryKind::Readback,
+                                         .name = "vertex check"});
+        if (!e.buffer || !e.buffer->Mapped()) return;
+        std::memset(e.buffer->Mapped(), 0, bytes + 4);
+        e.free_draw = free_draw;
+        // The copy goes in the draw's own list at its place: after a full barrier (what was copied into the
+        // buffer before the draw is visible), then the done word after another.
+        Begin();
+        GlobalBarrier();
+        const vk::Buffer dst{Handle<VkBuffer_T>(e.buffer->NativeHandle())};
+        Ctx().stream.cmd.copyBuffer(buffer, dst, vk::BufferCopy{.srcOffset = offset, .dstOffset = 0, .size = bytes});
+        GlobalBarrier();
+        Ctx().stream.cmd.fillBuffer(dst, bytes, 4, 0x5643484bu);
+        Ctx().stream.buffers_written = true;
+        e.bytes = bytes;
+        e.base = base;
+        e.job = AmdGpu::DrawPipe::JobItem() ? 0 : AmdGpu::DrawPipe::JobNumber();
+        e.frame = frame;
+        e.program = pipeline.GetStage(Shader::SwStage::Vertex).pgm_hash;
+        e.path = path;
+        e.bound = bound;
+        e.stride = stride;
+        e.stream = stream;
+        e.owner = ThreadOwner();
+        e.at = std::chrono::steady_clock::now();
+        vertex_check_counts[4].fetch_add(1, std::memory_order_relaxed);
+        std::scoped_lock lock{vertex_check_mutex};
+        vertex_checks.push_back(std::move(e));
+    };
+    const u32 i = v.check_index;
+    if (i < v.buffers.size()) {
+        queue(v.buffers[i], v.offsets[i], v.check_base, v.sizes[i], v.check_bound,
+              u32(i < v.strides.size() ? v.strides[i] : 0), i, v.vertex_path);
+    }
+    // free20: the index read too (0xff: the index stream), when it went through GuestBuffer.
+    if (v.check_index_bytes != 0) {
+        queue(v.index_buffer, v.index_offset, v.check_index_base, v.check_index_bytes, v.check_index_bound,
+              v.index_type == vk::IndexType::eUint16 ? 2u : 4u, 0xff, v.index_path);
+    }
+}
+
+void NativeRenderer::PollVertexChecks() {
+    // FEAT-SGT-079 (free19): checks whose done word is in (and 1 s old, so the copy's bytes are seen too).
+    const auto now = std::chrono::steady_clock::now();
+    std::vector<VertexCheckEntry> ready;
+    {
+        std::unique_lock lock{vertex_check_mutex, std::try_to_lock};
+        if (!lock.owns_lock()) return;
+        for (auto it = vertex_checks.begin(); it != vertex_checks.end();) {
+            u32 done = 0;
+            std::memcpy(&done, it->buffer->Mapped() + it->bytes, sizeof(done));
+            if (done == 0x5643484bu && now - it->at >= std::chrono::seconds{1}) {
+                ready.push_back(std::move(*it));
+                it = vertex_checks.erase(it);
+            } else if (now - it->at >= std::chrono::seconds{30}) {
+                vertex_check_counts[3].fetch_add(1, std::memory_order_relaxed);
+                // Its copy may still sit in a list not yet submitted (a stall): the buffer is kept for the run,
+                // not freed (at most 64 pending at a time; counted in the 10 s line as never replayed).
+                // (never destroyed: not at exit, after the device)
+                static auto* const parked = new std::vector<std::unique_ptr<Native::Rhi::Buffer>>;
+                parked->push_back(std::move(it->buffer));
+                it = vertex_checks.erase(it);
+            } else {
+                ++it;
+            }
+        }
+    }
+    static const char* const bound_names[] = {"in place", "region", "mirror", "the near mirror"};
+    for (const auto& e : ready) {
+        vertex_check_counts[0].fetch_add(1, std::memory_order_relaxed);
+        const bool index = e.stream == 0xff;
+        if (index) vertex_check_counts[8].fetch_add(1, std::memory_order_relaxed);
+        const bool region = e.bound == u32(Bound::Region);
+        if (region && e.region_found && !e.region_bound_same) vertex_check_counts[10].fetch_add(1, std::memory_order_relaxed);
+        const u8* gpu = e.buffer->Mapped();
+        const VAddr first_page = Common::AlignDown(e.base, 4096);
+        // free20: a byte's reference is guest memory unless it lies in a region page that may hold GPU writes.
+        // 1 guest memory, 2 GPU wrote after a CPU copy, 0 unknown.
+        const auto page_kind = [&](u64 k) -> u8 {
+            if (!region) return 1;
+            const u64 p = (e.base + k - first_page) / 4096;
+            return p < e.page_ref.size() ? e.page_ref[p] : 0;
+        };
+        u64 first = e.bytes, differ = 0, differ_ref = 0, differ_unknown = 0, zeros = 0, ref_bytes = 0;
+        for (u64 k = 0; k < e.bytes; ++k) {
+            const u8 kind = page_kind(k);
+            const bool ref = kind == 1;
+            ref_bytes += ref ? 1 : 0;
+            zeros += gpu[k] == 0 ? 1 : 0;
+            if (gpu[k] != e.snapshot[k]) {
+                first = std::min(first, k);
+                ++differ;
+                differ_ref += ref ? 1 : 0;
+                differ_unknown += kind == 0 ? 1 : 0;
+            }
+        }
+        if (differ == 0) continue;
+        vertex_check_counts[1].fetch_add(1, std::memory_order_relaxed);
+        // FEAT-SGT-079 (free22): more than a quarter of the bytes read differ (a whole wrong buffer: the fault; an
+        // index read of zeros differs in under half, its high bytes being zero too), or fewer (the per-vertex
+        // pattern on GPU-written fields that FREE=0 shows too: 3-6% of the bytes).
+        vertex_check_counts[differ * 4 > e.bytes ? 12 : 13].fetch_add(1, std::memory_order_relaxed);
+        if (e.free_draw) vertex_check_counts[5].fetch_add(1, std::memory_order_relaxed);
+        if (differ_ref != 0) {
+            vertex_check_counts[6].fetch_add(1, std::memory_order_relaxed);
+            if (index) vertex_check_counts[9].fetch_add(1, std::memory_order_relaxed);
+        } else if (differ_unknown != 0) {
+            vertex_check_counts[11].fetch_add(1, std::memory_order_relaxed);
+        } else {
+            vertex_check_counts[7].fetch_add(1, std::memory_order_relaxed);
+        }
+        std::vector<u8> current(e.bytes);
+        const bool read = Core::RytyMemory::GuardedCopy(current.data(), reinterpret_cast<const void*>(e.base), e.bytes);
+        const bool moved = read && current != e.snapshot;
+        const bool gpu_is_now = read && std::memcmp(current.data(), gpu, e.bytes) == 0;
+        if (moved) vertex_check_counts[2].fetch_add(1, std::memory_order_relaxed);
+        static std::atomic<u32> logged{0};
+        if (logged.fetch_add(1, std::memory_order_relaxed) >= 24) continue;
+        LOG_ERROR(Render_Vulkan,
+                  "FEAT-SGT-079 free20 vertex check: draw (vs {:#018x}) of job {} owner {} frame {}{}: {} {} at {:#x} "
+                  "(stride {}) bound {} ({}): the GPU read {} of {} bytes other than guest memory held when the draw was "
+                  "recorded (first at +{:#x}), {} of them on bytes whose reference is guest memory ({} such bytes), {} on "
+                  "bytes of unknown reference; GPU bytes zero {}; guest memory {} since{} | region {:#x}-{:#x} {} "
+                  "(made by job {}), bound buffer and offset {}, pages of the read (1 guest-referenced, 2 GPU wrote "
+                  "after a CPU copy, 0 unknown) {}/{}, dirty at record {}",
+                  e.program, e.job, e.owner, e.frame, e.free_draw ? ", a free draw" : "",
+                  index ? "index stream" : "vertex stream", index ? 0u : e.stream, e.base, e.stride,
+                  e.bound < 4 ? bound_names[e.bound] : "?", e.path ? e.path : "path not noted", differ, e.bytes, first,
+                  differ_ref, ref_bytes, differ_unknown, zeros, !read ? "not readable" : moved ? "changed" : "unchanged",
+                  gpu_is_now ? " (the GPU's bytes are memory's bytes now: a later job's copy)" : "", e.region_begin,
+                  e.region_end, !region ? "(not a region)" : e.region_found ? "found again at record" : "not found again",
+                  e.region_made_job,
+                  !region || !e.region_found ? "-" : e.region_bound_same ? "the region's" : "NOT the region's",
+                  u32(e.page_ref[0]),
+                  (e.base + e.bytes - 1) / 4096 != e.base / 4096 ? int(e.page_ref[1]) : -1, e.region_dirty_now);
+    }
+    static std::atomic<s64> last_report{0};
+    const s64 secs = std::chrono::duration_cast<std::chrono::seconds>(now.time_since_epoch()).count();
+    s64 was = last_report.load(std::memory_order_relaxed);
+    if (secs - was >= 10 && last_report.compare_exchange_strong(was, secs, std::memory_order_relaxed) && was != 0) {
+        LOG_INFO(Render_Vulkan,
+                 "FEAT-SGT-079 free20 vertex check (10 s): copies recorded {}, checked {} (index reads {}), differed {} "
+                 "(of them guest memory changed since record {}, free draws {}): on bytes whose reference is guest memory "
+                 "{} (must be 0; index reads {}), only on region pages GPU work wrote after a CPU copy {} (not a fault), "
+                 "on region pages of unknown reference {} (GPU-written, or a make or fill that did not land); region "
+                 "reads bound to another buffer or offset than the region's {} (must be 0); never replayed {} | free22: "
+                 "differed by more than a quarter of their bytes (whole wrong buffers) {} (must be 0), by less (the per-vertex "
+                 "pattern FREE=0 shows too) {}; makes that took in a higher job's region {} (filled as of their job: "
+                 "kept sources copied {}, made by a higher job too {})",
+                 vertex_check_counts[4].exchange(0), vertex_check_counts[0].exchange(0),
+                 vertex_check_counts[8].exchange(0), vertex_check_counts[1].exchange(0),
+                 vertex_check_counts[2].exchange(0), vertex_check_counts[5].exchange(0),
+                 vertex_check_counts[6].exchange(0), vertex_check_counts[9].exchange(0),
+                 vertex_check_counts[7].exchange(0), vertex_check_counts[11].exchange(0),
+                 vertex_check_counts[10].exchange(0),
+                 vertex_check_counts[3].exchange(0), vertex_check_counts[12].exchange(0),
+                 vertex_check_counts[13].exchange(0), late_takeins[0].exchange(0), late_takeins[1].exchange(0),
+                 late_takeins[2].exchange(0));
+    } else if (was == 0) {
+        last_report.compare_exchange_strong(was, secs, std::memory_order_relaxed);
+    }
+}
 } // namespace Vulkan

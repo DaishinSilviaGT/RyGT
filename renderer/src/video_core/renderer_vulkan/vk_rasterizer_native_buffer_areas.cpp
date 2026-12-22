@@ -114,15 +114,17 @@ NativeRenderer::BufferPlan& NativeRenderer::BufferPlanOf(BufferAreas& areas, con
 u64 NativeRenderer::AreaStamp(bool open) const {
     // As the bind memos' (binding_cut), and the regions' and mirrors' generation with it.
     return (open ? Core::RytyMemory::MappingGeneration() * 0x165667B19E3779F9ull : 0) + PerFrameEnd() +
-           buffer_generation * 0xC2B2AE3D27D4EB4Full +
+           u64(buffer_generation) * 0xC2B2AE3D27D4EB4Full +
            (1 + unmap_generation.load(std::memory_order_acquire) +
-            VideoCore::DirectMemory::ImportedViewEpoch() + (buffer_hard_generation << 32)) *
-               0x9E3779B97F4A7C15ull;
+            VideoCore::DirectMemory::ImportedViewEpoch()) *
+               0x9E3779B97F4A7C15ull +
+           u64(buffer_hard_generation) * 0x9FB21C651E98DF25ull; // (a shift lost its top bits)
 }
 
 NativeRenderer::BufferArea* NativeRenderer::MakeArea(BufferAreas& areas, u32 kind, VAddr base, u64 size,
                                                      u64 stamp, u16& index) {
     if (base < ArenaBegin || base + size > ArenaEnd) return nullptr;
+    if (!RangeSettled()) return nullptr; // FEAT-SGT-079: the maps have a later job's change in them
     const VAddr to = base + size;
     BufferArea made{};
     made.stamp = stamp;
@@ -276,7 +278,7 @@ void NativeRenderer::LearnOpenArea(BufferAreas& areas, u32 kind, VAddr base, con
     // Nothing moved since before the full bind: an unmap on another thread drops its views some time
     // after it moved the first of the counts, so a stamp taken only now could be good for a view that
     // went after it was looked up. (An import by the full bind moves it too: learnt at the next one.)
-    if (!fits() || AreaStamp(true) != stamp) {
+    if (!fits() || AreaStamp(true) != stamp || !RangeSettled()) { // (FEAT-SGT-079: as in MakeArea)
         areas.Count(Native::MemoAreaUnfit);
         return;
     }
@@ -347,7 +349,7 @@ bool NativeRenderer::BindPlannedBuffers(const Shader::Info& stage, const AmdGpu:
 #endif
     if (!allowed) return false;
     const u32 parts = Common::BufferParts();
-    if (!(parts & Common::BufferPlans) || !b.TablesOnly() || Ctx().active_slots || widen_flat ||
+    if (!(parts & Common::BufferPlans) || !b.TablesOnly() || Ctx().active_slots || Ctx().widen_flat ||
         Native::OrderedTiming::Enabled() || r.FrameDumpCollecting() || SceneTrace::Id() ||
         GpuMarkers::On() || InPlaceSampled() || SnapshotBelow() != 0) {
         return false;

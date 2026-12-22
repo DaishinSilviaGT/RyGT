@@ -229,6 +229,7 @@ ryty_add_library(ryty_gpu libSceVideoOut
         src/video_core/renderer_vulkan/vk_rasterizer_native_eviction.cpp
         src/video_core/renderer_vulkan/vk_rasterizer_native_present.cpp
         src/video_core/renderer_vulkan/vk_rasterizer_native_reports.cpp
+        src/video_core/renderer_vulkan/vk_rasterizer_native_map.cpp
         src/video_core/renderer_vulkan/vk_rasterizer_native_internal.h
         src/core/cpu_patches.cpp
         src/core/loader/dwarf.cpp

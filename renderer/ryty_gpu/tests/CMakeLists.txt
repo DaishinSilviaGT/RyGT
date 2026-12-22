@@ -35,6 +35,7 @@ set(NATIVE_RASTERIZER_SOURCES
     "${NATIVE_RASTERIZER_DIR}/vk_rasterizer_native_eviction.cpp"
     "${NATIVE_RASTERIZER_DIR}/vk_rasterizer_native_present.cpp"
     "${NATIVE_RASTERIZER_DIR}/vk_rasterizer_native_reports.cpp"
+    "${NATIVE_RASTERIZER_DIR}/vk_rasterizer_native_map.cpp"
 )
 set(NATIVE_RASTERIZER_ALL "${CMAKE_CURRENT_BINARY_DIR}/vk_rasterizer_native_all.cpp")
 add_custom_command(OUTPUT "${NATIVE_RASTERIZER_ALL}"

@@ -29,6 +29,494 @@ void WidenFlattened(u64 hash, u8* data, u32 size) {
 }
 } // namespace
 
+// FEAT-SGT-079 (BUFMEMO): SHADGT_BUFFER_MEMO_ROUTE (see BindBuffers). 0 (unset) off, 1 on, 2 on and
+// off in turns every 10 s (BufferRouteFrame, once a frame, sets the arm; a 10 s line in both).
+int BufferRouteMode() {
+    static const int mode = [] {
+        const char* env = std::getenv("SHADGT_BUFFER_MEMO_ROUTE");
+        return env && (env[0] == '1' || env[0] == '2') && env[1] == '\0' ? env[0] - '0' : 0;
+    }();
+    return mode;
+}
+std::atomic<bool> g_buffer_route_arm{true};
+std::atomic<u64> g_buffer_route_checked{0}, g_buffer_route_differs{0};
+void BufferRouteThread(); ///< (present) a recorder thread, for the arms' CPU cycles
+
+static bool BufferRouteOn() {
+    const int mode = BufferRouteMode();
+    if (mode == 0) [[likely]] {
+        return false;
+    }
+    static thread_local const bool registered = (BufferRouteThread(), true);
+    (void)registered;
+    return mode == 1 || g_buffer_route_arm.load(std::memory_order_relaxed);
+}
+
+/// One route hit in 64 (every one with SHADGT_RECORDER_B_VIEW_CHECK=1) runs the whole path.
+static bool BufferRouteCheckDue() {
+    static const bool every = [] {
+        const char* env = std::getenv("SHADGT_RECORDER_B_VIEW_CHECK");
+        return env && env[0] == '1';
+    }();
+    static thread_local u32 hits = 0;
+    return every || (++hits & 63) == 0;
+}
+
+static void BufferRouteChecked(bool same) {
+    g_buffer_route_checked.fetch_add(1, std::memory_order_relaxed);
+    if (!same) g_buffer_route_differs.fetch_add(1, std::memory_order_relaxed);
+}
+
+// FEAT-SGT-079 (HITS, SHADGT_RECORDER_B_HITS=1): see HitsOn in the header. A thread's records and
+// its counts (its own slot, read by the 10 s line; written by its thread only, no locked add).
+namespace {
+enum HitCount : u32 {
+    HitTexRecorded,     ///< a quiet texture hit's last-use stamp recorded
+    HitTexSame,         ///< a quiet texture hit whose picture was stamped this frame already
+    HitSampledRecorded, ///< a sampled-frame stamp recorded (one-off tracking)
+    HitMirrorRecorded,  ///< a fresh GuestBuffer hit's mirror stamp recorded
+    HitMirrorSame,      ///< ... stamped this frame already
+    HitApplies,         ///< applies that had records
+    HitApplied,         ///< records applied
+    HitApplyNs,         ///< their time
+    HitNewer,           ///< a stamp found newer than the record when applied (must be 0)
+    HitReaderPending,   ///< a stamp reader ran with this thread's records waiting (must be 0)
+    HitSharedLayer,     ///< a quiet test that ran a large layered texture's change check
+    HitSharedObserver,  ///< a quiet hit told the one-off observer (test)
+    HitSharedLearning,  ///< a route hit told the direct-read learning (PERF-GTS-479)
+    HitSharedSort,      ///< a fresh GuestBuffer hit that met CPU writes to sort (run as before)
+    HitSharedMirrorAsk, ///< a view hit's first bind of a frame asked MirrorBuffer (run as before)
+    // FEAT-SGT-079 (stamps1, HITS=2)
+    StampRecUse,        ///< a last-use stamp recorded (a recorder in a job), hit or in-place site
+    StampRecSampled,    ///< a sampled-frame stamp recorded
+    StampRecMirror,     ///< a mirror used-frame stamp recorded
+    StampSame,          ///< a stamp site whose stamp was stored or recorded already (nothing to send)
+    StampSends,         ///< marker records sent down an own ring
+    StampSent,          ///< records in them
+    StampSentLater,     ///< ... sent in a later job than the first record's (they waited for a send point)
+    StampNoRing,        ///< records stored in place: no own ring open at the send point (a recorder in a job)
+    StampSendNs,        ///< the recorders' send time
+    StampApplied,       ///< sequencer: records stored
+    StampNewerSeq,      ///< sequencer: the stamp there was newer (kept)
+    StampReleased,      ///< sequencer: a record for a released picture or mirror shell (KEEPS)
+    StampApplyNs,       ///< sequencer: its time
+    StampShadowBelow,   ///< sequencer: a record above its shadow (the shadow missed a stamp; must be 0)
+    HitCounts
+};
+struct alignas(64) HitSlot {
+    std::array<std::atomic<u64>, HitCounts> c{};
+};
+constexpr u32 HitSlots = 16;
+std::array<HitSlot, HitSlots> g_hit_slots;
+std::atomic<u32> g_hit_slot_count{0};
+HitSlot g_hit_overflow; ///< threads past the 16th share one (counts only)
+struct HitRecords {
+    std::vector<std::pair<Native::ImageEntry*, u64>> textures; ///< frame | 1 << 63: sampled too
+    std::vector<std::pair<void*, u64>> mirrors;                ///< Mirror*, frame
+    u64 compute_lookups = 0, compute_bindings = 0;
+    u32 depth = 0;
+    HitSlot* slot = nullptr;
+    u64 first_job = 0; ///< FEAT-SGT-079 (stamps1): the job of the oldest record waiting
+};
+thread_local HitRecords t_hits;
+constexpr u64 HitSampledBit = u64{1} << 63;
+/// FEAT-SGT-079 (stamps1): stores in place by reason, from any thread (not the per-thread slots:
+/// every thread that stamps would claim one): no recorder, job item, recorder with no job.
+std::array<std::atomic<u64>, 3> g_stamp_in_place{};
+NativeRenderer* g_stamp_renderer = nullptr; ///< set when stamps1 goes in force
+constexpr u64 HitNoUseBit = u64{1} << 62; ///< FEAT-SGT-079 (stamps1): a sampled-frame stamp only
+constexpr u64 HitFrameMask = HitNoUseBit - 1;
+/// FEAT-SGT-079 (stamps1): raises a shadow to at least v.
+void StampRaise(std::atomic<u64>& a, u64 v) {
+    u64 c = a.load(std::memory_order_relaxed);
+    while (c < v && !a.compare_exchange_weak(c, v, std::memory_order_relaxed)) {
+    }
+}
+void StampRaise(u64& plain, u64 v) {
+    std::atomic_ref<u64> a{plain};
+    u64 c = a.load(std::memory_order_relaxed);
+    while (c < v && !a.compare_exchange_weak(c, v, std::memory_order_relaxed)) {
+    }
+}
+
+HitSlot& OwnHitSlot() {
+    HitRecords& h = t_hits;
+    if (!h.slot) {
+        const u32 at = g_hit_slot_count.fetch_add(1, std::memory_order_relaxed);
+        h.slot = at < HitSlots ? &g_hit_slots[at] : &g_hit_overflow;
+    }
+    return *h.slot;
+}
+void HitAdd(HitCount which, u64 n = 1) {
+    auto& c = OwnHitSlot().c[which];
+    c.store(c.load(std::memory_order_relaxed) + n, std::memory_order_relaxed);
+}
+} // namespace
+
+bool NativeRenderer::HitsOn() {
+    static const bool on = [] {
+        const char* env = std::getenv("SHADGT_RECORDER_B_HITS");
+        return env && (env[0] == '1' || env[0] == '2'); // FEAT-SGT-079 (stamps1): 2 is 1 and more
+    }();
+    return on;
+}
+
+bool NativeRenderer::StampsWanted() {
+    static const bool on = [] {
+        const char* env = std::getenv("SHADGT_RECORDER_B_HITS");
+        return env && env[0] == '2';
+    }();
+    return on;
+}
+
+// FEAT-SGT-079 (stamps1): a stamp of a recorder in a job becomes a record (the shadow raised
+// at once, so a reader anywhere decides as before); elsewhere it is stored in place, counted.
+bool NativeRenderer::StampRecord(Native::ImageEntry& entry, u64 at, u8 what) {
+    const u32 out = !t_ctx ? 0 : AmdGpu::DrawPipe::JobItem() ? 1 : AmdGpu::DrawPipe::JobNumber() == 0 ? 2 : 3;
+    if (out < 3) return g_stamp_in_place[out].fetch_add(1, std::memory_order_relaxed), false;
+    const bool use = (what & 1) && std::max(entry.last_use.load(std::memory_order_relaxed),
+                                            entry.last_use_sent.load(std::memory_order_relaxed)) < at;
+    const bool sampled = (what & 2) && std::max(entry.sampled_frame.load(std::memory_order_relaxed),
+                                                entry.sampled_sent.load(std::memory_order_relaxed)) < at;
+    if (!use && !sampled) return HitAdd(StampSame), true;
+    if (use) StampRaise(entry.last_use_sent, at), HitAdd(StampRecUse);
+    if (sampled) StampRaise(entry.sampled_sent, at), HitAdd(StampRecSampled);
+    HitRecords& h = t_hits;
+    if (h.textures.empty() && h.mirrors.empty()) h.first_job = AmdGpu::DrawPipe::JobNumber();
+    h.textures.emplace_back(&entry, at | (sampled ? HitSampledBit : 0) | (use ? 0 : HitNoUseBit));
+    // Out of a hit run (an in-place site): sent now, so no record waits past its job.
+    if (h.depth == 0) g_stamp_renderer->HitApply();
+    return true;
+}
+
+bool NativeRenderer::StampRecordMirror(Mirror& mirror, u64 at) {
+    const u32 out = !t_ctx ? 0 : AmdGpu::DrawPipe::JobItem() ? 1 : AmdGpu::DrawPipe::JobNumber() == 0 ? 2 : 3;
+    if (out < 3) return g_stamp_in_place[out].fetch_add(1, std::memory_order_relaxed), false;
+    if (std::max(std::atomic_ref<u64>(mirror.used_frame).load(std::memory_order_relaxed),
+                 std::atomic_ref<u64>(mirror.used_sent).load(std::memory_order_relaxed)) >= at) {
+        return HitAdd(StampSame), true;
+    }
+    StampRaise(mirror.used_sent, at);
+    HitAdd(StampRecMirror);
+    HitRecords& h = t_hits;
+    if (h.textures.empty() && h.mirrors.empty()) h.first_job = AmdGpu::DrawPipe::JobNumber();
+    h.mirrors.emplace_back(&mirror, at);
+    if (h.depth == 0) g_stamp_renderer->HitApply(); // out of a hit run: sent now
+    return true;
+}
+
+// The sequencer, replaying a recorder's list: its stamp records stored as a raise (an in-place
+// store made since, outside a job, is never moved back; counted as newer).
+void NativeRenderer::StampsApply(const std::vector<std::pair<Native::ImageEntry*, u64>>& textures,
+                                 const std::vector<std::pair<void*, u64>>& mirrors) {
+    const bool timed = Native::LockTime::Timed(); // FEAT-SGT-079 (free32): the ns for the HITS line only
+    const u64 from = timed ? Native::LockTime::Ticks() : 0;
+    u64 newer = 0, released = 0, below = 0;
+    const auto store = [&](std::atomic<u64>& a, const std::atomic<u64>& sent, u64 at) {
+        if (sent.load(std::memory_order_relaxed) < at) ++below;
+        if (a.load(std::memory_order_relaxed) > at) ++newer;
+        StampRaise(a, at);
+    };
+    for (const auto& [entry, stamp] : textures) {
+        const u64 at = stamp & HitFrameMask;
+        if (entry->keep_state.load(std::memory_order_relaxed) == 2) ++released;
+        if (!(stamp & HitNoUseBit)) store(entry->last_use, entry->last_use_sent, at);
+        if (stamp & HitSampledBit) store(entry->sampled_frame, entry->sampled_sent, at);
+    }
+    for (const auto& [pointer, at] : mirrors) {
+        Mirror& mirror = *static_cast<Mirror*>(pointer);
+        if (std::atomic_ref<u8>(mirror.keep_state).load(std::memory_order_relaxed) == 2) ++released;
+        if (std::atomic_ref<u64>(mirror.used_sent).load(std::memory_order_relaxed) < at) ++below;
+        if (std::atomic_ref<u64>(mirror.used_frame).load(std::memory_order_relaxed) > at) ++newer;
+        StampRaise(mirror.used_frame, at);
+    }
+    HitAdd(StampApplied, textures.size() + mirrors.size());
+    if (newer) HitAdd(StampNewerSeq, newer);
+    if (released) HitAdd(StampReleased, released);
+    if (below) HitAdd(StampShadowBelow, below);
+    if (timed) HitAdd(StampApplyNs, Native::LockTime::Ticks() - from);
+}
+
+// A recorder in a job: its records as one marker on its own ring (no new channel: the ring the
+// sequencer replays in job order). The vectors are taken.
+bool NativeRenderer::StampsSend(std::vector<std::pair<Native::ImageEntry*, u64>>& textures,
+                                std::vector<std::pair<void*, u64>>& mirrors) {
+    Stream* const s = t_ctx ? &t_ctx->stream : nullptr;
+    CommandRing* const ring = s && s->list ? s->cmd.Ring() : nullptr;
+    if (!IsOwnRing(ring)) return false;
+    const u64 before = ring->Recorded();
+    ring->RecordMarker([t = std::move(textures), m = std::move(mirrors)](Scheduler&) { StampsApply(t, m); });
+    // PERF-SGT-447: a marker is no command; a full barrier right before it is still the last.
+    if (s->full_barrier_ring == ring && s->full_barrier_mark == before) {
+        s->full_barrier_mark = ring->Recorded();
+    }
+    textures.clear();
+    mirrors.clear();
+    return true;
+}
+
+bool NativeRenderer::HitRunOpen() {
+    return HitsOn() && t_hits.depth != 0;
+}
+
+NativeRenderer::HitRun::HitRun(NativeRenderer& renderer) : n{renderer} {
+    if (HitsOn()) {
+        ++t_hits.depth;
+        open = true;
+    }
+}
+
+NativeRenderer::HitRun::~HitRun() {
+    if (open && --t_hits.depth == 0) n.HitApply();
+}
+
+void NativeRenderer::HitStampTexture(Native::ImageEntry& entry, bool sampled) {
+    if (KeepsOn()) KeepTouch(entry); // FEAT-SGT-079 (KEEPS): a hit on a kept or released picture
+    if (Native::g_stamp_record.load(std::memory_order_relaxed)) { // FEAT-SGT-079 (stamps1)
+        const u8 what = u8(1 | (sampled ? 2 : 0));
+        if (!StampRecord(entry, frame, what)) { // stored in place (counted there)
+            entry.last_use.store(frame, std::memory_order_relaxed);
+            if (what & 2) entry.sampled_frame.store(frame, std::memory_order_relaxed);
+        }
+        return;
+    }
+    const bool use = entry.last_use.load(std::memory_order_relaxed) != frame;
+    sampled = sampled && entry.sampled_frame.load(std::memory_order_relaxed) != frame;
+    if (use || sampled) {
+        t_hits.textures.emplace_back(&entry, frame | (sampled ? HitSampledBit : 0));
+        HitAdd(HitTexRecorded);
+        if (sampled) HitAdd(HitSampledRecorded);
+    } else {
+        HitAdd(HitTexSame); // the store would write what is there
+    }
+}
+
+void NativeRenderer::HitStampMirror(Mirror& mirror) {
+    if (KeepsOn()) KeepTouchMirror(mirror); // FEAT-SGT-079 (KEEPS)
+    if (Native::g_stamp_record.load(std::memory_order_relaxed)) { // FEAT-SGT-079 (stamps1)
+        MirrorStamp(mirror);
+        return;
+    }
+    if (mirror.used_frame != frame) {
+        t_hits.mirrors.emplace_back(&mirror, frame);
+        HitAdd(HitMirrorRecorded);
+    } else {
+        HitAdd(HitMirrorSame);
+    }
+}
+
+void NativeRenderer::HitCountCompute(u32 bindings) {
+    ++t_hits.compute_lookups;
+    t_hits.compute_bindings += bindings;
+}
+
+// The records' stores, in the order made, each what the hit stored before (its frame). Nothing
+// between a record and here was other than a hit (every other path applies first), so no picture
+// or mirror can have gone and nothing read the stamps; a stamp already newer is counted (must be 0)
+// and kept, as a later store would have left it.
+void NativeRenderer::HitApply() {
+    if (!HitsOn()) [[likely]] {
+        return;
+    }
+    HitRecords& h = t_hits;
+    if (h.compute_lookups != 0) {
+        stats.compute_texture_lookups += h.compute_lookups;
+        stats.compute_texture_bindings += h.compute_bindings;
+        h.compute_lookups = h.compute_bindings = 0;
+    }
+    if (h.textures.empty() && h.mirrors.empty()) {
+        return;
+    }
+    // FEAT-SGT-079 (free32): the clocks feed the HITS line's ns only, read with LOCKTIME=1.
+    const bool timed = Native::LockTime::Timed();
+    const auto start = timed ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+    if (Native::g_stamp_record.load(std::memory_order_relaxed)) { // FEAT-SGT-079 (stamps1)
+        const u64 n = h.textures.size() + h.mirrors.size();
+        if (AmdGpu::DrawPipe::JobNumber() != h.first_job) HitAdd(StampSentLater, n);
+        const u64 from = timed ? Native::LockTime::Ticks() : 0;
+        if (StampsSend(h.textures, h.mirrors)) {
+            HitAdd(StampSends);
+            HitAdd(StampSent, n);
+            if (timed) HitAdd(StampSendNs, Native::LockTime::Ticks() - from);
+            return;
+        }
+        HitAdd(StampNoRing, n); // stored in place below, as HITS=1
+    }
+    u64 newer = 0;
+    for (const auto& [entry, stamp] : h.textures) {
+        const u64 at = stamp & HitFrameMask;
+        if (KeepsOn()) KeepTouch(*entry); // FEAT-SGT-079 (KEEPS)
+        if (stamp & HitNoUseBit) {
+        } else if (entry->last_use.load(std::memory_order_relaxed) > at) {
+            ++newer;
+        } else {
+            entry->last_use.store(at, std::memory_order_relaxed);
+        }
+        if (stamp & HitSampledBit) {
+            if (entry->sampled_frame.load(std::memory_order_relaxed) > at) {
+                ++newer;
+            } else {
+                entry->sampled_frame.store(at, std::memory_order_relaxed);
+            }
+        }
+    }
+    for (const auto& [pointer, at] : h.mirrors) {
+        Mirror& mirror = *static_cast<Mirror*>(pointer);
+        if (KeepsOn()) KeepTouchMirror(mirror); // FEAT-SGT-079 (KEEPS)
+        // FEAT-SGT-079 (free7): a relaxed atomic (a draw without `mutex` may apply here too).
+        std::atomic_ref<u64> used{mirror.used_frame};
+        if (used.load(std::memory_order_relaxed) > at) {
+            ++newer;
+        } else {
+            used.store(at, std::memory_order_relaxed);
+        }
+    }
+    const u64 applied = h.textures.size() + h.mirrors.size();
+    Native::LockTime::NoteOrdered(Native::LockTime::OrdStamp); // FEAT-SGT-079 (ordered1)
+    h.textures.clear();
+    h.mirrors.clear();
+    HitAdd(HitApplies);
+    HitAdd(HitApplied, applied);
+    if (newer) HitAdd(HitNewer, newer);
+    if (timed) {
+        HitAdd(HitApplyNs, u64(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                   std::chrono::steady_clock::now() - start).count()));
+    }
+}
+
+void NativeRenderer::HitShared(u32 kind) {
+    HitAdd(HitCount(HitSharedLayer + std::min<u32>(kind, 4)));
+}
+
+void NativeRenderer::HitReaderCheck() {
+    if (!HitsOn()) [[likely]] {
+        return;
+    }
+    if (!t_hits.textures.empty() || !t_hits.mirrors.empty()) HitAdd(HitReaderPending);
+}
+
+// Every 10 s (the thread that counts the frame): per frame, the records and the hits that needed
+// none, the applies and their cost, and the checks (must be 0).
+void NativeRenderer::ReportHits() {
+    // FEAT-SGT-079 (stamps1): in force once an own ring exists (looked at here, each frame, until then).
+    static bool stamps_noted = false;
+    if (!stamps_noted && StampsWanted()) {
+        if (!KeepsOn()) {
+            stamps_noted = true;
+            LOG_WARNING(Render_Vulkan, "FEAT-SGT-079 stamps1: not in force (SHADGT_RECORDER_B_HITS=2 needs "
+                                       "SHADGT_RECORDER_B_KEEPS=1: a record names a picture until the "
+                                       "sequencer meets it); HITS=1 behaviour");
+        } else if (a_ring || b_ring) {
+            stamps_noted = true;
+            g_stamp_renderer = this;
+            Native::g_stamp_record.store(&NativeRenderer::StampRecord, std::memory_order_release);
+            LOG_INFO(Render_Vulkan, "FEAT-SGT-079 stamps1: in force from frame {}: a recorder's stamps in a "
+                                    "job go to the sequencer down its own ring", frame);
+        }
+    }
+    static std::array<u64, HitCounts> seen{};
+    static std::chrono::steady_clock::time_point since{};
+    static u64 frames = 0;
+    ++frames;
+    const auto now = std::chrono::steady_clock::now();
+    if (since == std::chrono::steady_clock::time_point{}) {
+        since = now;
+        frames = 0;
+        return;
+    }
+    if (now - since < std::chrono::seconds{10}) {
+        return;
+    }
+    std::array<u64, HitCounts> sum{};
+    const u32 slots = std::min(g_hit_slot_count.load(std::memory_order_relaxed), HitSlots);
+    for (u32 i = 0; i < slots; ++i) {
+        for (u32 k = 0; k < HitCounts; ++k) sum[k] += g_hit_slots[i].c[k].load(std::memory_order_relaxed);
+    }
+    for (u32 k = 0; k < HitCounts; ++k) sum[k] += g_hit_overflow.c[k].load(std::memory_order_relaxed);
+    std::array<u64, HitCounts> d{};
+    for (u32 k = 0; k < HitCounts; ++k) d[k] = sum[k] - seen[k];
+    seen = sum;
+    const double per = frames ? double(frames) : 1.0;
+    const double secs = std::chrono::duration<double>(now - since).count();
+    LOG_WARNING(Render_Vulkan,
+                "FEAT-SGT-079 (HITS) in {:.1f} s, {} frames (a frame): quiet texture hits recorded {:.1f}, "
+                "already stamped this frame {:.1f}, sampled frames recorded {:.1f}; fresh GuestBuffer "
+                "mirror hits recorded {:.1f}, already stamped {:.1f}; applies {:.1f} with {:.1f} records; "
+                "recorders' apply time {:.1f} us a 10 s (sequencer 0: nothing goes there yet); hits that "
+                "still wrote shared state: layer change checks {:.1f}, test observer {:.1f}, learning notes "
+                "{:.1f}, CPU writes to sort {:.1f}, mirror asks {:.1f}; checks: stamps newer than the "
+                "record {} (must be 0; a guard), stamp readers and droppers with records waiting {} "
+                "(must be 0)",
+                secs, frames, double(d[HitTexRecorded]) / per, double(d[HitTexSame]) / per,
+                double(d[HitSampledRecorded]) / per, double(d[HitMirrorRecorded]) / per,
+                double(d[HitMirrorSame]) / per, double(d[HitApplies]) / per,
+                double(d[HitApplied]) / per, double(d[HitApplyNs]) / 1e3 * (10.0 / secs),
+                double(d[HitSharedLayer]) / per, double(d[HitSharedObserver]) / per,
+                double(d[HitSharedLearning]) / per, double(d[HitSharedSort]) / per,
+                double(d[HitSharedMirrorAsk]) / per, d[HitNewer],
+                d[HitReaderPending]);
+    if (Native::g_stamp_record.load(std::memory_order_relaxed)) { // FEAT-SGT-079 (stamps1)
+        // TSC ticks to us over the period (the steady clock's rate).
+        static u64 tick_from = 0;
+        static auto clock_from = now;
+        const u64 tick_now = Native::LockTime::Ticks();
+        const double period_us = std::chrono::duration<double, std::micro>(now - clock_from).count();
+        const double tick_us = tick_from && tick_now > tick_from && period_us > 0
+                                   ? double(tick_now - tick_from) / period_us : 0.0;
+        tick_from = tick_now, clock_from = now;
+        const auto us = [&](u64 ticks) { return tick_us > 0 ? double(ticks) / tick_us * (10.0 / secs) : 0.0; };
+        std::string readers;
+        static constexpr std::array<const char*, Native::StampReaders> names{
+            "find existing", "evict", "superseded", "listed", "oldest kept shadow", "young", "kept scan",
+            "keep frames", "recycle", "one-off", "display", "small", "mirror idle", "mirror sweep"};
+        static std::array<std::array<u64, 3>, Native::StampReaders> reads_seen{};
+        for (u32 r = 0; r < Native::StampReaders; ++r) {
+            std::array<u64, 3> v{};
+            for (u32 k = 0; k < 3; ++k) {
+                const u64 now_k = Native::g_stamp_reads[r][k].load(std::memory_order_relaxed);
+                v[k] = now_k - reads_seen[r][k];
+                reads_seen[r][k] = now_k;
+            }
+            if (v[0]) readers += fmt::format("{}{} {}/{}/{}", readers.empty() ? "" : ", ", names[r], v[0], v[1], v[2]);
+        }
+        static std::array<u64, 3> in_place_seen{};
+        std::array<u64, 3> in_place{};
+        for (u32 k = 0; k < 3; ++k) {
+            const u64 v = g_stamp_in_place[k].load(std::memory_order_relaxed);
+            in_place[k] = v - in_place_seen[k];
+            in_place_seen[k] = v;
+        }
+        static std::array<u64, 4> evict_seen{};
+        std::array<u64, 4> evict{};
+        for (u32 k = 0; k < 4; ++k) {
+            const u64 v = Native::g_stamp_evict_where[k].load(std::memory_order_relaxed);
+            evict[k] = v - evict_seen[k];
+            evict_seen[k] = v;
+        }
+        constexpr double RecordBytes = 16.0; // a record: a pointer and a frame
+        LOG_WARNING(Render_Vulkan,
+                    "FEAT-SGT-079 stamps1 in {:.1f} s (a frame): recorded last use {:.1f}, sampled {:.1f}, "
+                    "mirror {:.1f}; already stored or recorded {:.1f}; stored in place: no recorder {:.1f}, "
+                    "job item {:.1f}, recorder with no job {:.1f}, no own ring at the send {:.1f} | sent "
+                    "{:.1f} markers with {:.1f} records ({:.0f} ring bytes a frame), {:.1f} sent in a later job (must be 0); "
+                    "sequencer stored {:.1f} (must equal sent over time), kept a newer stamp {:.1f}, released shells {} "
+                    "(must be 0), a record above its shadow {} (must be 0) | cost: recorders' "
+                    "sends {:.1f} us, sequencer {:.1f} us a 10 s | readers (looked / a record not yet stored / "
+                    "decision differs from the stored stamp alone; decided with the larger): {} | EvictImages ran on: no "
+                    "recorder {}, a job item {}, a recorder with no job {}, a recorder in a job {}",
+                    secs, double(d[StampRecUse]) / per, double(d[StampRecSampled]) / per,
+                    double(d[StampRecMirror]) / per, double(d[StampSame]) / per, double(in_place[0]) / per,
+                    double(in_place[1]) / per, double(in_place[2]) / per, double(d[StampNoRing]) / per,
+                    double(d[StampSends]) / per, double(d[StampSent]) / per,
+                    (double(d[StampSent]) * RecordBytes + double(d[StampSends]) * 64.0) / per,
+                    double(d[StampSentLater]) / per, double(d[StampApplied]) / per,
+                    double(d[StampNewerSeq]) / per, d[StampReleased], d[StampShadowBelow], us(d[StampSendNs]), us(d[StampApplyNs]),
+                    readers.empty() ? std::string{"none"} : readers, evict[0], evict[1], evict[2], evict[3]);
+    }
+    since = now;
+    frames = 0;
+}
+
 
 // DIAG-GTS-509: a shader binding as a texture an image a checkerboard draw wrote.
 static void NoteCheckerboardRead(VAddr address, u64 program, bool storage) {
@@ -51,6 +539,7 @@ static void NoteCheckerboardRead(VAddr address, u64 program, bool storage) {
 void NativeRenderer::BindBuffers(const Shader::Info& stage, const AmdGpu::Regs& regs, bool compute,
                                  Shader::Backend::Bindings& binding, DrawBindings& b, u32 first,
                                  u32 last) {
+    HitRun hit_run{*this}; // FEAT-SGT-079 (HITS): GuestBuffer's fresh hits' stamps, applied at its end
     const u64 alignment = r.instance.StorageMinAlignment();
 #if !defined(NDEBUG)
     if (r.FrameDumpCollecting() && !compute &&
@@ -152,11 +641,14 @@ void NativeRenderer::BindBuffers(const Shader::Info& stage, const AmdGpu::Regs& 
     last = std::min<u32>(last, u32(stage.buffers.size()));
     for (u32 buffer_index = first; buffer_index < last; ++buffer_index) {
         const auto& desc = stage.buffers[buffer_index];
+        ChurnScope churn_use{desc.is_written ? ChurnShaderWrite : ChurnShaderRead}; // FEAT-SGT-079 (CHURN)
         vk::DescriptorBufferInfo info{VK_NULL_HANDLE, 0, VK_WHOLE_SIZE};
         if (bindless && binding.buffer < b.push.buf_offsets.size()) {
             b.push.buf_offsets[binding.buffer] = 0; // FEAT-SGT-082: this buffer's adjust, if any
         }
+        u64 bind_base = 0, bind_size = 0; // FEAT-SGT-079 (free18): for a null one's note
         if (desc.IsSpecial()) {
+            HitApply(); // FEAT-SGT-079 (HITS): uploads may begin a list
             switch (desc.buffer_type) {
             case Shader::BufferType::GdsBuffer:
                 info = {Handle<VkBuffer_T>(gds->NativeHandle()), 0, gds->Size()};
@@ -166,7 +658,7 @@ void NativeRenderer::BindBuffers(const Shader::Info& stage, const AmdGpu::Regs& 
                 if (size != 0) {
                     const auto [buffer, offset, data] = Allocate(size, alignment);
                     std::memcpy(data, stage.flattened_ud_buf.data(), size);
-                    if (widen_flat && stage.sw_stage == Shader::SwStage::Vertex) {
+                    if (Ctx().widen_flat && stage.sw_stage == Shader::SwStage::Vertex) {
                         WidenFlattened(stage.pgm_hash, reinterpret_cast<u8*>(data), size); // WIDE-030
                     }
                     info = {buffer, offset, size};
@@ -244,12 +736,14 @@ void NativeRenderer::BindBuffers(const Shader::Info& stage, const AmdGpu::Regs& 
             }
         } else {
             const auto vsharp = desc.GetSharp(stage);
+            Native::LockTime::LookupClock lookup_time{Native::LockTime::BufNotEligible}; // FEAT-SGT-079 (LOCKTIME)
             const u64 base = vsharp.base_address;
             const u64 sharp_size = vsharp.GetSize();
             if (GpuMarkers::On()) { // DIAG-SGT-474 (how it is bound is not followed here)
                 GpuMarkers::NoteRange('b', base, sharp_size, buffer_index, u8(stage.sw_stage), 5,
                                       desc.is_written);
             }
+            bind_base = base, bind_size = sharp_size; // FEAT-SGT-079 (free18)
             // PERF-SGT-457 (SHADGT_BUFFER_BIND_MEMO=0: off, =check: the full path still runs and
             // its answer is compared): a buffer read in place resolves to the same imported view
             // and offset while nothing it was resolved from has changed, so the answer is
@@ -288,17 +782,17 @@ void NativeRenderer::BindBuffers(const Shader::Info& stage, const AmdGpu::Regs& 
             // and the per-frame end go in the cut (each moves every memo, as before). The two
             // ways' cuts never match, so a memo made one way never passes the other's check.
             const bool by_range = Native::RangeMemosOn();
+            // FEAT-SGT-079 (free14; the sums of the other way): mixed, not summed: a generation read
+            // as of a job may be lower than one read before (a later job's bump left out), and a sum
+            // then met an older one after the view epoch moved (a view unmapped) by as much.
             const auto binding_epoch = [&] {
-                return by_range ? buffer_generation
-                                : buffer_generation + unmap_generation.load(std::memory_order_acquire) +
+                return by_range ? RangeEpoch()
+                                : (u64(buffer_generation) + UnmarkedReleases()) * 0x9E3779B97F4A7C15ull ^ // free47
+                                      unmap_generation.load(std::memory_order_acquire) * 0xC2B2AE3D27D4EB4Full ^
                                       VideoCore::DirectMemory::ImportedViewEpoch();
             };
             const auto binding_cut = [&] {
-                return by_range ? PerFrameEnd() + (1 + unmap_generation.load(std::memory_order_acquire) +
-                                                   VideoCore::DirectMemory::ImportedViewEpoch() +
-                                                   (buffer_hard_generation << 32)) *
-                                                      0x9E3779B97F4A7C15ull
-                                : PerFrameEnd();
+                return by_range ? RangeCut(VideoCore::DirectMemory::ImportedViewEpoch()) : PerFrameEnd();
             };
             const u64 memo_epoch = binding_epoch();
             const u64 memo_cut = binding_cut();
@@ -308,13 +802,55 @@ void NativeRenderer::BindBuffers(const Shader::Info& stage, const AmdGpu::Regs& 
                                                                                    : Native::MemoBufNotMemo);
             }
             const u32 memo_frame = static_cast<u32>(frame) & 0x7fffffffu;
+            // FEAT-SGT-079 (BUFMEMO; SHADGT_BUFFER_MEMO_ROUTE=1 on, 2 = on and off in turns every
+            // 10 s; off by default): the memo above remembers only binds that ended in an imported
+            // view. A read that goes on to GuestBuffer (a mirror, a region, a copy) was never
+            // remembered (and its entry was cleared), so it took the whole path below every time:
+            // the readable cut, the per-frame and listed cuts, the region, mirror and direct-read
+            // tests, and only then GuestBuffer, which has its own memo (OPT-003) and its own checks.
+            // In GT7's paused Tokyo replay about 12,500 lookups a frame found no entry, nearly all of
+            // them bound through GuestBuffer (5.15 ms of the two recorders' time, GuestBuffer's
+            // included). This table remembers what that path decided (the size after the cuts,
+            // whether a mirror is asked for, whether the buffer is copied, whether the direct-read
+            // learning was told) under the epoch and cut of the memo above, and a hit asks GuestBuffer
+            // with exactly those arguments: what is bound, and every check of the region, mirror or
+            // copy behind it, stays GuestBuffer's. The two inputs the epoch does not cover are looked
+            // at again at each hit: whether GPU work wrote the range lately (the small-buffer copy)
+            // and the menus' snapshot limit. A thread's own table (no recorder reads another's).
+            // Off: not looked at, nothing stored. One hit in 64 (every one with
+            // SHADGT_RECORDER_B_VIEW_CHECK=1) runs the whole path instead and compares its decisions.
+            struct alignas(32) BufferRouteMemo {
+                u64 base = 0, key = 0, epoch = 0;
+                u32 size = 0;  // as GuestBuffer was asked (after the cuts)
+                u32 flags = 0; // RouteValid, RouteMirror, ...
+            };
+            enum : u32 {
+                RouteValid = 1, RouteMirror = 2, RouteCopy = 4, RouteNote = 8, RouteMenus = 16,
+                RouteNewer = 32, // the way stored last of its set
+            };
+            constexpr u32 RouteSets = 2048; // two ways each, 128 KB
+            const bool route_on = memo_mode == 1 && BufferRouteOn();
+            static thread_local std::unique_ptr<BufferRouteMemo[]> route_memos;
+            static thread_local u64 route_cut = 0;
+            BufferRouteMemo* route_set = nullptr;
+            BufferRouteMemo* route_found = nullptr;
+            BufferRouteMemo route_check{}; // a hit run the whole way, to compare
+            bool route_checking = false;
+            // What the whole path decided, when it asked GuestBuffer.
+            bool route_called = false, route_bound = false, route_mirror = false, route_copy = false,
+                 route_note = false;
+            u64 route_size = 0;
+            u8 bound_how = 0; // FEAT-SGT-079 (LOCKTIME): 1 page table, 2 imported view, 3 GuestBuffer
+            u64 memo_mixed = 0;
             if (memo_mode != 0 && memo_stage && !desc.is_written &&
                 base != 0 && sharp_size != 0 && sharp_size < GpuAddressLimit) {
+                lookup_time.Set(Native::LockTime::BufNoEntry);
                 if (!bind_memos) {
                     bind_memos = std::make_unique<BufferBindMemo[]>(BindMemoSets * 2);
                 }
                 const auto shared_set = [&] {
                     const u64 mixed = (base ^ (memo_key << 20)) * 0x9E3779B97F4A7C15ull;
+                    memo_mixed = mixed; // FEAT-SGT-079 (BUFMEMO)
                     return &bind_memos[(mixed >> 56) * 2];
                 };
                 if (RetainedSlots* const slots = Ctx().active_slots) {
@@ -402,6 +938,14 @@ void NativeRenderer::BindBuffers(const Shader::Info& stage, const AmdGpu::Regs& 
                                           ? Native::MemoBufFrameTry
                                           : Native::MemoBufSmall);
                 }
+                // FEAT-SGT-079 (free14): the safety net: an answer naming a buffer in the dead set
+                // is forgotten; the whole path answers (counted: must be 0).
+                if (memo_hit && Native::DeadHandles::IsDead(u64(VkBuffer(memo_found->info.buffer)),
+                                                            Native::DeadHandles::DeadBuffer)) [[unlikely]] {
+                    dead_refused[RefuseBindMemo].fetch_add(1, std::memory_order_relaxed);
+                    memo_found->cut = ~memo_cut; // (whatever the epochs and stamps say)
+                    memo_hit = false;
+                }
                 if (memo_hit) {
                     Native::MemoCount(vouched ? Native::MemoBufStampYes : Native::MemoBufSame);
                     if (vouched && Native::g_range_verify.load(std::memory_order_relaxed)) {
@@ -430,8 +974,92 @@ void NativeRenderer::BindBuffers(const Shader::Info& stage, const AmdGpu::Regs& 
                     }
                     memo_bound = true;
                 }
+                if (memo_found) lookup_time.Set(memo_bound ? Native::LockTime::BufMemoHit : Native::LockTime::BufStale);
+                if (Native::LockTime::Timed()) { // FEAT-SGT-079 (LOCKTIME): what moved, and why entries go stale
+                    namespace L = Native::LockTime;
+                    static thread_local std::array<u64, 4> moved_seen{};
+                    const std::array<u64, 4> now{u64(buffer_generation) + UnmarkedReleases(), // free47
+                                                 unmap_generation.load(std::memory_order_relaxed),
+                                                 VideoCore::DirectMemory::ImportedViewEpoch(), memo_cut};
+                    for (u32 k = 0; k < 4; ++k) {
+                        if (now[k] != moved_seen[k]) L::NoteLookup(L::Lookup(L::MovedBufferGeneration + k));
+                    }
+                    moved_seen = now;
+                    if (memo_found && !memo_bound && memo_found->epoch == memo_epoch &&
+                        memo_found->cut == memo_cut) {
+                        L::NoteLookup(L::ViewStaleSmall); // stored at or under the copy limit
+                    }
+                }
+                if (route_on && !memo_bound) { // FEAT-SGT-079 (BUFMEMO)
+                    if (!route_memos) {
+                        route_memos = std::make_unique<BufferRouteMemo[]>(RouteSets * 2);
+                        route_cut = memo_cut;
+                    }
+                    if (route_cut != memo_cut) { // the per-frame memory's end moved: all go
+                        std::fill_n(route_memos.get(), RouteSets * 2, BufferRouteMemo{});
+                        route_cut = memo_cut;
+                    }
+                    route_set = &route_memos[((memo_mixed >> 53) & (RouteSets - 1)) * 2];
+                    for (u32 way = 0; way < 2; ++way) {
+                        if ((route_set[way].flags & RouteValid) && route_set[way].base == base &&
+                            route_set[way].key == memo_key) {
+                            route_found = &route_set[way];
+                        }
+                    }
+                    if (route_found) {
+                        const BufferRouteMemo e = *route_found;
+                        const u64 below = SnapshotBelow();
+                        if (e.epoch != memo_epoch) {
+                            lookup_time.Set(Native::LockTime::BufStale);
+                            Native::LockTime::NoteLookup(Native::LockTime::RouteStaleEpoch);
+                        } else if (((e.flags & RouteMenus) != 0) != (below != 0) ||
+                                   ((e.flags & RouteCopy) != 0) !=
+                                       (e.size > below && e.size <= SmallBufferCopyBytes() &&
+                                        !GpuWroteLately(frame, base, e.size))) {
+                            lookup_time.Set(Native::LockTime::BufStale);
+                            Native::LockTime::NoteLookup(Native::LockTime::RouteStaleCopy);
+                        } else if (BufferRouteCheckDue()) {
+                            lookup_time.Set(Native::LockTime::RouteChecked);
+                            route_checking = true;
+                            route_check = e;
+                        } else {
+                            g_bind_hash = stage.pgm_hash; // DIAG-SGT-003
+                            if (vsharp.GetStride() == 144) {
+                                b.diag_records = base; // DIAG-214 (diagnosis)
+                            }
+                            if (e.flags & RouteNote) {
+                                if (HitRunOpen()) HitShared(2); // FEAT-SGT-079 (HITS): the learning's books
+                                Shader::DirectLearning::NoteWouldReadInPlace(stage.pgm_hash, buffer_index);
+                            }
+                            std::optional<std::pair<vk::Buffer, u64>> found;
+                            {
+                                Native::LockTime::LookupClock guest_time{Native::LockTime::BufGuestCall};
+                                found = GuestBuffer(base, e.size, false, (e.flags & RouteMirror) != 0,
+                                                    (e.flags & RouteCopy) != 0);
+                            }
+                            if (found) {
+                                const u64 aligned = Common::AlignDown(found->second, alignment);
+                                const u64 adjust = found->second - aligned;
+                                b.push.AddOffset(binding.buffer, static_cast<u32>(adjust));
+                                info = {found->first, aligned, e.size + adjust};
+                                Native::LockTime::NoteLookup(Native::LockTime::BufGuest);
+                                if (InPlaceSampled()) {
+                                    in_place.Note(BoundKind(3), base, e.size); // NAT-142
+                                }
+                            } else if (RegionOver(base, e.size)) {
+                                b.failed = true; // as the whole path below
+                            }
+                            lookup_time.Set(Native::LockTime::BufRouteHit);
+                            memo_bound = true;
+                        }
+                    }
+                }
+            }
+            if (memo_bound && memo_mixed != 0 && Native::LockTime::Timed()) {
+                Native::LockTime::NoteSeen(memo_mixed | 1, frame, false); // FEAT-SGT-079 (LOCKTIME)
             }
             if (!memo_bound) {
+            HitApply(); // FEAT-SGT-079 (HITS): the whole path is not a hit
 #if !defined(NDEBUG)
             // DIAG-204 (SHADGT_PROBE_SHADER=<hash>): that program's buffers and their first bytes.
             static const u64 probe_hash = [] {
@@ -634,7 +1262,17 @@ void NativeRenderer::BindBuffers(const Shader::Info& stage, const AmdGpu::Regs& 
                     !(descriptor_postprocess && !desc.is_written) && size < (u64{1} << 32) &&
                     (desc.is_written || size > snapshot_below)) {
                     Shader::DirectLearning::NoteWouldReadInPlace(stage.pgm_hash, buffer_index);
+                    route_note = true; // FEAT-SGT-079 (BUFMEMO): a route hit tells it too
                 }
+                // FEAT-SGT-079 (BUFMEMO): what GuestBuffer is asked, for the route memo.
+                const auto guest_buffer = [&] {
+                    route_called = true;
+                    route_size = size;
+                    route_mirror = mirror_bound;
+                    route_copy = copy_small;
+                    Native::LockTime::LookupClock guest_time{Native::LockTime::BufGuestCall}; // (LOCKTIME)
+                    return GuestBuffer(base, size, desc.is_written, mirror_bound, copy_small);
+                };
                 if (!freeze_fill_args && !mirror_bound && !in_view && direct &&
                     !(descriptor_postprocess && !desc.is_written) &&
                     desc.IsDirectEligible() && size < (u64{1} << 32) &&
@@ -642,6 +1280,8 @@ void NativeRenderer::BindBuffers(const Shader::Info& stage, const AmdGpu::Regs& 
                     !RegionOver(base, size) && direct->EnsureImported(base, size)) {
                     // D3: read in place through the page table; nothing bound.
                     direct_entries[buffer_index] = {u32(base), u32(base >> 32), u32(size), 1u};
+                    Native::LockTime::NoteLookup(Native::LockTime::BufDirect); // FEAT-SGT-079 (LOCKTIME)
+                    bound_how = 1;
                     if (desc.is_written) {
                         NoteGpuWrite(frame, base, size); // PERF-SGT-247
                         DropGathers(base, size);         // FIX-SGT-282
@@ -735,9 +1375,7 @@ void NativeRenderer::BindBuffers(const Shader::Info& stage, const AmdGpu::Regs& 
                     log_buffer("in place through the page table (D3)");
                 } else if (const auto found = freeze_fill_args
                                                   ? SnapshotRange(base, 12)
-                                                  : (in_view ? in_view : GuestBuffer(
-                                                        base, size, desc.is_written, mirror_bound,
-                                                        copy_small))) {
+                                                  : (in_view ? in_view : guest_buffer())) {
                     log_buffer(Ctx().last_bound == Bound::Region   ? "region"
                                : Ctx().last_bound == Bound::Mirror ? "mirror"
                                                              : "in place");
@@ -766,6 +1404,9 @@ void NativeRenderer::BindBuffers(const Shader::Info& stage, const AmdGpu::Regs& 
                     b.push.AddOffset(binding.buffer, static_cast<u32>(adjust));
                     const u64 bound_size = freeze_fill_args ? 12 : size;
                     memo_in_view = in_view.has_value();
+                    Native::LockTime::NoteLookup(memo_in_view ? Native::LockTime::BufView : Native::LockTime::BufGuest); // FEAT-SGT-079 (LOCKTIME)
+                    bound_how = memo_in_view ? 2 : 3;
+                    route_bound = route_called && !memo_in_view && !freeze_fill_args; // FEAT-SGT-079 (BUFMEMO)
                     memo_adjust = static_cast<u32>(adjust);
                     info = {found->first, aligned, bound_size + adjust};
                     b.writes_buffers |= desc.is_written;
@@ -833,8 +1474,13 @@ void NativeRenderer::BindBuffers(const Shader::Info& stage, const AmdGpu::Regs& 
                         const u32 f1 = memo_set[1].frame_try & 0x7fffffffu;
                         into = &memo_set[memo_set[0].base == 0 ? 0 : memo_set[1].base == 0 ? 1
                                          : f0 != f1 ? (f0 < f1 ? 0 : 1) : (base >> 6) & 1];
+                        if (into->base != 0 && into->epoch == memo_epoch && into->cut == memo_cut) {
+                            Native::LockTime::NoteLookup(Native::LockTime::ViewEvictLive); // FEAT-SGT-079 (LOCKTIME)
+                        }
                     }
-                    *into = {base, memo_key, memo_epoch, memo_cut, info, memo_adjust,
+                    // (FEAT-SGT-079: see RangeEpoch)
+                    const u64 kept_epoch = by_range && !RangeSettled() ? 0 : memo_epoch;
+                    *into = {base, memo_key, kept_epoch, memo_cut, info, memo_adjust,
                              memo_frame | (memo_mirror_try ? 0x80000000u : 0u)};
                     if (memo_one_way && shared_buffer_set) {
                         // FEAT-SGT-083 (M3): the other draws' answer too (a way as below).
@@ -849,6 +1495,74 @@ void NativeRenderer::BindBuffers(const Shader::Info& stage, const AmdGpu::Regs& 
                     }
                 } else if (memo_found) {
                     *memo_found = {}; // bound another way now
+                }
+                // FEAT-SGT-079 (BUFMEMO): the route remembered (a hit run the whole way compared
+                // first). Not when the whole path asked for a mirror itself (it does that once a frame
+                // at most, through its candidates) or bound otherwise than through GuestBuffer.
+                const bool route_keep = route_bound && !memo_mirror_try && route_size < (u64{1} << 32);
+                if (route_checking) {
+                    const u32 want = (route_mirror ? RouteMirror : 0u) | (route_copy ? RouteCopy : 0u) |
+                                     (route_note ? RouteNote : 0u);
+                    const u32 had = route_check.flags & (RouteMirror | RouteCopy | RouteNote);
+                    const bool same = route_keep && route_size == route_check.size && want == had;
+                    BufferRouteChecked(same);
+                    if (!same) {
+                        static std::atomic<u32> logged{};
+                        if (Sample(logged)) {
+                            LOG_ERROR(Render_Vulkan,
+                                      "FEAT-SGT-079 (BUFMEMO) check: shader {:#x} buffer {:#x}+{:#x} key "
+                                      "{:#x}: the whole path {} size {:#x} flags {:#x} (mirror asked {}, "
+                                      "bound how {}), remembered size {:#x} flags {:#x} (frame {})",
+                                      stage.pgm_hash, base, sharp_size, memo_key & 0xff,
+                                      route_called ? "asked GuestBuffer" : "did not ask GuestBuffer",
+                                      route_size, want, memo_mirror_try, bound_how, route_check.size,
+                                      had, frame);
+                        }
+                    }
+                }
+                if (route_set && route_keep) {
+                    const u64 below = SnapshotBelow();
+                    BufferRouteMemo* into = route_found;
+                    if (!into) {
+                        // An empty or out-of-date way, else the one stored before the other.
+                        const auto free = [&](const BufferRouteMemo& m) {
+                            return !(m.flags & RouteValid) || m.epoch != memo_epoch;
+                        };
+                        into = &route_set[free(route_set[0]) ? 0 : free(route_set[1]) ? 1
+                                          : (route_set[0].flags & RouteNewer) ? 1 : 0];
+                        if (!free(*into)) {
+                            Native::LockTime::NoteLookup(Native::LockTime::RouteEvictLive); // (LOCKTIME)
+                        }
+                    }
+                    for (u32 way = 0; way < 2; ++way) route_set[way].flags &= ~u32{RouteNewer};
+                    *into = {base, memo_key, memo_epoch, static_cast<u32>(route_size),
+                             RouteValid | RouteNewer | (route_mirror ? RouteMirror : 0u) |
+                                 (route_copy ? RouteCopy : 0u) | (route_note ? RouteNote : 0u) |
+                                 (below != 0 ? RouteMenus : 0u)};
+                    Native::LockTime::NoteLookup(Native::LockTime::RouteStored); // (LOCKTIME)
+                } else if (route_set) {
+                    if (route_bound) {
+                        Native::LockTime::NoteLookup(Native::LockTime::RouteNoStore); // (LOCKTIME)
+                    }
+                    if (route_found) *route_found = {}; // bound another way now
+                }
+                // FEAT-SGT-079 (LOCKTIME): the lookups that found no entry, by how they were bound
+                // and whether the same one was looked up before; every eligible one is noted (hits
+                // above).
+                if (Native::LockTime::Timed()) {
+                    namespace L = Native::LockTime;
+                    const bool no_entry = !memo_found && !route_found;
+                    const L::Lookup seen = L::NoteSeen(memo_mixed | 1, frame, no_entry);
+                    if (no_entry) {
+                        L::NoteLookup(seen);
+                        L::NoteLookup(bound_how == 1   ? L::NoEntryDirect
+                                      : bound_how == 2 ? L::NoEntryView
+                                      : bound_how != 3 ? L::NoEntryNone
+                                      : route_copy     ? L::NoEntryCopy
+                                      : route_mirror   ? L::NoEntryMirror
+                                                       : L::NoEntryGuest);
+                        if (ListedInPlace(base, 1)) L::NoteLookup(L::NoEntryPerFrame);
+                    }
                 }
             }
             } // PERF-SGT-457
@@ -873,6 +1587,10 @@ void NativeRenderer::BindBuffers(const Shader::Info& stage, const AmdGpu::Regs& 
             if (b.direct_tables) TableBuffer(b, table_set, row, info); // FEAT-SGT-085
             if (!b.TablesOnly()) b.bindless_rows.push_back(row);
         }
+        if (!info.buffer && !desc.IsSpecial() && BookKept()) [[unlikely]] { // FEAT-SGT-079 (free18): written or read only
+            NoteNullStorage(false, desc.is_written ? 1u : 0u, stage.pgm_hash, u32(stage.sw_stage), binding.unified,
+                            bind_base, bind_size);
+        }
         b.buffers.push_back(info);
         if (b.TablesOnly()) {
             ++binding.unified;
@@ -891,6 +1609,41 @@ size_t NativeRenderer::TextureMemoSlot(const std::array<u64, 4>& raw_sharp, u32 
     return hash & (Ctx().texture_memos.size() - 1);
 }
 
+bool NativeRenderer::QuietCheckOn() {
+    // FEAT-SGT-079 (free18): on at a configured FREE of 2 or 3; SHADGT_RECORDER_B_QUIET_CHECK=0 off.
+    static const bool on = [] {
+        const char* env = std::getenv("SHADGT_RECORDER_B_QUIET_CHECK");
+        return BookKept() && !(env && env[0] == '0');
+    }();
+    return on;
+}
+
+void NativeRenderer::QuietCheck(Native::ImageEntry& entry, const VideoCore::ImageInfo& info, u64 program) {
+    // Under `mutex` (a draw in its stretch without it takes it here: counted as rare work).
+    Native::LockTime::FreeTake(Native::LockTime::FreeRareWork);
+    quiet_checks[0].fetch_add(1, std::memory_order_relaxed);
+    const bool due = entry.from_cpu && registry->UploadDue(entry);
+    if (due) quiet_checks[3].fetch_add(1, std::memory_order_relaxed);
+    Native::ImageEntry* found = registry->Find(info, false, frame, false);
+    const bool other = found && found != &entry;
+    if (other) quiet_checks[1].fetch_add(1, std::memory_order_relaxed);
+    const bool drawn = other && entry.from_cpu && !found->from_cpu;
+    if (drawn) quiet_checks[2].fetch_add(1, std::memory_order_relaxed);
+    if (!other && !due) return;
+    static std::atomic<u32> logged{0};
+    if (logged.fetch_add(1, std::memory_order_relaxed) >= 8) return;
+    LOG_ERROR(Render_Vulkan,
+              "FEAT-SGT-079 free18 quiet hit checked: program {:#018x} picture {:#x} {}x{} ({}, made by job {}, frame "
+              "{}){}{}; this job {} owner {}",
+              program, entry.info.guest_address, entry.info.size.width, entry.info.size.height,
+              entry.from_cpu ? "a texture of memory" : "a drawn target", entry.made_job, entry.made_frame,
+              due ? ", an upload due that the hit left out" : "",
+              other ? fmt::format(", a fresh lookup finds another picture: {} {}x{} made by job {}",
+                                  found->from_cpu ? "a texture of memory" : "a drawn target", found->info.size.width,
+                                  found->info.size.height, found->made_job)
+                    : std::string{},
+              ClearedMetaJob(), ThreadOwner());
+}
 /// PERF-SGT-456: see BindTextures.
 static bool QuietTextureBinds() {
     static const bool on = [] {
@@ -946,6 +1699,7 @@ void NativeRenderer::BindTextures(const Shader::Info& stage, const AmdGpu::Regs&
                                   PictureNote* note) {
     RetainedSlots* const retained_slots = Ctx().active_slots; // FEAT-SGT-083 (M3)
     if (!retained_slots && NextMemoEnabled() && stage.images.size() > 1 && !r.FrameDumpCollecting()) {
+    HitRun hit_run{*this}; // FEAT-SGT-079 (HITS): the quiet hits' stamps, applied at its end
         // PERF-GT7-014 (C): the stage's texture memo slots are fetched into the cache first;
         // each slot's first touch was the costliest line of BindTextures (a 1.4 MB table).
         for (const auto& image_desc : stage.images) {
@@ -1025,6 +1779,8 @@ void NativeRenderer::BindTextures(const Shader::Info& stage, const AmdGpu::Regs&
         ++slot;
 #endif
         auto tsharp = image_desc.GetSharp(stage);
+        Native::LockTime::LookupClock lookup_time{Native::LockTime::TexNoMemo}; // FEAT-SGT-079 (LOCKTIME)
+        HitApply(); // FEAT-SGT-079 (HITS): the wide scene's match reads the last-use stamps
         MatchExperimentalCompositionTexture(tsharp, stage, image_desc, *registry);
         {
             // DIAG-186 (diagnosis, with SHADGT_DIAG_PROGRAM_TEXTURES=<hash>): where that program's
@@ -1086,8 +1842,12 @@ void NativeRenderer::BindTextures(const Shader::Info& stage, const AmdGpu::Regs&
         const bool storage = image_desc.is_written;
         const bool compute_stage = stage.sw_stage == Shader::SwStage::Compute; // PERF-GT7-009
         if (compute_stage) {
-            ++stats.compute_texture_lookups;
-            stats.compute_texture_bindings += num_bindings;
+            if (HitRunOpen()) {
+                HitCountCompute(num_bindings); // FEAT-SGT-079 (HITS): added when applied
+            } else {
+                ++stats.compute_texture_lookups;
+                stats.compute_texture_bindings += num_bindings;
+            }
         }
         // FIX-GT7-080: which descriptor of a compute stage each picture is bound to (SameTexelKey).
         const auto note_entry = [&](const Native::ImageEntry* entry) {
@@ -1181,6 +1941,7 @@ void NativeRenderer::BindTextures(const Shader::Info& stage, const AmdGpu::Regs&
             }
         };
         const auto bind_null = [&](u32 reason) {
+            HitApply(); // FEAT-SGT-079 (HITS): a stand-in may be made
             if(SceneTrace::Id())r.FrameDumpEvent(fmt::format("scene-null-image id={} stage={} program={:#x} binding={} reason={} address={:#x}",SceneTrace::Id(),u32(stage.sw_stage),stage.pgm_hash,binding.unified,reason,tsharp.Address()));
             const vk::ImageView stand_in =
                 image_desc.is_depth && !storage && num_bindings == 1 && !cube_sampling
@@ -1193,6 +1954,10 @@ void NativeRenderer::BindTextures(const Shader::Info& stage, const AmdGpu::Regs&
             NATIVE_DIAGNOSTIC(++stats.null_reasons[reason]);
             // FEAT-SGT-087: an empty T# stays one; the other reasons may pass by themselves.
             if (note && reason != 0) note->unfit = Native::MemoSetUnfitNull;
+            if (storage && BookKept()) { // FEAT-SGT-079 (free18): a storage image bound to nothing (written)
+                NoteNullStorage(true, reason, stage.pgm_hash, u32(stage.sw_stage), binding.unified, tsharp.Address(),
+                                u64(tsharp.width + 1) << 32 | u64(tsharp.height + 1));
+            }
             slot_text([&] { return fmt::format("NULL (reason {})", reason); }); // DIAG-213
             add_write();
         };
@@ -1211,6 +1976,7 @@ void NativeRenderer::BindTextures(const Shader::Info& stage, const AmdGpu::Regs&
         // before the memo is hashed; the memo never holds one.
         if (ReuseOn() && EmptyTexture(tsharp)) {
             NATIVE_DIAGNOSTIC(++stats.texture_lookups);
+            lookup_time.Set(Native::LockTime::TexNull);
             bind_null(0);
             continue;
         }
@@ -1251,6 +2017,7 @@ void NativeRenderer::BindTextures(const Shader::Info& stage, const AmdGpu::Regs&
             } else {
                 memo = &Ctx().texture_memos[TextureMemoSlot(raw_sharp, memo_flags)];
             }
+            lookup_time.Set(Native::LockTime::TexMiss);
             // Revalidate the complete lookup/returned-image range before ever
             // dereferencing the old entry. Unmaps always invalidate it.
             if (memo->entry && memo->flags == memo_flags && memo->sharp == raw_sharp &&
@@ -1300,6 +2067,7 @@ void NativeRenderer::BindTextures(const Shader::Info& stage, const AmdGpu::Regs&
                 memo->Generation() == registry->Generation() + unmap_generation) {
                 Native::MemoCount(Native::MemoTexHit); // FEAT-SGT-084
                 Native::ImageEntry* entry = memo->entry;
+                if (g_v1_generations.load(std::memory_order_relaxed) && Native::LockTime::Timed()) [[unlikely]] V2ClassifyHit(*entry); // FEAT-SGT-079 (views2; free30: counted only when timed)
                 // PERF-SGT-456 (SHADGT_QUIET_TEXTURE_BIND=0: off): a sampled picture with nothing
                 // pending. Each call of SettlePicture returns at its first test for it
                 // (ApplyRewrite: no upload due, no rewrite, no stencil clear; SyncDepthTwin: a CPU
@@ -1308,15 +2076,50 @@ void NativeRenderer::BindTextures(const Shader::Info& stage, const AmdGpu::Regs&
                 // sources clean), so none is called: 99% of 46,000 binds a frame in GT7's cockpit
                 // view. A large layered texture's change check is still made, once (SettlePicture
                 // makes it twice; the second finds the frame already checked).
+                if (!storage) NoteSourcesRead(*entry); // FEAT-SGT-079 (free33): before the flag is read below
+                // PERF-SGT-062 (commit): work queued ahead in this bind may still set one of the flags
+                // when it is committed.
                 const bool quiet = QuietTextureBinds() && !storage && read_clean_sources &&
                                    !Common::DiagnosticsBuilt && !Native::OrderedTiming::Enabled() &&
-                                   QuietPicture(*entry);
+                                   !Ctx().commit.Pending() && QuietPicture(*entry);
+                // FEAT-SGT-079 (free30): the sources flag clear for a later job's copy is not clear for this job: it
+                // looks again as of its job (RefreshSources), not quiet.
+                // The flag was read clear above; the fence makes a later job's take of it seen with its job. Such
+                // a bind stays quiet and only its sources are looked at (below), so it adds no other work.
+                bool sources_asof = false;
+                if (quiet) {
+                    std::atomic_thread_fence(std::memory_order_acquire);
+                    if (const u64 cleared = entry->sources_clear_job.load(std::memory_order_relaxed); cleared != 0) {
+                        if (const u64 asof = SourcesAsOfJob(); asof != 0 && cleared > asof) {
+                            sources_asof = true;
+                            Native::LockTime::Count(Native::LockTime::g_free_phase.src_not_quiet);
+                        }
+                    }
+                }
                 if (note) {
-                    note->quiet &= quiet;
+                    note->quiet &= quiet && !sources_asof;
                     note->bound |= u64{1} << (&image_desc - stage.images.data());
                     note_memo(*memo);
                 }
-                entry->last_use.store(frame, std::memory_order_relaxed);
+                lookup_time.Set(quiet ? Native::LockTime::TexQuiet : Native::LockTime::TexHitBusy);
+                // FEAT-SGT-079 (free18, SHADGT_RECORDER_B_QUIET_CHECK): 1 in 4096 quiet hits (per thread) checked against a
+                // fresh lookup under `mutex` (no level-1 window to compare against).
+                if (quiet && QuietCheckOn()) [[unlikely]] {
+                    static thread_local u32 quiet_seen = 0;
+                    if ((++quiet_seen & 4095) == 0) { // rare: the check holds `mutex` to the draw's end
+                        HitApply();
+                        QuietCheck(*entry, VideoCore::TextureCache::ImageDesc{tsharp, image_desc}.info, stage.pgm_hash);
+                    }
+                }                // FEAT-SGT-079 (HITS): a quiet hit records its stamps; one with work applies the
+                // records first and stamps in place, as before.
+                const bool hit_record = quiet && HitRunOpen();
+                if (hit_record) {
+                    HitStampTexture(*entry, !storage && !entry->from_cpu && OneOffTrackOn());
+                } else {
+                    HitApply();
+                    Native::LockTime::NoteOrdered(Native::LockTime::OrdStamp); // FEAT-SGT-079 (ordered1)
+                    Native::StampUse(*entry, frame); // FEAT-SGT-079 (stamps1)
+                }
 #if !defined(NDEBUG)
                 if (Native::WatchedTexture(entry->info.guest_address,
                                            entry->info.guest_address + 1)) {
@@ -1325,7 +2128,7 @@ void NativeRenderer::BindTextures(const Shader::Info& stage, const AmdGpu::Regs&
                                          storage); // DIAG-GTS-509
                 }
 #endif
-                SeqBind(*entry, tsharp, storage, stage.pgm_hash); // DIAG-208 (diagnosis)
+                SeqBind(*entry, tsharp, storage, stage.pgm_hash, !hit_record); // DIAG-208 (diagnosis)
                 if (!quiet && !storage) {
                     SettlePicture(*entry);
                 } else if (storage) {
@@ -1334,14 +2137,19 @@ void NativeRenderer::BindTextures(const Shader::Info& stage, const AmdGpu::Regs&
                     if (PartSyncOn()) {
                         RefreshSources(*entry); // FIX-210: a store counts as writing all of it
                     }
+                } else if (sources_asof) {
+                    RefreshSources(*entry); // FEAT-SGT-079 (free30): as of this job (the flag a later job took)
                 }
                 for (u32 i = 0; i < num_bindings; ++i) {
                     b.images.push_back({VK_NULL_HANDLE, memo->views[i], vk::ImageLayout::eGeneral});
                 }
                 (storage ? b.stored : b.sampled).push_back(entry);
-                if (!storage && one_off_observer) one_off_observer->Sampled(entry->info.guest_address);
+                if (!storage && one_off_observer) {
+                    if (hit_record) HitShared(1); // FEAT-SGT-079 (HITS): a test observer's books
+                    one_off_observer->Sampled(entry->info.guest_address);
+                }
                 note_entry(entry);
-                slot_text([&] {
+                        slot_text([&] {
                     return fmt::format("{} {:#x} {}x{} v{} (memo)",
                                        entry->from_cpu ? "texture" : "target",
                                        entry->info.guest_address, entry->info.size.width,
@@ -1353,6 +2161,7 @@ void NativeRenderer::BindTextures(const Shader::Info& stage, const AmdGpu::Regs&
                 continue;
             }
         }
+        HitApply(); // FEAT-SGT-079 (HITS): a registry lookup reads and writes the stamps
         const auto data_fmt = tsharp.GetDataFmt();
         const auto num_fmt = tsharp.GetNumberFmt();
         if (tsharp.Address() == 0 || data_fmt == AmdGpu::DataFormat::FormatInvalid ||
@@ -1564,6 +2373,7 @@ void NativeRenderer::BindTextures(const Shader::Info& stage, const AmdGpu::Regs&
             }
             // (part of the textures' time; reported apart; OPT-001: on timed draws only)
             PhaseClock sources_clock{stats.phase_ns[4]};
+            NoteSourcesRead(*entry); // FEAT-SGT-079 (free33)
             RefreshSources(*entry); // NAT-104 (FIX-197: targets too)
         } else if (PartSyncOn()) {
             RefreshSources(*entry); // FIX-210: a store counts as writing all of it
@@ -1599,6 +2409,10 @@ void NativeRenderer::BindTextures(const Shader::Info& stage, const AmdGpu::Regs&
                     entry->write_version.load(),entry->total_uploads.load(),entry->needs_upload.load(),
                     entry->kept.load(),entry->guest_writes_tracked,entry->guest_modified.load()));
             }
+            if (storage && !view && BookKept()) [[unlikely]] { // FEAT-SGT-079 (free18): a picture, no view
+                NoteNullStorage(true, 8, stage.pgm_hash, u32(stage.sw_stage), binding.unified, entry->info.guest_address,
+                                u64(entry->info.size.width) << 32 | entry->info.size.height);
+            }
             b.images.push_back({VK_NULL_HANDLE, view, vk::ImageLayout::eGeneral});
         }
         if (memo) {
@@ -1609,7 +2423,7 @@ void NativeRenderer::BindTextures(const Shader::Info& stage, const AmdGpu::Regs&
             for (u32 i = 0; i < num_bindings; ++i) {
                 memo->views[i] = b.images[first + i].imageView;
             }
-            memo->registry_generation = registry->Generation();
+            memo->registry_generation = registry->KeptGeneration(); // FEAT-SGT-079
             memo->unmap_generation = unmap_generation.load(std::memory_order_acquire);
             memo->slot_sequence = ~0u; // FEAT-SGT-085: its slots were the old views'
             memo_slots(*memo);
@@ -1639,6 +2453,7 @@ void NativeRenderer::BindTextures(const Shader::Info& stage, const AmdGpu::Regs&
         }); // DIAG-213
         add_write(memo ? memo_slots(*memo) : nullptr);
     }
+    HitApply(); // FEAT-SGT-079 (HITS): samplers are not converted
     for (const auto& sampler : stage.samplers) {
         auto ssharp = ReadBindingSampler(sampler, stage, copy_literal_samplers);
         if (!ssharp.Valid() || (ssharp.border_color_type.Value() == AmdGpu::BorderColor::Custom &&
@@ -1711,6 +2526,7 @@ vk::ImageView NativeRenderer::DepthStandIn(bool array, bool may_create) {
     if (!may_create) {
         return {};
     }
+    Native::LockTime::FreeTake(Native::LockTime::FreeRareWork); // FEAT-SGT-079 (free7): made once, under `mutex`
     if (!depth_stand_in) {
         depth_stand_in = device->CreateImage({
             .dim = Native::Rhi::ImageDim::D2,
@@ -1727,7 +2543,10 @@ vk::ImageView NativeRenderer::DepthStandIn(bool array, bool may_create) {
         }
         Stream& s = Begin();
         EndRendering();
-        device->RecordPendingImageInit(*s.list);
+        std::vector<u64> s5_inited; // FEAT-SGT-079 (S5)
+        const bool s5 = s5_books.load(std::memory_order_relaxed) != nullptr;
+        RecordInits(s, S6DepthStandIn, s5 ? &s5_inited : nullptr); // FEAT-SGT-079 (S6)
+        if (s5) S5Inited(s, s5_inited);
         s.cmd.clearDepthStencilImage(
             vk::Image{Handle<VkImage_T>(depth_stand_in->NativeHandle())}, vk::ImageLayout::eGeneral,
             vk::ClearDepthStencilValue{1.0f, 0},
@@ -1836,6 +2655,17 @@ bool NativeRenderer::AheadAllocate(u32 size, u64& position, u8*& data) {
     return true;
 }
 
+// FEAT-SGT-079 (free2): the arena's counters (statistics): an atomic add with
+// SHADGT_RECORDER_B_CONVERT=1, else today's load-then-store, counted where it is shared.
+static void AheadCount(std::atomic<u64>& counter) {
+    if (Native::LockTime::FreeConvert()) [[unlikely]] {
+        counter.fetch_add(1, std::memory_order_relaxed);
+        return;
+    }
+    counter.store(counter.load(std::memory_order_relaxed) + 1, std::memory_order_relaxed);
+    Native::LockTime::NoteFreeRead(Native::LockTime::FreeAheadCounters);
+}
+
 bool NativeRenderer::AheadCommit(u64 position, u32 size, vk::DescriptorBufferInfo& info) {
     auto& arena = ahead_arena;
     if (!arena.buffer) return false;
@@ -1844,6 +2674,7 @@ bool NativeRenderer::AheadCommit(u64 position, u32 size, vk::DescriptorBufferInf
     const u64 offset = position & (capacity - 1);
     // The list being recorded binds them: the segments wait for the GPU to run it.
     const u64 tick = r.scheduler.CurrentTick() + 1;
+    NoteMark(0, tick);
     const u64 mark = ((position / capacity) << AheadArena::TickBits) |
                      (tick & AheadArena::TickMask);
     const u64 first = offset >> AheadArena::SegmentBits;
@@ -1857,11 +2688,11 @@ bool NativeRenderer::AheadCommit(u64 position, u32 size, vk::DescriptorBufferInf
     // Claims only grow: once the head is a capacity past the position, a later claim may
     // have the same offsets.
     if (arena.head.load(std::memory_order_seq_cst) - position >= capacity) {
-        ++arena.stale;
+        AheadCount(arena.stale); // FEAT-SGT-079 (free2)
         return false;
     }
     info = vk::DescriptorBufferInfo{arena.handle, offset, size};
-    ++arena.bound;
+    AheadCount(arena.bound); // FEAT-SGT-079 (free2)
     return true;
 }
 
@@ -1920,6 +2751,16 @@ u64 BucketRange(vk::Buffer buffer, u64 offset, u64 range) {
 }
 } // namespace
 
+// FEAT-SGT-079 (free14): a kept set's key holds the handles of the writes it was made from, which
+// are the draw's writes now: those are checked as a write would be (recorded only: nothing is
+// replayed for a set bound again).
+template <class Writes>
+void NativeRenderer::CheckKeptSet(const Writes& writes, const char* path) {
+    if (!CmdBuf::handle_check.load(std::memory_order_relaxed) || writes.empty()) return;
+    HandlePath handle_path{path};
+    CmdBuf::CheckWrites(writes.data(), static_cast<u32>(writes.size()), 0);
+}
+
 void NativeRenderer::LongSetsUpkeep() {
     Native::OrderedTiming::Scope ordered_timing{Native::OrderedTiming::LongSetsUpkeep}; // DIAG-SGT-023
     if (!LongLivedSetsOn()) return;
@@ -1929,8 +2770,11 @@ void NativeRenderer::LongSetsUpkeep() {
     if (skip_empty_long_sets_upkeep && !some && !long_sets_over_limit.load(std::memory_order_acquire)) {
         return;
     }
+    Native::LockTime::NoteFreeRead(Native::LockTime::FreeLongSetsWork); // FEAT-SGT-079 (free1)
     std::unique_lock<std::mutex> lock{long_sets_mutex, std::defer_lock};
-    if (ParallelRecordingRequested() || binder) lock.lock(); // FEAT-SGT-022: the binder's too
+    if (ParallelRecordingRequested() || AnyBinder()) lock.lock(); // FEAT-SGT-022: the binder's too
+    Native::LockTime::LeafHold leaf_hold_long{Native::LockTime::LeafLongSets}; // FEAT-SGT-079 (free26)
+    if (!lock.owns_lock()) leaf_hold_long.Leave();
     if (some) DropLongSets(dead);
     if (long_sets.entries.Size() > LongSetLimit || long_sets.unused_sets > 20000) FlushLongSets();
     if (skip_empty_long_sets_upkeep) long_sets_over_limit.store(false, std::memory_order_release);
@@ -1967,6 +2811,7 @@ void NativeRenderer::BindLate(PreparedDraw& p,
         std::array<vk::DescriptorSet, Shader::Backend::MaxDescriptorSets>& sets,
         std::array<u8, Shader::Backend::MaxDescriptorSets>& counts,
         boost::container::static_vector<u32, 128>& offsets) {
+    HandlePath handle_path{"BindLate (sequencer-side bind)"}; // FEAT-SGT-079 (free13)
     // As PushBindings does for a long-lived set, without the stream: the key without the
     // offsets, the table, and on a miss a set written at once (it is bound right after, and
     // another thread may find it in the table as soon as the lock is given up).
@@ -2007,7 +2852,9 @@ void NativeRenderer::BindLate(PreparedDraw& p,
         const vk::DescriptorSetLayout layout = pipeline.SetLayout(index);
         const u64 layout_key = u64(VkDescriptorSetLayout(layout));
         std::scoped_lock lock{long_sets_mutex};
+        Native::LockTime::LeafHold leaf_hold_2515{Native::LockTime::LeafLongSets}; // FEAT-SGT-079 (free26)
         if (const auto kept = long_sets.entries.Find(wide.low64, wide.high64)) {
+            CheckKeptSet(writes, "a kept long-lived set bound late (BindLate; no write recorded)"); // FEAT-SGT-079 (free14)
             sets[index] = kept;
             ++long_sets.late_hits;
             continue;
@@ -2076,7 +2923,7 @@ vk::DescriptorSet NativeRenderer::MakeLongSet(vk::DescriptorSetLayout layout) {
     const u64 layout_key = u64(VkDescriptorSetLayout(layout));
     if (!long_sets.retired.empty()) {
         const u64 done = r.scheduler.GetWorkSemaphore()->KnownGpuTick();
-        while (!long_sets.retired.empty() && long_sets.retired.front().tick <= done) {
+        while (!long_sets.retired.empty() && MarkFree(long_sets.retired.front().tick, done)) {
             const auto& ready = long_sets.retired.front();
             long_sets.spare[ready.layout].push_back(ready.set);
             long_sets.retired.pop_front();
@@ -2141,6 +2988,7 @@ bool NativeRenderer::StoreLongSet(u64 hash, u64 check, vk::DescriptorSetLayout l
         return false;
     }
     long_sets.entries.Insert(hash, check, u64(VkDescriptorSetLayout(layout)), set);
+    Native::LockTime::NoteOrdered(Native::LockTime::OrdSharedSet); // FEAT-SGT-079 (ordered1)
     if (skip_empty_long_sets_upkeep && long_sets.entries.Size() == LongSetLimit + 1) {
         long_sets_over_limit.store(true, std::memory_order_release);
     }
@@ -2154,7 +3002,7 @@ bool NativeRenderer::StoreLongSet(u64 hash, u64 check, vk::DescriptorSetLayout l
 }
 
 bool NativeRenderer::HoldsDroppedSampler(std::span<const u64> handles) {
-    if (samplers_dropped.load(std::memory_order_acquire) == 0) {
+    if (SamplersDropped() == 0) {
         return false; // none ever dropped (the usual case: the table far from its budget)
     }
     std::scoped_lock lock{sampler_mutex};
@@ -2172,6 +3020,7 @@ void NativeRenderer::DropLongSets(std::span<const u64> dead_handles) {
         long_sets.dead_ring[long_sets.dead_count++ % long_sets.dead_ring.size()] = handle; // PERF-GTS-398
         // The open list may have bound the set: it is written again only after the GPU ran it.
         const u64 tick = r.scheduler.CurrentTick() + 1;
+        NoteMark(1, tick);
         const bool had_sets = long_sets.users.Drop(handle, [&](u64 hash, u64 check) {
             vk::DescriptorSet set{};
             u64 layout = 0;
@@ -2185,7 +3034,7 @@ void NativeRenderer::DropLongSets(std::span<const u64> dead_handles) {
             if (layout == handle) {
                 ++long_sets.unused_sets; // its layout goes: no pipeline can use it again
             } else {
-                long_sets.retired.push_back({tick, layout, set});
+                long_sets.retired.push_back({ListMark(tick), layout, set}); // out of the table
             }
         });
         if (had_sets) long_sets.spare.erase(handle); // sets of a layout that goes
@@ -2195,6 +3044,7 @@ void NativeRenderer::DropLongSets(std::span<const u64> dead_handles) {
 void NativeRenderer::FlushLongSets() {
     // The open list may bind these sets: the pools are reset once the GPU ran it.
     const u64 tick = r.scheduler.CurrentTick() + 1;
+    NoteMark(2, tick);
     {
         std::scoped_lock chunk_lock{chunk_mutex};
         for (const auto pool : long_sets.pools) {
@@ -2236,6 +3086,7 @@ static int RecorderBinderWanted() {
 
 NativeRenderer::DrawBindings& NativeRenderer::NextBindings() {
     RecordContext& c = Ctx();
+    auto* const binder = CtxBinder(); // FEAT-SGT-079: this context's
     if (!binder) {
         return c.binding_slots[0];
     }
@@ -2250,8 +3101,8 @@ NativeRenderer::DrawBindings& NativeRenderer::NextBindings() {
 NativeRenderer::BindInputs NativeRenderer::TakeBindInputs(Stream& s, const DrawBindings& b) {
     BindInputs inputs;
     inputs.generation = registry->Generation() + unmap_generation.load(std::memory_order_acquire) +
-                        buffer_generation +
-                        samplers_dropped.load(std::memory_order_acquire); // FIX-GTS-503
+                        buffer_generation + UnmarkedReleases() + // FEAT-SGT-079 (free47)
+                        SamplersDropped(); // FIX-GTS-503
     inputs.pipeline_epoch = s.pipelines.InvalidationEpoch();
     inputs.invalidate = std::exchange(s.binding_commands_stale, false);
     inputs.push = b.push;
@@ -2278,6 +3129,8 @@ void NativeRenderer::PushBindings(const Pipeline& pipeline, vk::PipelineBindPoin
     LongSetsUpkeep();
     Stream& s = Ctx().stream;
     RecordContext& c = Ctx();
+    const u8 binder_index = ContextIndex();
+    auto& binder = binders[binder_index]; // FEAT-SGT-079: this context's
     if (!binder && RecorderBinderWanted() != 0 && s.cmd.Ring()) {
         binder = std::make_unique<Native::RecorderBinder<BindJob>>(this, &RunBindJob);
         binder_mode = RecorderBinderWanted();
@@ -2291,6 +3144,7 @@ void NativeRenderer::PushBindings(const Pipeline& pipeline, vk::PipelineBindPoin
     const bool in_slot = &b >= c.binding_slots.data() &&
                          &b < c.binding_slots.data() + c.binding_slots.size();
     // A prepared draw's bindings live in it, kept until its jobs have run (FreePrepared).
+    PreparedDraw* const binding_prepared = Ctx().binding_prepared; // FEAT-SGT-079
     const bool in_prepared = binding_prepared && &b == &binding_prepared->bindings;
     if (binder && (in_slot || in_prepared) && !parallel_binding_capture && s.cmd.Ring()) {
         const u64 from = OT::Enabled() ? OT::Ticks() : 0;
@@ -2309,12 +3163,21 @@ void NativeRenderer::PushBindings(const Pipeline& pipeline, vk::PipelineBindPoin
             c.binding_jobs[&b - c.binding_slots.data()] = seq;
         } else {
             binding_prepared->binder_job = seq;
+            binding_prepared->binder_index = binder_index;
         }
         auto* const owner = binder.get();
         s.cmd.Control([owner, seq](Scheduler& scheduler) {
             owner->WaitDone(seq);
-            scheduler.ReplayFrom(owner->Ring(), owner->Ring().Replayed(), owner->End(seq));
-            owner->Replayed(seq);
+            // FEAT-SGT-079 (free23): a placeholder reached after a later job's of this binder finds its
+            // commands replayed already (with that job's); replaying from there would move the ring's
+            // replayed mark back and run spent commands again. Skipped and counted (must be 0).
+            const u64 start = owner->Ring().Replayed(), end = owner->End(seq);
+            if (end >= start) {
+                scheduler.ReplayFrom(owner->Ring(), start, end);
+                owner->Replayed(seq);
+            } else {
+                Native::LockTime::Count(Native::LockTime::g_free_phase.binder_late);
+            }
         });
         OT::NoteBinder(OT::BinderJobs);
         if (binder_mode == 2) DrainBinder();
@@ -2387,7 +3250,7 @@ void NativeRenderer::BeginTables(std::span<const Shader::Info* const> stages, Dr
     const bool kept = b.pixel.kept;
     // Retained draws keep their own tables, made from the writes.
     if (kept) {
-    } else if (!Common::BindlessOn() || !Native::DirectTablesOn() || RetainedDrawsOn() || binder) return;
+    } else if (!Common::BindlessOn() || !Native::DirectTablesOn() || RetainedDrawsOn() || CtxBinder()) return;
 #if !defined(NDEBUG)
     static const bool frozen = std::getenv("SHADGT_A82_FREEZE_CAPTURE") != nullptr;
     if (frozen) return; // it swaps a buffer after the bind
@@ -3043,7 +3906,7 @@ void NativeRenderer::RecordPictureSet(PictureSets& sets, PictureSet* set, const 
         set->capacity = capacity;
     }
     set->key = key;
-    set->generation = note.generation;
+    set->generation = registry->Settled() ? note.generation : 0; // FEAT-SGT-079: see KeptGeneration
     set->unmap_generation = note.unmap_generation;
     set->sampler_state = note.sampler_state;
     set->slot_sequence = u32(b.slot_sequence);
@@ -3864,9 +4727,77 @@ bool NativeRenderer::StoreKeptTables(PreparedDraw& kept, DrawBindings& b,
     return true;
 }
 
+namespace {
+// FEAT-SGT-079 (ordered1, SHADGT_RECORDER_B_LOCKTIME=1; counting only): each set's resolved slots
+// (buffer, offset, range / sampler, view, layout, from the set's descriptor key) against the same
+// set of the previous push on this thread (a recorder, or the binder thread that pushes for it),
+// graphics and compute apart.
+struct RepeatPush {
+    bool on = false, timed = false, all_same = true;
+    u32 sets = 0;
+    u64 ticks = 0;
+    ~RepeatPush() {
+        if (!on) return;
+        namespace L = Native::LockTime;
+        if (sets != 0) {
+            L::NoteRepeat(L::RepPushAll, 1);
+            if (all_same) L::NoteRepeat(L::RepPushSame, 1);
+        }
+        if (timed) {
+            L::NoteRepeat(L::RepTimed, 1);
+            L::NoteRepeat(L::RepTicks, ticks);
+        }
+    }
+};
+thread_local std::array<std::array<std::vector<u64>, Shader::Backend::MaxDescriptorSets>, 2> t_repeat_last;
+template <typename Key, typename Writes>
+void RepeatSet(RepeatPush& rp, bool compute, u32 index, const Key& key, const Writes& writes) {
+    namespace L = Native::LockTime;
+    const u64 from = rp.timed ? L::Ticks() : 0;
+    if (index >= t_repeat_last[0].size()) return;
+    auto& last = t_repeat_last[compute][index];
+    ++rp.sets;
+    if (!key.cacheable) {
+        L::NoteRepeat(L::RepSetNoKey, 1);
+        rp.all_same = false;
+        last.clear();
+    } else {
+        const auto& w = key.words;
+        // Word 0 is the set layout: a set of another layout compares as all different.
+        const bool comparable = last.size() == w.size() && !w.empty() && last[0] == w[0];
+        u64 buf_same = 0, buf_all = 0, img_same = 0, img_all = 0;
+        size_t next = 1;
+        for (const auto& write : writes) {
+            next += 4;
+            for (u32 n = 0; n < write.descriptorCount && next + 2 < w.size(); ++n, next += 3) {
+                const bool same = comparable && w[next] == last[next] && w[next + 1] == last[next + 1] &&
+                                  w[next + 2] == last[next + 2];
+                if (write.pBufferInfo) {
+                    ++buf_all;
+                    buf_same += same;
+                } else {
+                    ++img_all;
+                    img_same += same;
+                }
+            }
+        }
+        const bool set_same = comparable && std::equal(w.begin(), w.end(), last.begin());
+        L::NoteRepeat(L::RepBufSame, buf_same);
+        L::NoteRepeat(L::RepBufAll, buf_all);
+        L::NoteRepeat(L::RepImgSame, img_same);
+        L::NoteRepeat(L::RepImgAll, img_all);
+        L::NoteRepeat(L::RepSetAll, 1);
+        if (set_same) L::NoteRepeat(L::RepSetSame, 1);
+        else rp.all_same = false;
+        last.assign(w.begin(), w.end());
+    }
+    if (from != 0) rp.ticks += L::Ticks() - from;
+}
+} // namespace
 void NativeRenderer::PushBindingsWith(const Pipeline& pipeline, vk::PipelineBindPoint bind_point,
                                       DrawBindings& b, Stream& s, const CmdBuf& cmdbuf,
                                       const BindInputs& inputs) {
+    HandlePath handle_path{"PushBindingsWith (pushed or long-lived set)"}; // FEAT-SGT-079 (free13)
     // PERF-GTS-375 (SHADGT_LONG_LIVED_SETS=1, with SHADGT_DYNAMIC_BUFFER_OFFSETS=1): sets with
     // dynamic offsets are kept across lists. A list has about 40 draws, so its own cache reused
     // 18% of them; 93% match a set of the last 10 s (DIAG-GTS-373).
@@ -3874,7 +4805,7 @@ void NativeRenderer::PushBindingsWith(const Pipeline& pipeline, vk::PipelineBind
     // PERF-GTS-398: with parallel recording the table is the pass workers' too.
     static const bool long_sets_shared = ParallelRecordingRequested();
     // FEAT-SGT-022: and the binder's (locked as it is shared, without changing what is kept).
-    const bool long_sets_locked = long_sets_shared || binder != nullptr;
+    const bool long_sets_locked = long_sets_shared || AnyBinder();
     auto* pending_owner = inputs.on_binder ? nullptr : FindParallelRuntime(this);
     if(!parallel_binding_capture && pending_owner)
         pending_owner->descriptor_updates.Flush(r.instance.GetDevice(),PendingDescriptorUpdates::Serial);
@@ -3960,6 +4891,11 @@ void NativeRenderer::PushBindingsWith(const Pipeline& pipeline, vk::PipelineBind
     const unsigned alloc_kind = pipeline.IsCompute() ? 1 : 0;
     u32 alloc_misses = 0;
     if (alloc_diag && descriptor_alloc_owner != this) { descriptor_alloc_metrics = {}; std::fill_n(descriptor_bind_sets, 2, 0); std::fill_n(descriptor_bind_runs, 2, 0); std::fill_n(descriptor_bind_multi, 2, 0); descriptor_alloc_owner = this; }
+    RepeatPush repeat_push; // FEAT-SGT-079 (ordered1)
+    if (Native::LockTime::Timed()) { // FEAT-SGT-079 (views1): on the binder thread too (in no job there)
+        repeat_push.on = true;
+        repeat_push.timed = (++Native::LockTime::t_state.repeat_seq & 63) == 0;
+    }
     try { for (u32 index = 0; index < by_set.size(); ++index) {
         auto& writes = by_set[index];
         if (writes.empty()) {
@@ -3980,6 +4916,7 @@ void NativeRenderer::PushBindingsWith(const Pipeline& pipeline, vk::PipelineBind
         const auto& key = prepared_key.words;
         const bool cacheable = prepared_key.cacheable;
         std::span<const u64> descriptor_key{key.data(), key.size()};
+        if (repeat_push.on) RepeatSet(repeat_push, bind_point == vk::PipelineBindPoint::eCompute, index, prepared_key, writes); // FEAT-SGT-079 (ordered1)
         const u32 dynamic_buffers = pipeline.DynamicBuffers(index);
         u64 key_check = 0; // PERF-GTS-376: the other half of a dynamic set's 128-bit hash
         if (dynamic_buffers != 0) {
@@ -4150,6 +5087,7 @@ void NativeRenderer::PushBindingsWith(const Pipeline& pipeline, vk::PipelineBind
                     stats.miss_diag_words += best;
                     {
                         std::scoped_lock names_lock{views_mutex};
+                        Native::LockTime::LeafHold leaf_hold_3208{Native::LockTime::LeafViews}; // FEAT-SGT-079 (free26)
                         for (size_t w = 0; w < kinds.size(); ++w) {
                             if (kinds[w] != 5 || (*nearest)[w] == descriptor_key[w]) continue;
                             const auto name = stats.miss_diag_view_names.find(descriptor_key[w]);
@@ -4188,9 +5126,13 @@ void NativeRenderer::PushBindingsWith(const Pipeline& pipeline, vk::PipelineBind
         bool long_lived = long_sets_on && dynamic_buffers != 0 && cacheable;
         // PERF-GTS-398: held from the lookup until the new set is in the table.
         std::unique_lock<std::mutex> long_lock{long_sets_mutex, std::defer_lock};
+        Native::LockTime::LeafHold leaf_hold_long{Native::LockTime::LeafLongSets}; // FEAT-SGT-079 (free26)
+        leaf_hold_long.Leave(); // entered where it locks
         if (long_lived) {
-            if (long_sets_locked) long_lock.lock();
+            if (long_sets_locked) long_lock.lock(), leaf_hold_long.Enter();
+            else Native::LockTime::NoteFreeRead(Native::LockTime::FreeLongSetsUnlocked); // FEAT-SGT-079 (free1)
             if (const auto kept = long_sets.entries.Find(key_hash, key_check)) {
+                CheckKeptSet(writes, "a kept long-lived set bound (found by its key; no write recorded)"); // FEAT-SGT-079 (free14)
                 sets[index] = kept;
                 ++long_sets.hits;
                 NATIVE_DIAGNOSTIC(++stats.descriptor_reuses);
@@ -4199,6 +5141,7 @@ void NativeRenderer::PushBindingsWith(const Pipeline& pipeline, vk::PipelineBind
         }
         if (cacheable && !long_lived) {
             if (const auto reused = s.descriptor_sets.Find(key_hash, descriptor_key)) {
+                CheckKeptSet(writes, "a list's cached set bound again (found by its key; no write recorded)"); // FEAT-SGT-079 (free14)
                 sets[index] = reused;
                 NATIVE_DIAGNOSTIC(++stats.descriptor_reuses);
                 if (alloc_diag) ++descriptor_alloc_metrics.cache_hits[alloc_kind];
@@ -4346,7 +5289,8 @@ void NativeRenderer::PushBindingsWith(const Pipeline& pipeline, vk::PipelineBind
             }
             if (!StoreLongSet(key_hash, key_check, layout, set, handles)) {
                 // FIX-GTS-503: written again once the GPU ran this list.
-                long_sets.retired.push_back({r.scheduler.CurrentTick() + 1, layout_key, set});
+                long_sets.retired.push_back({ListMark(r.scheduler.CurrentTick() + 1), layout_key, set});
+                NoteMark(3, r.scheduler.CurrentTick() + 1);
             }
         } else if (cacheable) s.descriptor_sets.Store(key_hash, descriptor_key, set);
         sets[index] = set;
