@@ -1059,6 +1059,7 @@ void NativeRenderer::BindBuffers(const Shader::Info& stage, const AmdGpu::Regs& 
                 Native::LockTime::NoteSeen(memo_mixed | 1, frame, false); // FEAT-SGT-079 (LOCKTIME)
             }
             if (!memo_bound) {
+            const bool maps_ready = !by_range || MapsReady(); // FEAT-SGT-079: before anything is looked up
             HitApply(); // FEAT-SGT-079 (HITS): the whole path is not a hit
 #if !defined(NDEBUG)
             // DIAG-204 (SHADGT_PROBE_SHADER=<hash>): that program's buffers and their first bytes.
@@ -1479,7 +1480,7 @@ void NativeRenderer::BindBuffers(const Shader::Info& stage, const AmdGpu::Regs& 
                         }
                     }
                     // (FEAT-SGT-079: see RangeEpoch)
-                    const u64 kept_epoch = by_range && !RangeSettled() ? 0 : memo_epoch;
+                    const u64 kept_epoch = by_range && !(maps_ready && RangeSettled()) ? 0 : memo_epoch;
                     *into = {base, memo_key, kept_epoch, memo_cut, info, memo_adjust,
                              memo_frame | (memo_mirror_try ? 0x80000000u : 0u)};
                     if (memo_one_way && shared_buffer_set) {
@@ -1666,6 +1667,17 @@ bool NativeRenderer::QuietPicture(Native::ImageEntry& entry, bool ask_layers) {
     return !(entry.image && entry.possible_depth_twin.load(std::memory_order_acquire));
 }
 
+bool NativeRenderer::SourcesTakenLater(const Native::ImageEntry& entry) const {
+    if (!Native::LockTime::Free30On()) return false; // (the job lies outside the line a bind reads)
+    std::atomic_thread_fence(std::memory_order_acquire);
+    const u64 cleared = entry.sources_clear_job.load(std::memory_order_relaxed);
+    if (cleared == 0) return false;
+    const u64 asof = SourcesAsOfJob();
+    if (asof == 0 || cleared <= asof) return false;
+    Native::LockTime::Count(Native::LockTime::g_free_phase.src_not_quiet);
+    return true;
+}
+
 void NativeRenderer::SettlePicture(Native::ImageEntry& entry) {
     if (entry.from_cpu) registry->LayersRewritten(entry, frame);
     ApplyRewrite(entry); // NAT-120
@@ -1698,8 +1710,8 @@ void NativeRenderer::BindTextures(const Shader::Info& stage, const AmdGpu::Regs&
                                   Shader::Backend::Bindings& binding, DrawBindings& b,
                                   PictureNote* note) {
     RetainedSlots* const retained_slots = Ctx().active_slots; // FEAT-SGT-083 (M3)
-    if (!retained_slots && NextMemoEnabled() && stage.images.size() > 1 && !r.FrameDumpCollecting()) {
     HitRun hit_run{*this}; // FEAT-SGT-079 (HITS): the quiet hits' stamps, applied at its end
+    if (!retained_slots && NextMemoEnabled() && stage.images.size() > 1 && !r.FrameDumpCollecting()) {
         // PERF-GT7-014 (C): the stage's texture memo slots are fetched into the cache first;
         // each slot's first touch was the costliest line of BindTextures (a 1.4 MB table).
         for (const auto& image_desc : stage.images) {
@@ -2087,15 +2099,7 @@ void NativeRenderer::BindTextures(const Shader::Info& stage, const AmdGpu::Regs&
                 // The flag was read clear above; the fence makes a later job's take of it seen with its job. Such
                 // a bind stays quiet and only its sources are looked at (below), so it adds no other work.
                 bool sources_asof = false;
-                if (quiet) {
-                    std::atomic_thread_fence(std::memory_order_acquire);
-                    if (const u64 cleared = entry->sources_clear_job.load(std::memory_order_relaxed); cleared != 0) {
-                        if (const u64 asof = SourcesAsOfJob(); asof != 0 && cleared > asof) {
-                            sources_asof = true;
-                            Native::LockTime::Count(Native::LockTime::g_free_phase.src_not_quiet);
-                        }
-                    }
-                }
+                if (quiet) sources_asof = SourcesTakenLater(*entry);
                 if (note) {
                     note->quiet &= quiet && !sources_asof;
                     note->bound |= u64{1} << (&image_desc - stage.images.data());
@@ -2305,6 +2309,7 @@ void NativeRenderer::BindTextures(const Shader::Info& stage, const AmdGpu::Regs&
             return !(env && env[0] == '0');
         }();
         Native::ImageEntry* entry = nullptr;
+        const auto lookup_start = registry->BeginLookup(); // FEAT-SGT-079: see KeptGeneration
         if (unreadable_textures && !storage && desc.info.guest_size >= 4_MB) {
             entry = registry->Find(desc.info, false, frame, false);
             if (!entry && NothingToRead(desc.info)) {
@@ -2423,7 +2428,7 @@ void NativeRenderer::BindTextures(const Shader::Info& stage, const AmdGpu::Regs&
             for (u32 i = 0; i < num_bindings; ++i) {
                 memo->views[i] = b.images[first + i].imageView;
             }
-            memo->registry_generation = registry->KeptGeneration(); // FEAT-SGT-079
+            memo->registry_generation = registry->KeptGeneration(lookup_start); // FEAT-SGT-079
             memo->unmap_generation = unmap_generation.load(std::memory_order_acquire);
             memo->slot_sequence = ~0u; // FEAT-SGT-085: its slots were the old views'
             memo_slots(*memo);
@@ -3224,6 +3229,11 @@ u64 NativeRenderer::SettleHeap(BindlessHeap& heap) {
     return sequence;
 }
 
+void NativeRenderer::GiveBackTableWindows(std::vector<u32> windows, u64 tick) {
+    if (windows.empty()) return;
+    BindlessHeap::Get(r.instance.GetDevice())->GiveBackWindows(windows, tick);
+}
+
 u32 NativeRenderer::HeapSlot(BindlessHeap& heap, u64 handle, u32 kind) {
     u32 slot = 0;
     if (handle == 0 || heap.Cached(handle, kind, slot)) return slot;
@@ -3767,12 +3777,11 @@ bool NativeRenderer::UsePictureSet(PictureSet& set, const PictureSets& sets, con
     const bool first = set.frame != u32(frame);
     const auto bring = [&](Native::ImageEntry& entry, bool mark) {
         if (mark) {
-            entry.last_use.store(frame, std::memory_order_relaxed);
-            if (OneOffTrackOn() && !entry.from_cpu) { // as SeqBind
-                entry.sampled_frame.store(frame, std::memory_order_relaxed);
-            }
+            Native::StampUse(entry, frame, OneOffTrackOn() && !entry.from_cpu ? 3 : 1); // as SeqBind
         }
-        if (QuietPicture(entry)) [[likely]] return true;
+        NoteSourcesRead(entry); // FEAT-SGT-079 (free33): before the flag is read below
+        if (QuietPicture(entry) && !SourcesTakenLater(entry)) [[likely]] return true;
+        HitApply(); // FEAT-SGT-079 (HITS): not a hit's work
         SettlePicture(entry);
         Native::MemoCount(Native::MemoSetSettled);
         // That may have made or dropped pictures: the rest of the record is asked again.
@@ -3906,7 +3915,7 @@ void NativeRenderer::RecordPictureSet(PictureSets& sets, PictureSet* set, const 
         set->capacity = capacity;
     }
     set->key = key;
-    set->generation = registry->Settled() ? note.generation : 0; // FEAT-SGT-079: see KeptGeneration
+    set->generation = std::min(note.generation, registry->KeptUpTo()); // FEAT-SGT-079
     set->unmap_generation = note.unmap_generation;
     set->sampler_state = note.sampler_state;
     set->slot_sequence = u32(b.slot_sequence);
@@ -3998,6 +4007,7 @@ bool NativeRenderer::BindPictureSet(const Shader::Info& stage, const AmdGpu::Reg
 #endif
     if (!allowed || !Native::PictureSetsOn() || !b.TablesOnly() || Ctx().active_slots ||
         one_off_observer || !read_clean_sources || Native::OrderedTiming::Enabled() ||
+        Ctx().commit.queueing || // (PERF-SGT-062: work queued ahead may still set a picture's flags)
         r.FrameDumpCollecting() || SceneTrace::Id()) {
         BindTextures(stage, regs, binding, b);
         return false;
@@ -4268,7 +4278,7 @@ void NativeRenderer::PushBindless(const Pipeline& pipeline, vk::PipelineBindPoin
     // built, no slot looked up, nothing uploaded. Else its flattened user data and tables are
     // built and kept anew (below).
     PreparedDraw* const kept =
-        binding_retained && &binding_retained->bindings == &b ? binding_retained : nullptr;
+        Ctx().binding_retained && &Ctx().binding_retained->bindings == &b ? Ctx().binding_retained : nullptr;
     const u64 l1_address = r.buffer_cache.GetDirectMemory() ? r.buffer_cache.GetDirectMemory()->L1Address() : 0;
     const auto inputs_of = [&] {
         // What the tables are made of: buffers, rows, pictures and samplers.
@@ -4295,13 +4305,13 @@ void NativeRenderer::PushBindless(const Pipeline& pipeline, vk::PipelineBindPoin
                                   std::chrono::steady_clock::now() - start).count());
             }
         }
-    } push_timer{RetainedDrawsOn() && !pipeline.IsCompute() && !binding_retained_verify
-                     ? &retained.push_ns[kept || binding_retained_m3 ? 0 : 1] : nullptr,
+    } push_timer{RetainedDrawsOn() && !pipeline.IsCompute() && !Ctx().binding_retained_verify
+                     ? &retained.push_ns[kept || Ctx().binding_retained_m3 ? 0 : 1] : nullptr,
                  std::chrono::steady_clock::now()};
     bool check_kept = false;
     if (kept && PushKeptTables(*kept, b, inputs_of())) {
         ++retained.counts[28];
-        if (!binding_retained_verify) {
+        if (!Ctx().binding_retained_verify) {
             bind_and_push();
             return;
         }
@@ -4473,11 +4483,11 @@ bool NativeRenderer::UploadTables(DrawBindings& b, std::span<const std::vector<u
     struct OpenWindow {
         VkBuffer buffer = VK_NULL_HANDLE;
         u64 index = ~0ull;
-        u64 tick = 0;
+        const Stream* stream = nullptr; // FEAT-SGT-079: the list's, not a tick's (two lists of a
+        u64 serial = 0;                 // recorder may be recorded at one)
         u32 slot = 0;
     };
     static thread_local OpenWindow window;
-    const u64 list_tick = r.scheduler.CurrentTick() + 1;
     for (u32 set = 0; set < Backend::MaxDescriptorSets; ++set) {
         if (!(used & (1u << set))) continue;
         const u32 bytes = u32(tables[set].size() * sizeof(u32));
@@ -4497,13 +4507,14 @@ bool NativeRenderer::UploadTables(DrawBindings& b, std::span<const std::vector<u
         }
         std::memcpy(data, tables[set].data(), bytes);
         const u64 index = offset / BindlessHeap::WindowStride;
-        if (window.buffer != VkBuffer(buffer) || window.index != index || window.tick != list_tick) {
+        if (window.buffer != VkBuffer(buffer) || window.index != index || window.stream != &s ||
+            window.serial != s.serial) {
             const u64 start = index * BindlessHeap::WindowStride;
             // Allocate took the table from the stream's newest chunk.
             const u64 whole = s.chunks.empty() ? 0 : s.chunks.back().buffer->Size();
             const u64 range = std::min<u64>(BindlessHeap::WindowBytes,
                                             whole > start ? whole - start : offset + bytes - start);
-            const u32 slot = heap->TableWindow(buffer, start, range, list_tick,
+            const u32 slot = heap->TableWindow(buffer, start, range, r.scheduler.CurrentTick() + 1,
                                                [this](u64 tick) { return r.scheduler.IsFree(tick); });
             if (slot == 0) {
                 static std::atomic<u32> logged{};
@@ -4513,7 +4524,8 @@ bool NativeRenderer::UploadTables(DrawBindings& b, std::span<const std::vector<u
                 b.failed = true;
                 return false;
             }
-            window = {VkBuffer(buffer), index, list_tick, slot};
+            s.table_windows.push_back(slot);
+            window = {VkBuffer(buffer), index, &s, s.serial, slot};
         }
         const u64 in_window = offset - index * BindlessHeap::WindowStride;
         b.push.SetBindlessTable(set, u64(window.slot) | (in_window << 32));

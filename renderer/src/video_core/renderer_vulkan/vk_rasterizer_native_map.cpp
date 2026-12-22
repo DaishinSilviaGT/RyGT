@@ -236,6 +236,7 @@ inline constexpr u32 V1GenKinds = 4;
 struct V1GenEntry {
     u64 job = 0, n = 0;
     u8 which = 0;
+    u64 from = 0; ///< the count before it
 };
 struct V1GenBook {
     std::mutex m; ///< leaf
@@ -1824,6 +1825,7 @@ void NativeRenderer::HandleCheck(u32 site, u64 handle, u32 index) {
                           : kind == C::HandleImageDst || kind == C::HandleClearDst || kind == C::HandleResolveDst
                               ? Native::DeadHandles::DeadImage
                               : Native::DeadHandles::DeadOther;
+    if (handle != 0 && !Native::DeadHandles::MayBeDead(handle, dead_kind)) return;
     bool dead = false;
     Native::DeadHandles::DeadInfo info{}; // FEAT-SGT-079 (free14): who let it go
     if (handle != 0) {
@@ -3459,6 +3461,36 @@ bool NativeRenderer::V1Holding(VAddr address, u64 size, Mirror*& found) {
 // value this thread holds; with no later job's bump logged it is also the live counter. A
 // difference turns this thread's values off (the live counters) until its next job.
 u64 NativeRenderer::V1GenRead(const std::atomic<u64>& value, u8 which) {
+    // Asked ~50,000 times a frame (each buffer's area stamp, each memo): the answer is the job's as
+    // long as the live count stands still, since every bump that could change it moves that.
+    struct Last {
+        u64 job = 0, live = 0, shown = 0;
+    };
+    static thread_local std::array<Last, V1GenKinds> t_last;
+    Last& last = t_last[which & (V1GenKinds - 1)];
+    const u64 live = value.load(std::memory_order_acquire);
+    const u64 job = MapPipe::JobItem() ? 0 : MapPipe::JobNumber();
+    if (job != 0 && last.job == job && last.live == live) return last.shown;
+    const u64 shown = V1GenReadBook(value, which);
+    last = {value.load(std::memory_order_acquire) == live ? job : 0, live, shown};
+    return shown;
+}
+
+u64 NativeRenderer::V1GenKept(const std::atomic<u64>& value, u8 which) {
+    V1GenBook& g = g_v1_gen;
+    which &= V1GenKinds - 1;
+    const u64 live = value.load(std::memory_order_acquire);
+    const u64 job = t_ctx && !MapPipe::JobItem() ? MapPipe::JobNumber() : 0;
+    // (Logged before it is added: one that is in `live` is in the log, unless its job is done with.)
+    if (job == 0 || g.logged.load(std::memory_order_acquire) == 0) return live;
+    std::scoped_lock lock{g.m};
+    for (const auto& [seq, e] : g.log) { // in the order they were made
+        if (e.which == which && e.job > job) return std::min(live, e.from);
+    }
+    return live;
+}
+
+u64 NativeRenderer::V1GenReadBook(const std::atomic<u64>& value, u8 which) {
     V1GenThread& t = t_v1_gen;
     V1GenBook& g = g_v1_gen;
     which &= V1GenKinds - 1;
@@ -3577,7 +3609,7 @@ void NativeRenderer::V1GenBump(std::atomic<u64>& value, u8 which, u64 n) {
             g.log.clear();
             g.log_over.fetch_add(1, std::memory_order_relaxed);
         }
-        g.log.emplace(++g.next_seq, V1GenEntry{job, n, which});
+        g.log.emplace(++g.next_seq, V1GenEntry{job, n, which, value.load(std::memory_order_relaxed)});
         g.logged.store(g.log.size(), std::memory_order_release);
         if (job > g.max_job.load(std::memory_order_relaxed)) g.max_job.store(job, std::memory_order_release);
         g.bumps_job[which].fetch_add(1, std::memory_order_relaxed);
@@ -3688,6 +3720,7 @@ void NativeRenderer::V1GenStart() {
     std::call_once(once, [] {
         Native::ImageRegistry::g_gen_bump.store(&NativeRenderer::V1GenBump, std::memory_order_relaxed);
         Native::ImageRegistry::g_gen_read.store(&NativeRenderer::V1GenRead, std::memory_order_relaxed);
+        Native::ImageRegistry::g_gen_kept.store(&NativeRenderer::V1GenKept, std::memory_order_relaxed);
         // picture-state versions: the writer's job (a recorder in a job), else 0
         // stamps1: outside a job, where (top two bits): a recorder context with no job, a job item, or no recorder context
         Native::g_state_job.store(+[]() -> u64 {

@@ -1278,11 +1278,11 @@ std::optional<std::vector<DirectMemory::LeasedPart>> DirectMemory::PlanLeasedPar
         });
 }
 
-bool DirectMemory::RetireLeasesAfterSplice(std::vector<std::shared_ptr<void>>& leases, u64 tick) {
+bool DirectMemory::RetireLeasesAfterSplice(std::vector<std::shared_ptr<void>>& leases, u64 tick, bool by_split) {
     if (!leases.empty() && tick == 0) return false;
     auto cleanup = import_cleanup;
     return RetireImportedLeases(leases,
-        [&](auto callback) { scheduler.DeferPriorityOperationAt(tick, std::move(callback)); },
+        [&](auto callback) { scheduler.DeferPriorityOperationAt(tick, std::move(callback), 0, by_split); },
         [cleanup](auto held) {
             try {
                 cleanup->Enqueue([held] {

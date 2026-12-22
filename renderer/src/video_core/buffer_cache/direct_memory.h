@@ -106,7 +106,8 @@ public:
     std::optional<std::vector<LeasedPart>> PlanLeasedParts(VAddr address, u64 size,
                                                            u64 alignment, u64 size_alignment) const;
     // Transfer stream leases only after its actual submission tick is known.
-    bool RetireLeasesAfterSplice(std::vector<std::shared_ptr<void>>& leases, u64 tick);
+    /// by_split: see Scheduler::DeferPriorityOperationAt (for leases only the keyed list uses).
+    bool RetireLeasesAfterSplice(std::vector<std::shared_ptr<void>>& leases, u64 tick, bool by_split = false);
     void HoldNativeReleases();
     bool ReleaseHeldAfterSplice(u64 tick, bool stop_holding = false);
     void ReleaseHeldAfterGpuIdle(); // caller has waited for all prior submissions

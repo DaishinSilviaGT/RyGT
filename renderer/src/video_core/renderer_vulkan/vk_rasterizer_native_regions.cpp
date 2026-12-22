@@ -25,6 +25,7 @@ void NativeRenderer::RebuildRegionIndex() {
     } else if (region_view) {
         S11Unpublished(); // FEAT-SGT-079 (S11): a change with no intent: views stay off
     }
+    MapsChanged(); // FEAT-SGT-079: see MapsReady
 }
 
 NativeRenderer::Region* NativeRenderer::RegionOver(VAddr address, u64 size) {
@@ -413,6 +414,7 @@ NativeRenderer::Region* NativeRenderer::MakeRegion(VAddr address, u64 size, bool
     olds.reserve(merged.size() + kept.size());
     for (auto& old : merged) olds.push_back(&old);
     for (auto& node : kept) olds.push_back(&node.mapped()); // FEAT-SGT-079 (S12)
+    const OpenMapChange map_change{*this}; // FEAT-SGT-079: the region is in the maps at the end only
     StampBuffers(begin, end); // FEAT-SGT-084
     Native::MemoCountNow(Native::MemoMoveRegion);
     buffer_log.Note(begin, end); // OPT-010
@@ -929,6 +931,7 @@ void NativeRenderer::RebuildMirrorIndex() {
         mirror_ptrs.push_back(&mirror);
     }
     if (mirror_view) V1Rebuilt(); // FEAT-SGT-079 (S16): the change as a job-stamped intent
+    MapsChanged(); // FEAT-SGT-079: see MapsReady
 }
 
 NativeRenderer::Mirror* NativeRenderer::MirrorHolding(VAddr address, u64 size) {
@@ -2174,6 +2177,7 @@ void NativeRenderer::MakePendingMirrors() {
         if(observation==MirrorWorker::Observation::Reused)NATIVE_DIAGNOSTIC(++stats.mirror_cross_address_reuses);
         if(mirror_diag)NoteMirrorDiagnostic(MirrorPromotionSuccess,~u64{0},~u64{0},begin,end,unmap_generation.load());
         promotion_trace.Next(3);
+        const OpenMapChange map_change{*this}; // FEAT-SGT-079: until the mirror is in the maps
         StampBuffers(begin, end); // FEAT-SGT-084 (with the mirrors it takes in, all inside)
         Native::MemoCountNow(Native::MemoMovePromote);
         // FEAT-SGT-079 (free45): noted here, before the generation (it was noted after the mirrors below went).

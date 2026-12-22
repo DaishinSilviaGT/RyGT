@@ -771,6 +771,9 @@ void NativeRenderer::PrepareOrderLocked() {
                 r.scheduler.EnableCommandThreadFeeds(f, r.buffer_cache.ArenaBindsQueued(),
                                                      r.buffer_cache.ArenaBoundValue(),
                                                      r.buffer_cache.ArenaSemaphore());
+                f.labels = std::make_unique<Follow::HeldLabel[]>(Follow::LabelRoom);
+                const char* seq_feeds = std::getenv("SHADGT_RECORDER_B_SEQ_FEEDS");
+                f.seq_feeds = !(seq_feeds && seq_feeds[0] == '0');
                 LOG_WARNING(Render_Vulkan, "FEAT-SGT-079: S4: the command thread feeds the GPU, at the first "
                                            "owner's hand-overs, from what it submitted itself; no recorder "
                                            "submits there");
@@ -806,6 +809,11 @@ void NativeRenderer::OpenMergedRunLocked() {
                        .count())
              : 0,
         std::memory_order_relaxed);
+    // Lists between two of its commands undo what it set on the primary, and the command thread may cut it
+    // after any of them: the main ring's owner sets it all again. (Opened by another thread, it is not cut.)
+    const bool ours = ThreadOwner() == 0;
+    if (ours) r.scheduler.GetDynamicState().Invalidate();
+    f.stops[run & (Follow::Size - 1)].cut.store(ours ? 1 : 0, std::memory_order_relaxed);
     f.stops[run & (Follow::Size - 1)].set.store(0, std::memory_order_release);
     main_ring->RecordControl([this, run](Scheduler& scheduler) {
         scheduler.ReplayMerged(merge_follow, run);
@@ -823,6 +831,34 @@ void NativeRenderer::OpenRunForSecond() {
     if (order_shutdown || !r.scheduler.CommandThreadRing()) return;
     PrepareOrderLocked();
     if (!order_run_open) OpenMergedRunLocked();
+}
+
+u64 NativeRenderer::HeldLabelRide(u64 tick) {
+    static const bool on = [] {
+        const char* env = std::getenv("SHADGT_RECORDER_B_LABEL_FEEDS");
+        return !(env && env[0] == '0');
+    }();
+    Scheduler::MergeFollow& f = merge_follow;
+    // (Only with the mark book: without it a mark can pass a job whose HUD list is still open.)
+    if (!on || !f.ct_feeds || !f.labels || !t_ctx || AmdGpu::DrawPipe::JobItem() || DownstreamLevel() < 4 ||
+        !AmdGpu::DrawPipe::book_on.load(std::memory_order_relaxed)) {
+        return 0;
+    }
+    const u64 job = AmdGpu::DrawPipe::JobNumber();
+    if (job == 0) return 0;
+    std::scoped_lock lock{order_mutex}; // the run; and one writer at a time
+    const u64 before = f.labels_held.load(std::memory_order_relaxed);
+    if (before - f.labels_through.load(std::memory_order_acquire) >= Scheduler::MergeFollow::LabelRoom) return 0;
+    auto& label = f.labels[before % Scheduler::MergeFollow::LabelRoom];
+    label.job = job;
+    label.run = merge_run;
+    label.tick = tick;
+    label.shared = f.wb_shared.load(std::memory_order_acquire); // before the counts: a finished take is in them
+    for (size_t o = 0; o < label.copies.size(); ++o) {
+        label.copies[o] = f.s5_wb_written[o].load(std::memory_order_acquire);
+    }
+    f.labels_held.store(before + 1, std::memory_order_release);
+    return before + 1;
 }
 
 void NativeRenderer::PushRequestLocked(u32 context, u32 kind, const std::array<u64, 3>& words, u64 key) {
@@ -1560,12 +1596,17 @@ void NativeRenderer::ExecuteList(const CmdBuf& list, const Stream* s) {
                                             "FEAT-SGT-079 submits in 10 s: lists that saw 0 submits while open {}, "
                                             "1 {}, more {}; chunks of the first owner with 1 submit {}, 2 {}, more "
                                             "{}; of the second owner 1 {}, 2 {}, more {}; submits with no job: idle "
-                                            "hook {}, urgent {}, another thread {}, between jobs {}, command thread {}",
+                                            "hook {}, urgent {}, another thread {}, between jobs {}, command thread {}; "
+                                            "held labels released by a split {}, by a submit {}; splits {}, of them "
+                                            "with labels {}, while waiting for a list {}; {} us in all",
                                             take(k.crossed[0]), take(k.crossed[1]), take(k.crossed[2]),
                                             k.per_chunk[0][0], k.per_chunk[0][1], k.per_chunk[0][2],
                                             k.per_chunk[1][0], k.per_chunk[1][1], k.per_chunk[1][2],
                                             k.submits_no_job[1], k.submits_no_job[2], k.submits_no_job[3],
-                                            k.submits_no_job[4], k.submits_no_job[5]);
+                                            k.submits_no_job[4], k.submits_no_job[5],
+                                            take(merge_follow.rides_by_split), take(merge_follow.rides_by_submit),
+                                            take(merge_follow.splits_made), take(merge_follow.label_splits),
+                                            take(merge_follow.splits_waiting), take(merge_follow.split_ns) / 1000);
                                 k.per_chunk = {};
                                 k.submits_no_job = {};
                             }
@@ -1711,7 +1752,8 @@ void NativeRenderer::Splice(std::source_location where) {
             r.scheduler.DeferPriorityOperationAt(std::max(tick, boundary_signal),
                 [receipts = std::move(receipts)] {
                     for (const auto& receipt : receipts) receipt->Complete();
-                });
+                },
+                0, merge_follow.ct_feeds); // done with its list, whatever submitted that
         });
     }
     if (!wrapped) {
@@ -1760,14 +1802,18 @@ void NativeRenderer::Splice(std::source_location where) {
             keyed.emplace(list_owner, list_pos);
             park_books.keyed[2].fetch_add(1, std::memory_order_relaxed);
         }
-        direct->RetireLeasesAfterSplice(s.imported_view_leases, retire_tick);
+        // (The list's own: done with it, whatever submitted that. A list with write-backs has some, and
+        // the labels behind them in the queue waited for the full submit too.)
+        direct->RetireLeasesAfterSplice(s.imported_view_leases, retire_tick, merge_follow.ct_feeds);
         direct->ReleaseHeldAfterSplice(retire_tick);
     }
     if (list_pos != 0) {
         std::vector<Chunk> chunks;
         RetireUploadChunks(s.chunks, chunks, s.chunk_used, tick, ChunkSize());
         ParkListEnd(list_owner, list_pos, tick, ParkChunks,
-                    [this, chunks = std::move(chunks), pools = std::exchange(s.pools, {})](u64 at) mutable {
+                    [this, chunks = std::move(chunks), pools = std::exchange(s.pools, {}),
+                     windows = std::exchange(s.table_windows, {})](u64 at) mutable {
+                        GiveBackTableWindows(std::move(windows), at);
                         std::scoped_lock chunk_lock{chunk_mutex};
                         for (auto& chunk : chunks) {
                             chunk.retire_tick = at;
@@ -1778,6 +1824,7 @@ void NativeRenderer::Splice(std::source_location where) {
                         }
                     });
     } else {
+        GiveBackTableWindows(std::exchange(s.table_windows, {}), tick);
         std::scoped_lock chunk_lock{chunk_mutex};
         RetireUploadChunks(s.chunks, retiring_chunks, s.chunk_used, tick, ChunkSize());
         for (const auto pool : s.pools) {
@@ -3466,7 +3513,7 @@ std::optional<NativeRenderer::Display> NativeRenderer::FindDisplay(const VideoCo
     for (auto* entry : frame_writebacks) {
         if (std::ranges::find(writebacks, entry) == writebacks.end()) {
             writebacks.push_back(entry);
-            wb_shared_hint = true; // FEAT-SGT-079 (free27)
+            WbHint(writebacks); // FEAT-SGT-079 (free27)
         }
     }
     frame_writebacks.clear();

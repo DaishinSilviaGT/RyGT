@@ -585,6 +585,9 @@ public:
             std::array<std::atomic<u64>, Owners> rq_at{}; ///< FEAT-SGT-079 (S2): the request queues' heads
             std::atomic<u32> set{0};
             std::atomic<u64> opened_ns{0}; ///< FEAT-SGT-079 (S3): when the run was opened (steady clock)
+            /// The main ring's owner opened it, and forgot what it had set on the primary: the command
+            /// thread may submit after any list of the run (FeedIfDue).
+            std::atomic<u32> cut{0};
         };
         std::unique_ptr<Stop[]> stops;
         std::atomic<u64> runs_done{0};
@@ -731,6 +734,27 @@ public:
         u64 unfed_commands = 0, unfed_oldest_ns = 0;  ///< command thread: since its last submit
         u64 last_submit_ns = 0, prev_interval_ns = 0; ///< command thread
         std::atomic<u64> feeds_made{0}, recorder_would{0}, feed_points{0};
+        /// The command thread feeds by its own rule after any owner's list (Scheduler::FeedIfDue), not only
+        /// at the main ring's owner's records. Set once, before the first run.
+        bool seq_feeds = false;
+        /// Labels held for the GPU (NativeRenderer::HeldLabelRide), numbered from 1. Written on the thread
+        /// whose job holds one, read by the command thread at a feed.
+        struct HeldLabel {
+            u64 job = 0;
+            u64 run = 0;  ///< the run open then, or the next: the main ring's commands before it are run by then
+            u64 tick = 0; ///< the next full submit's then: it takes the label too
+            bool shared = false; ///< pictures waited in the write-back queue every owner takes from
+            std::array<u64, Owners> copies{}; ///< each owner's write-back copies recorded then (S5)
+        };
+        static constexpr u64 LabelRoom = 1024;
+        std::unique_ptr<HeldLabel[]> labels;
+        std::atomic<u64> labels_held{0}, labels_through{0}; ///< the last held; the last a submit carries
+        bool labels_ready = false;       ///< command thread: some are, and no submit was made since
+        std::atomic<bool> wb_shared{false}; ///< NativeRenderer::wb_shared_hint, for the command thread
+        /// Splits, those that carried labels, those made while waiting for a list, their time; labels
+        /// released by a split, by a submit.
+        std::atomic<u64> splits_made{0}, label_splits{0}, splits_waiting{0}, split_ns{0};
+        std::atomic<u64> rides_by_split{0}, rides_by_submit{0};
         /// Feeds the rule wanted and not made: arena binds queued and not bound yet; the record
         /// met in another run than it was written in (the main ring may have moved on).
         std::atomic<u64> refused_binds{0}, refused_run{0}, not_idle{0}, not_enough{0};
@@ -864,11 +888,16 @@ public:
     void DeferPriorityOperation(Common::UniqueFunction<void>&& func) {
         DeferPriorityOperationAt(CurrentTick(), std::move(func));
     }
-    void DeferPriorityOperationAt(u64 tick, Common::UniqueFunction<void>&& func) {
+    /// FEAT-SGT-079 (S4): a split hands out no tick, so `ride` (NativeRenderer::HeldLabelRide; 0: none)
+    /// lets the operation run once the GPU reached the split that carried that label's work, if one
+    /// does before the submit with `tick`. `by_split`: the same for one keyed to a list, by the list.
+    void DeferPriorityOperationAt(u64 tick, Common::UniqueFunction<void>&& func, u64 ride = 0,
+                                  bool by_split = false) {
         const ListKey key = ThreadListKey(); // FEAT-SGT-079 (S3)
         {
             std::unique_lock lk(priority_pending_ops_mutex);
-            priority_pending_ops.emplace(std::move(func), tick, key.owner, key.list);
+            priority_pending_ops.emplace(std::move(func), tick, key.owner, key.list, ride,
+                                         by_split && key.list != 0);
         }
         priority_pending_ops_cv.notify_one();
     }
@@ -920,6 +949,18 @@ private:
     /// FEAT-SGT-079 (S4): the command thread submits the sessions so far with no work tick and
     /// opens a new one. false: not made (counted).
     bool SplitSubmit(MergeFollow& m);
+    /// FEAT-SGT-079 (S4, seq_feeds): the command thread, between lists in run `run`: submits what it ran if
+    /// the GPU has little left to do. Any owner's list will do: nothing is asked of the recorders.
+    void FeedIfDue(MergeFollow& m, u64 run, bool forced = false, bool waiting = false);
+    /// The held labels whose work has all run by now: the next split or submit carries them.
+    void TakeLabels(MergeFollow& m, u64 run);
+    /// A submit this thread made: a full one (its tick) or a split (its value on the feed timeline).
+    struct Sent {
+        u64 value = 0;
+        bool split = false;
+    };
+    Sent last_sent, sent_before; ///< command thread: the last two
+    bool SentDone(const Sent& sent);
     void NoteFed(MergeFollow& m, u64 now_ns);
     vk::CommandBuffer OpenUploadCommandBuffer();
 
@@ -955,6 +996,17 @@ private:
     std::unique_ptr<Semaphore> feed_semaphore;
     std::atomic<u64> feed_last{0};
     bool feed_wait_due = false; ///< command thread: the next submit waits for the last split
+    /// What each split carried, by its value on the feed timeline: the last held label, and how many of
+    /// each owner's lists had run. The command thread writes one a split (15 to 30 a frame, 40 bytes), the
+    /// completion thread reads it; `submits_made` moves at every split and submit, and it waits there.
+    struct SplitCarried {
+        std::atomic<u64> rides{0};
+        std::atomic<u64> tick{0}; ///< the last tick submitted before it: what waits for that has gone
+        std::array<std::atomic<u64>, MergeFollow::Owners> lists{};
+    };
+    std::array<SplitCarried, 64> splits{};
+    std::atomic<u64> submits_made{0};
+    u64 next_split = 1; ///< completion thread: the first split its next operation may have gone with
     const std::atomic<bool>* arena_queued = nullptr;
     const std::atomic<u64>* arena_value = nullptr;
     vk::Semaphore arena_semaphore{};
@@ -971,7 +1023,12 @@ private:
         u64 gpu_tick;
         u32 owner = 0; ///< FEAT-SGT-079 (S3): the list it is keyed to (priority operations)
         u64 list = 0;
+        u64 ride = 0;          ///< see DeferPriorityOperationAt
+        bool by_split = false; ///< its list may go with a split
     };
+    /// Completion thread: whether a split carried the operation's work before the submit with its tick,
+    /// and then waits for that split. Blocks until one of the two was made.
+    bool WaitSplit(const PendingOp& op, const std::stop_token& stoken);
     std::queue<PendingOp> pending_ops;
     // PERF-SGT-469
     std::atomic<bool> has_pending_ops{false};

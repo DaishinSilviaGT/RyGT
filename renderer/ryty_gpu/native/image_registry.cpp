@@ -943,6 +943,7 @@ void ImageRegistry::NoteChanges(std::span<const std::pair<VAddr, VAddr>> ranges,
         }
     }
     MemoCountNow(kind == 2 ? MemoMovePicEvicted : kind == 3 ? MemoMovePicReused : MemoMovePicMade);
+    ++t_own_changes; // FEAT-SGT-079: see KeptGeneration
     if (const auto bump = g_gen_bump.load(std::memory_order_relaxed)) [[unlikely]] {
         bump(generation, 2, 1); // FEAT-SGT-079 (S16, views2): stamped with the job
         return;
@@ -1910,8 +1911,15 @@ void ImageRegistry::MarkReused(ImageEntry& entry, bool for_all) {
     const u64 job = for_all || !job_now ? 0 : job_now();
     if (entry.reused.exchange(true, std::memory_order_relaxed)) {
         u64 seen = entry.reused_job.load(std::memory_order_relaxed);
-        while (seen != 0 && (job == 0 || job < seen) &&
-               !entry.reused_job.compare_exchange_weak(seen, job, std::memory_order_relaxed)) {
+        while (seen != 0 && (job == 0 || job < seen)) {
+            if (!entry.reused_job.compare_exchange_weak(seen, job, std::memory_order_relaxed)) continue;
+            // Jobs between the two find another picture from here on: an answer kept in between (from
+            // before the first change, see KeptUpTo) has to be asked about again.
+            const std::pair<VAddr, VAddr> range{entry.info.guest_address,
+                                                entry.info.guest_address +
+                                                    std::max<u64>(entry.info.guest_size, 1)};
+            NoteChanges({&range, 1}, 3);
+            break;
         }
         return;
     }
@@ -2819,6 +2827,7 @@ bool ImageRegistry::TakeTicket(ImageEntry& entry, std::vector<std::unique_ptr<Rh
     // S5Uses) finds the ticket and leaves its own point, so its draws never replay ahead of the copy. The ticket's
     // other fields are written below, under `mutex` (held here), which a user's list end takes before the
     // sequencer can replay its point.
+    s7_open_tickets.fetch_add(1, std::memory_order_acq_rel); // before anyone can find it
     ticket->gen = entry.s7_gen.fetch_add(1, std::memory_order_relaxed) + 1;
     if (s7_hooks.decide) [[unlikely]] { // FEAT-SGT-079 (S8): the sequencer decides from these
         ticket->epoch = entry.s8_epoch.load(std::memory_order_relaxed);
@@ -2874,6 +2883,9 @@ bool HoldImageForTicket(ImageEntry& entry) {
 
 ImageEntry::~ImageEntry() {
     HoldImageForTicket(*this); // FEAT-SGT-079 (free25c): an atomic test unless a ticket is open
+    if (layer_hash && layer_hash->s8_restale.exchange(false, std::memory_order_acq_rel)) {
+        ImageRegistry::s8_waiting.fetch_sub(1, std::memory_order_acq_rel); // no next use to mark it at
+    }
 }
 
 // FEAT-SGT-079 (S7, command thread): a ticket's upload, at the point it is replaying (outside
@@ -2949,6 +2961,7 @@ void ImageRegistry::S8Restale(ImageEntry& entry) {
     if (!entry.layer_hash->s8_restale.exchange(false, std::memory_order_acq_rel)) {
         return;
     }
+    s8_waiting.fetch_sub(1, std::memory_order_acq_rel);
     Native::LockTime::NoteFreeRead(Native::LockTime::FreeDownstreamHooks); // FEAT-SGT-079 (free2)
     entry.content_hash = 0;
     entry.s8_epoch.fetch_add(1, std::memory_order_relaxed);

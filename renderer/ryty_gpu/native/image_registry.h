@@ -190,7 +190,7 @@ public:
     /// FEAT-SGT-087: what every bind of the picture reads or writes, in one cache line (a draw
     /// binds a dozen pictures; these lay on five lines among the rest).
     // PERF-SGT-466
-    alignas(64) mutable std::array<u64, 3> stream_epochs{};
+    alignas(64) mutable std::array<RelaxedField<u64>, 3> stream_epochs{}; ///< (ImageUses)
     std::atomic<u64> last_use{0};
     /// FIX-202: the renderer's write clock when a storage buffer much larger than this small
     /// texture last wrote over it, and the clock it was uploaded again for.
@@ -642,6 +642,10 @@ public:
     std::atomic<u64> s8_hash_only{0}, s8_joined{0}, s8_large{0}, s8_added_ns{0}, s8_restaled{0};
     /// FEAT-SGT-079 (S8, recorder): applies the sequencer's way back at a use, before the use asks
     /// for uploads.
+    /// Upload tickets taken and not met by the sequencer yet, and pictures it handed back to be marked
+    /// stale at their next use. Nearly always none: then no draw looks at its pictures for them.
+    static inline std::atomic<s64> s7_open_tickets{0};
+    static inline std::atomic<s64> s8_waiting{0};
     void S8Check(ImageEntry& entry) {
         if (entry.layer_hash->s8_restale.load(std::memory_order_relaxed)) [[unlikely]] S8Restale(entry);
     }
@@ -693,23 +697,34 @@ public:
         if (const auto read = g_gen_read.load(std::memory_order_relaxed)) [[unlikely]] return read(generation, 2);
         return generation.load(std::memory_order_acquire);
     }
-    /// FEAT-SGT-079: whether no later job's change is left out of what this job sees (asked as an
-    /// answer is kept). An answer found with one left out does not know of it, although the change's
-    /// number (UntouchedRange, Untouched, PictureIds::touched) may be older than the answer's.
-    bool Settled() const {
-        const u64 seen = Generation(); // first: a change between the two says "no"
-        return seen == generation.load(std::memory_order_acquire);
+    /// FEAT-SGT-079: the generation up to which an answer found by this job may be kept: short of the
+    /// first change made by a later job. An answer does not know of such a change, although its number
+    /// (UntouchedRange, Untouched, PictureIds::touched) may be older than the answer: kept from before
+    /// it, the answer is asked about it again, and stands where the change did not touch it.
+    u64 KeptUpTo() const {
+        if (const auto kept = g_gen_kept.load(std::memory_order_relaxed)) [[unlikely]] return kept(generation, 2);
+        return generation.load(std::memory_order_acquire);
     }
-    /// The generation to keep an answer with: 0, "changed since" wherever anything ever was, for one
-    /// that is not settled.
-    u64 KeptGeneration() const {
-        const u64 seen = Generation();
-        return seen == generation.load(std::memory_order_acquire) ? seen : 0;
+    /// The count as a lookup begins, and how often this thread has moved it.
+    struct LookupStart {
+        u64 live, own;
+    };
+    LookupStart BeginLookup() const {
+        return {generation.load(std::memory_order_acquire), t_own_changes};
     }
+    /// The generation to keep the lookup's answer with: KeptUpTo, and no more than was there as it began
+    /// when another thread changed anything while it ran (it may wait for the renderer's lock with a
+    /// picture in hand that is replaced meanwhile).
+    u64 KeptGeneration(const LookupStart& from) const {
+        const u64 live = generation.load(std::memory_order_acquire);
+        return std::min(live - from.live == t_own_changes - from.own ? live : from.live, KeptUpTo());
+    }
+    static inline thread_local u64 t_own_changes = 0; ///< NoteChanges on this thread
     /// FEAT-SGT-079 (SHADGT_RECORDER_B_DOWNSTREAM=16, views2): the renderer's generation book
     /// (null: off). Set once, before any reader can see it in use.
     static inline std::atomic<u64 (*)(const std::atomic<u64>&, u8)> g_gen_read{nullptr};
     static inline std::atomic<void (*)(std::atomic<u64>&, u8, u64)> g_gen_bump{nullptr};
+    static inline std::atomic<u64 (*)(const std::atomic<u64>&, u8)> g_gen_kept{nullptr};
     /// FEAT-SGT-079 (free18; null: off): the job the calling thread records, stamped on a picture made;
     /// and a render target made at an address where a texture of guest memory was made by a later job
     /// (the target's job should have come first: that texture holds memory, not what the GPU drew).

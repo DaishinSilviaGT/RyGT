@@ -724,7 +724,11 @@ void NativeRenderer::RecycleSamplers() {
         if (it->second.epoch < epoch) {
             // Kept descriptor sets written with it go before anything can bind them again
             // (PERF-GTS-375: the recorder takes the note before its next lookup).
-            Native::DeadHandles::Note(static_cast<VkSampler>(it->second.sampler->Handle()));
+            // Not with bindless tables: lists still to run have its heap slot, which goes with the
+            // sampler (its destruction notes it).
+            if (!Common::BindlessOn()) {
+                Native::DeadHandles::Note(static_cast<VkSampler>(it->second.sampler->Handle()));
+            }
             gone.push_back(&it->second);
             retired_samplers.emplace_back(ListMark(tick), std::move(it->second.sampler));
             it = samplers.erase(it);

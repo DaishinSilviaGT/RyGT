@@ -410,7 +410,7 @@ void NativeRenderer::WrittenSubresources(const Native::ImageEntry* entry, u64 at
     if (!entry) {
         return;
     }
-    ++image_epoch; // FEAT-SGT-089
+    ++Ctx().image_epoch; // FEAT-SGT-089
     auto* written = const_cast<Native::ImageEntry*>(entry);
 #if !defined(NDEBUG)
     const bool watched = Native::WatchedTexture(entry->info.guest_address,
@@ -755,7 +755,7 @@ void NativeRenderer::CheckAndRefreshSources(Native::ImageEntry& texture) {
         }
         return;
     }
-    ++image_epoch; // FEAT-SGT-089: the next draw into one of its sources marks it again
+    ++Ctx().image_epoch; // FEAT-SGT-089: the next draw into one of its sources marks it again
     GateNote(GateSite::Sources); // FEAT-SGT-079: the flag is this taker's
     Native::NoteState(texture, Native::StateSources); // FEAT-SGT-079 (views2): the flag taken
     // FIX-207: textures made of a target that is itself made of targets. GT7 draws each
@@ -1098,6 +1098,7 @@ void NativeRenderer::RefreshSourcesAsOf(Native::ImageEntry& texture, u64 job, bo
     }
     if (texture.sources_dirty.exchange(false, std::memory_order_acq_rel)) {
         Native::NoteState(&texture, Native::StateSources); // FEAT-SGT-079 (views2): the flag taken
+        ++Ctx().image_epoch; // FEAT-SGT-089: as CheckAndRefreshSources
     }
     static thread_local std::vector<Native::SourceLink> links;
     {

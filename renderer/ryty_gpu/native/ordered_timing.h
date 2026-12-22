@@ -288,9 +288,11 @@ class Scope {
 public:
     explicit Scope(Site site) {
         if (Native::LockTime::On()) { // FEAT-SGT-079 (SHADGT_RECORDER_B_LOCKTIME)
-            Native::LockTime::PhaseEnter(kLockPhase[site]);
+            if (Native::LockTime::Timed()) {
+                Native::LockTime::PhaseEnter(kLockPhase[site]);
+                phased = true;
+            }
             Native::LockTime::NoteSite(site); // ordered1: the sites a job entered
-            phased = true;
         }
         if (Enabled()) [[unlikely]] {
             Begin(site);
@@ -358,9 +360,11 @@ class Scope {
 public:
     explicit Scope(Site site) noexcept {
         if (Native::LockTime::On()) {
-            Native::LockTime::PhaseEnter(kLockPhase[site]);
+            if (Native::LockTime::Timed()) {
+                Native::LockTime::PhaseEnter(kLockPhase[site]);
+                phased = true;
+            }
             Native::LockTime::NoteSite(site); // ordered1: the sites a job entered
-            phased = true;
         }
     }
     ~Scope() {

@@ -1235,8 +1235,10 @@ void NativeRenderer::SpliceStream(Stream& s, u64 tick) {
         // the submit that really carries it.
         ParkListEnd(t_published_owner, list_pos, tick, ParkHudList,
                     [this, list = s.list, chunks = std::exchange(s.chunks, {}), pools = std::exchange(s.pools, {}),
+                     windows = std::exchange(s.table_windows, {}),
                      snapshots = std::exchange(s.pooled_snapshots, {})](u64 at) mutable {
                         device->MarkExecuted(list, {timeline.get(), at});
+                        GiveBackTableWindows(std::move(windows), at);
                         {
                             std::scoped_lock chunk_lock{chunk_mutex};
                             for (auto& chunk : chunks) {
@@ -1251,6 +1253,7 @@ void NativeRenderer::SpliceStream(Stream& s, u64 tick) {
                     });
     } else {
         device->MarkExecuted(s.list, {timeline.get(), tick});
+        GiveBackTableWindows(std::exchange(s.table_windows, {}), tick);
     }
     {
         std::scoped_lock chunk_lock{chunk_mutex};

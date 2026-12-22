@@ -693,11 +693,7 @@ const NativeRenderer::VertexRecord* NativeRenderer::FindVertexRecord(
         .index_count = is_indexed ? u32(regs.num_indices) : 0u,
         .pipeline = pipeline.Serial(),
     };
-    u64 mixed = c.key.lo ^ (c.key.index * 0x9E3779B97F4A7C15ull);
-    mixed ^= (u64(c.key.index_count) << 32 | c.key.pipeline) * 0x165667B19E3779F9ull;
-    mixed ^= mixed >> 29;
-    mixed *= 0xBF58476D1CE4E5B9ull;
-    mixed ^= mixed >> 32;
+    const u64 mixed = VertexRecords::Hash(c.key);
     c.mixed = mixed;
     c.count = u32(count);
     c.stale = VertexRecords::None;
@@ -716,11 +712,10 @@ const NativeRenderer::VertexRecord* NativeRenderer::FindVertexRecord(
         }
     }
     if (number == VertexRecords::None) {
-        const u32 candidate = c.index[mixed & (VertexRecords::IndexSlots - 1)];
-        if (candidate == VertexRecords::None || !(c.pool[candidate].key == c.key)) {
+        number = c.FindIndexed();
+        if (number == VertexRecords::None) {
             return no(Native::MemoVertexNone);
         }
-        number = candidate;
         if (const u32 place = c.place[number]; place != VertexRecords::None && place >= c.cursor) {
             c.cursor = size_t(place) + 1;
         }
@@ -738,6 +733,8 @@ const NativeRenderer::VertexRecord* NativeRenderer::FindVertexRecord(
         return no(Native::MemoVertexCut);
     }
     if (const u64 now = RangeEpoch(); record.epoch != now) { // (read before what it stands for)
+        const bool ready = MapsReady();
+        bool found_again = false;
         for (u32 i = 0; i < record.sources; ++i) {
             auto& source = record.source[i];
             if (BuffersUntouched(record.epoch, source.Begin(), source.End()) != 1) {
@@ -745,18 +742,20 @@ const NativeRenderer::VertexRecord* NativeRenderer::FindVertexRecord(
                 if (!OwnsSource(now) || now.owner != source.owner) {
                     return no(Native::MemoVertexTouched);
                 }
+                found_again = true;
             }
         }
-        record.epoch = now;
+        // FEAT-SGT-079: found as this job sees the maps: a later job's change is to be asked again.
+        if (!found_again || (ready && RangeSettled())) record.epoch = now;
     }
     for (u32 i = 0; i < record.sources; ++i) {
         const auto& source = record.source[i];
         if (Mirror* const mirror = source.MirrorOf()) {
-            if (!mirror->dirty_pages.empty() || !MirrorOutsideCpuStacks(mirror->begin, mirror->end)) {
+            if (!MirrorFresh(*mirror) || !MirrorOutsideCpuStacks(mirror->begin, mirror->end)) {
                 return no(Native::MemoVertexPending);
             }
-            if (mirror->used_frame != frame) mirror->used_frame = frame;
-        } else if (!source.RegionOf()->dirty_pages.empty()) {
+            MirrorStamp(*mirror);
+        } else if (!RegionFresh(*source.RegionOf())) {
             return no(Native::MemoVertexPending);
         }
     }
@@ -907,6 +906,7 @@ void NativeRenderer::MakeVertexRecord(const GraphicsPipeline& pipeline, const Ve
         made.index_source = u8(source);
     }
     const u64 epoch = RangeEpoch();
+    const bool ready = MapsReady();
     for (u32 i = 0; i < made.sources; ++i) {
         // GT7's per-frame memory and the listed ranges are read in place or from a region by turns
         // (FIX-GTS-520), and hold new data each frame; a range read in place has no owner, and may
@@ -926,7 +926,7 @@ void NativeRenderer::MakeVertexRecord(const GraphicsPipeline& pipeline, const Ve
         return;
     }
     made.attributes = u8(c.count);
-    made.epoch = RangeSettled() ? epoch : 0; // FEAT-SGT-079: see RangeEpoch
+    made.epoch = ready && RangeSettled() ? epoch : 0; // FEAT-SGT-079: see RangeEpoch
     made.cut = VertexCut();
     u32 number = c.stale;
     if (number == VertexRecords::None) {
@@ -947,7 +947,7 @@ void NativeRenderer::MakeVertexRecord(const GraphicsPipeline& pipeline, const Ve
     }
     c.pool[number] = made;
     c.used[number] = u32(frame);
-    c.index[c.mixed & (VertexRecords::IndexSlots - 1)] = number;
+    c.FileIndexed(number, u32(frame));
     if (c.order_now.size() < VertexRecords::MaxOrder) {
         c.order_now.push_back((c.mixed & ~u64{0xFFFFFFFF}) | number);
     }
@@ -1018,14 +1018,18 @@ void NativeRenderer::BindVertexRecord(const VertexRecord& record, const VertexIn
 }
 
 void NativeRenderer::VertexRecordsFrame() {
-    if (!Ctx().vertex_records) return;
-    VertexRecords& c = *Ctx().vertex_records;
-    c.order_last.swap(c.order_now);
-    c.order_now.clear();
-    c.cursor = 0;
-    std::ranges::fill(c.place, VertexRecords::None);
-    for (size_t i = c.order_last.size(); i-- > 0;) { // a record's first place wins
-        c.place[u32(c.order_last[i])] = u32(i);
+    // FEAT-SGT-079: every recorder's, as BufferOrderFrame.
+    for (RecordContext* const context : {&main_record_context, b_record_context.get(), more_contexts[2].get(),
+                                         more_contexts[3].get()}) {
+        if (!context || !context->vertex_records) continue;
+        VertexRecords& c = *context->vertex_records;
+        c.order_last.swap(c.order_now);
+        c.order_now.clear();
+        c.cursor = 0;
+        std::ranges::fill(c.place, VertexRecords::None);
+        for (size_t i = c.order_last.size(); i-- > 0;) { // a record's first place wins
+            c.place[u32(c.order_last[i])] = u32(i);
+        }
     }
 }
 

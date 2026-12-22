@@ -265,7 +265,12 @@ bool Rasterizer::DeferFenceSignal(VAddr address, Common::UniqueFunction<void>&& 
         native->QueueCpuWritebacks(scheduler.CurrentTick(), true);
     }
 #endif
-    scheduler.DeferPriorityOperation(
+    const u64 ride_tick = scheduler.CurrentTick();
+    u64 ride = 0; // FEAT-SGT-079: it may go with a split of the command thread's first
+#ifdef RYTY_GPU
+    if (native && !brings_data) ride = native->HeldLabelRide(ride_tick);
+#endif
+    scheduler.DeferPriorityOperationAt(ride_tick,
         [this, address,
 #ifdef RYTY_GPU
          mapping_token = std::move(mapping_token),
@@ -295,7 +300,7 @@ bool Rasterizer::DeferFenceSignal(VAddr address, Common::UniqueFunction<void>&& 
             if (brings_data) {
                 --readback_fences;
             }
-        });
+        }, ride);
     // Submit so the deferred tick can complete; the GPU thread does not wait.
     // D5: in direct mode most fences are held only to keep order (labels written by WRITE_DATA
     // between draws). Those ride the next submit, the next EOP's or the one the recorder makes

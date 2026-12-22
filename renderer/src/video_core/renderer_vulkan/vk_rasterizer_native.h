@@ -201,6 +201,11 @@ public:
     /// FEAT-SGT-079 (SHADGT_RECORDER_B_DOWNSTREAM=1): the calling thread's context's; a fence
     /// (`fence`) also takes any another context holds, counted.
     void QueueCpuWritebacks(u64 tick, bool fence = false);
+    /// FEAT-SGT-079 (S4): the number of a label held for the GPU in the calling recorder's job, which the
+    /// command thread lets go with the first split that carried its work, if one does before the full
+    /// submit with `tick` (Scheduler::DeferPriorityOperationAt). 0: it waits for that submit (no splits,
+    /// or not in a recorder's job). SHADGT_RECORDER_B_LABEL_FEEDS=0: always 0.
+    u64 HeldLabelRide(u64 tick);
     /// FEAT-SGT-079 (SHADGT_RECORDER_B_DOWNSTREAM=1): the one decider, also for the draw pipe's half.
     static bool DownstreamSwitch() {
         return DownstreamWanted();
@@ -447,32 +452,38 @@ private:
     template <size_t Slot>
     struct ImageUses {
         std::vector<const Native::ImageEntry*> entries;
-        u64 epoch = 1;
+        /// FEAT-SGT-079: which stream (the top 16 bits; no two are alike) and its how manieth list
+        /// of uses. A picture has one mark for a use, whichever recorder's stream put it there last:
+        /// another stream's says nothing about this one, whose list is looked through then.
+        u64 epoch = NewSpace();
 
+        static u64 NewSpace() {
+            static std::atomic<u64> spaces{0};
+            return (spaces.fetch_add(1, std::memory_order_relaxed) + 1) << 48 | 1;
+        }
         bool Contains(const Native::ImageEntry* entry, bool hud) const {
             if (!entry) {
                 return false;
             }
-            if (!hud && epoch != 0) {
-                return entry->stream_epochs[Slot] == epoch;
+            if (!hud) {
+                const u64 mark = entry->stream_epochs[Slot];
+                if (mark == epoch) return true;
+                if (mark == 0 || (mark ^ epoch) >> 48 == 0) return false;
             }
             return std::ranges::find(entries, entry) != entries.end();
         }
         bool Add(const Native::ImageEntry* entry, bool hud) {
-            if (!entry || Contains(entry, hud)) {
+            if (!entry || (!hud && entry->stream_epochs[Slot] == epoch)) {
                 return false;
             }
-            entries.push_back(entry);
-            if (!hud && epoch != 0) {
-                entry->stream_epochs[Slot] = epoch;
-            }
-            return true;
+            const bool known = Contains(entry, hud);
+            if (!known) entries.push_back(entry);
+            if (!hud) entry->stream_epochs[Slot] = epoch; // (again, where another stream's was)
+            return !known;
         }
         void Clear() {
             entries.clear();
-            if (epoch != 0) {
-                ++epoch;
-            }
+            ++epoch;
         }
     };
 
@@ -497,6 +508,8 @@ private:
         u8 map_list = 0;
         /// FEAT-SGT-079 (S6): the device's image count at this list's last init point.
         u64 s6_made_seen = 0;
+        /// FEAT-SGT-082: the heap's windows over this list's tables (BindlessHeap::TableWindow).
+        std::vector<u32> table_windows;
         /// FEAT-SGT-079 (S7): the upload tickets this list has a point of.
         std::vector<std::shared_ptr<Native::UploadTicket>> s7_pointed;
         bool rendering = false;
@@ -1684,7 +1697,11 @@ private:
         u64 Live() const {
             return value.load(std::memory_order_acquire);
         }
+        /// This thread's own bumps of buffer_generation. The count moved by more than these while an
+        /// answer was looked up: another thread changed something, which the answer may not know of.
+        static inline thread_local u64 t_own = 0;
         RecorderCounter& operator++() {
+            t_own += which == 0;
             Native::LockTime::NoteOrdered(Native::LockTime::OrdGeneration); // FEAT-SGT-079 (ordered1)
             if (g_v1_generations.load(std::memory_order_relaxed)) [[unlikely]] { // FEAT-SGT-079 (S16): stamped with the job
                 V1GenBump(value, which);
@@ -1699,6 +1716,8 @@ private:
     /// (vk_rasterizer_native_map.cpp); set once, the first time S16 is seen in force (V1GenStart).
     static inline std::atomic<bool> g_v1_generations{false};
     static u64 V1GenRead(const std::atomic<u64>& value, u8 which);
+    static u64 V1GenReadBook(const std::atomic<u64>& value, u8 which); ///< V1GenRead, worked out from the book
+    static u64 V1GenKept(const std::atomic<u64>& value, u8 which); ///< the count before a later job's first bump
     static void V1GenBump(std::atomic<u64>& value, u8 which, u64 n = 1);
     static void V1GenBumpNoJob(std::atomic<u64>& value, u8 which); ///< FEAT-SGT-079 (free14)
     void V1GenStart();
@@ -1721,6 +1740,7 @@ private:
         return (granule * 0x9E3779B97F4A7C15ull) >> 52;
     }
     void StampBuffers(VAddr begin, VAddr end) {
+        map_changes_begun.fetch_add(1, std::memory_order_acq_rel); // FEAT-SGT-079: see MapsReady
         const u64 next = buffer_generation.Live() + 1; // the live count, whatever job this is
         const u64 first = begin >> BufferStampShift;
         const u64 last = (std::max(end, begin + 1) - 1) >> BufferStampShift;
@@ -1759,6 +1779,40 @@ private:
         const u64 seen = buffer_generation; // first: a change between the two says "no"
         return seen == buffer_generation.Live();
     }
+    /// Whether every change up to the count read before this is in the maps (a change moves the count
+    /// before it is made). Asked before a lookup whose answer is kept, by a draw without `mutex`;
+    /// under it nobody else is changing them.
+    bool MapsReady() const {
+        const u64 begun = map_changes_begun.load(std::memory_order_acquire); // first
+        return map_changes_done.load(std::memory_order_acquire) >= begun ||
+               !Native::LockTime::FreeLock::Unlocked();
+    }
+    std::atomic<u64> map_changes_begun{0}; ///< StampBuffers
+    std::atomic<u64> map_changes_done{0};  ///< an index made again: all begun before it are in it
+    void MapsChanged() {
+        if (map_change_depth != 0) return; // (OpenMapChange: another is still being made around this one)
+        map_changes_done.store(map_changes_begun.load(std::memory_order_relaxed), std::memory_order_release);
+    }
+    u32 map_change_depth = 0; ///< under `mutex`, as every change of the maps
+    /// Held over a change that makes others, or an index again, before it is in the maps itself: a
+    /// region's make drops the mirrors over it first.
+    struct OpenMapChange {
+        NativeRenderer& n;
+        explicit OpenMapChange(NativeRenderer& renderer) : n{renderer} {
+            ++n.map_change_depth;
+        }
+        ~OpenMapChange() {
+            --n.map_change_depth;
+            n.MapsChanged();
+        }
+        OpenMapChange(const OpenMapChange&) = delete;
+        OpenMapChange& operator=(const OpenMapChange&) = delete;
+    };
+    /// Whether what was remembered to be bound from the region (mirror) is bound from it for this
+    /// job: nothing to copy in first, and no later job made or filled it, or took pages of it
+    /// (FEAT-SGT-079 free34, 35, 37). Else the full lookup.
+    static bool RegionFresh(const Region& region);
+    static bool MirrorFresh(const Mirror& mirror);
     /// What moves every remembered range: the end of the per-frame memory, unmaps, the imported views
     /// (`views`; 0 for what binds none) and hard changes. A dropped region's or mirror's buffer goes
     /// later than its stamp, so its release (UnmarkedReleases) need not be in it.
@@ -1856,6 +1910,8 @@ private:
         if (Native::g_stamp_record.load(std::memory_order_relaxed)) [[unlikely]] {
             if (StampRecordMirror(mirror, frame)) return;
         }
+        // Read first: the line is shared, and nearly always has this frame already.
+        if (std::atomic_ref<u64>{mirror.used_frame}.load(std::memory_order_relaxed) == frame) return;
         // FEAT-SGT-079 (free7): a relaxed atomic store of the frame (both recorders store the same
         // frame; its readers take the larger stamp): no `mutex` needed for it in a free draw.
         if (Native::LockTime::FreeLock::Unlocked()) [[unlikely]] {
@@ -2130,6 +2186,9 @@ private:
     bool QuietPicture(Native::ImageEntry& entry, bool ask_layers = true);
     /// What a bind does for a sampled picture that is not quiet.
     void SettlePicture(Native::ImageEntry& entry);
+    /// FEAT-SGT-079 (free30): the picture's sources flag is clear for a later job's copy, not for this
+    /// job: its sources are looked at as of it (after QuietPicture read the flag).
+    bool SourcesTakenLater(const Native::ImageEntry& entry) const;
     /// FEAT-SGT-087: a stage's pictures and samplers for a draw: from the record of an earlier bind
     /// of the same T#s and S#s when it still holds, else by BindTextures (and recorded).
     bool BindPictures(const Shader::Info& stage, const AmdGpu::Regs& regs,
@@ -2186,6 +2245,8 @@ private:
     /// A view's, sampler's or buffer's heap slot (0: none, or the heap is full).
     u32 HeapSlot(BindlessHeap& heap, u64 handle, u32 kind);
     u64 SettleHeap(BindlessHeap& heap);
+    /// A list's table windows, free once the GPU ran it at `tick`.
+    void GiveBackTableWindows(std::vector<u32> windows, u64 tick);
     /// At the push: the slots looked up again when a handle was dropped since the bind, or a
     /// picture was swapped after it (true).
     bool SettleTables(DrawBindings& b);
@@ -2293,14 +2354,19 @@ private:
     /// A recorder's records, read in the order of the last frame's draws.
     struct VertexRecords {
         static constexpr u32 Count = 8192;
-        static constexpr u32 IndexSlots = Count * 2;
+        static constexpr u32 NumberBits = 13;
+        static_assert(Count == 1u << NumberBits);
+        static constexpr u32 IndexWays = 4, IndexSets = Count * 2 / IndexWays;
         static constexpr u32 None = ~0u;
         static constexpr size_t MaxOrder = 32768; ///< draws of a frame whose order is kept
         std::unique_ptr<VertexRecord[]> pool = std::make_unique<VertexRecord[]>(Count);
         /// The records of the last frame's draws and of this one's so far: tag << 32 | number.
         std::vector<u64> order_last, order_now;
         size_t cursor = 0; ///< the next in order_last
-        std::vector<u32> index = std::vector<u32>(IndexSlots, None); ///< by VertexKey (hashed)
+        /// By VertexKey's hash: a set of four side by side (16 bytes), each the hash's top bits over the
+        /// record's number. With one place a key, two keys on it threw each other out; the order of
+        /// the last frame hid that until chunks of draws began to change recorders.
+        std::vector<u32> index = std::vector<u32>(IndexSets * IndexWays, None);
         std::vector<u32> used = std::vector<u32>(Count, 0);          ///< frame of the last use
         std::vector<u32> place = std::vector<u32>(Count, None);      ///< first one in order_last
         u32 made = 0, hand = 0;
@@ -2314,6 +2380,50 @@ private:
         u32 count = 0;        ///< V#s
         u32 stale = None;     ///< its record, which no longer holds
         bool key_known = false;
+        static u64 Hash(const VertexKey& key) {
+            u64 mixed = key.lo ^ (key.index * 0x9E3779B97F4A7C15ull);
+            mixed ^= (u64(key.index_count) << 32 | key.pipeline) * 0x165667B19E3779F9ull;
+            mixed ^= mixed >> 29;
+            mixed *= 0xBF58476D1CE4E5B9ull;
+            mixed ^= mixed >> 32;
+            return mixed;
+        }
+        static u32 IndexEntry(u64 hash, u32 number) {
+            return u32(hash >> (32 + NumberBits)) << NumberBits | number;
+        }
+        u32* IndexSet(u64 hash) {
+            return &index[size_t(hash & (IndexSets - 1)) * IndexWays];
+        }
+        /// The record of `key` (its hash in `mixed`), or None.
+        u32 FindIndexed() {
+            const u32* const ways = IndexSet(mixed);
+            const u32 wanted = IndexEntry(mixed, 0);
+            for (u32 i = 0; i < IndexWays; ++i) {
+                const u32 number = ways[i] & (Count - 1);
+                if (ways[i] != None && (ways[i] & ~(Count - 1)) == wanted && pool[number].key == key) return number;
+            }
+            return None;
+        }
+        /// Files record `number`, which now holds `key`: over an empty place, one whose record was made
+        /// for another key since, or the one used longest ago.
+        void FileIndexed(u32 number, u32 now) {
+            u32* const ways = IndexSet(mixed);
+            const u32 entry = IndexEntry(mixed, number);
+            u32 pick = 0, pick_age = 0;
+            for (u32 i = 0; i < IndexWays; ++i) {
+                if (ways[i] == entry) return;
+                u32 age = None;
+                if (ways[i] != None) {
+                    const u32 other = ways[i] & (Count - 1);
+                    const u64 hash = Hash(pool[other].key);
+                    if (IndexSet(hash) == ways && IndexEntry(hash, other) == ways[i]) {
+                        age = std::min(now - used[other], None - 1);
+                    }
+                }
+                if (i == 0 || age > pick_age) pick = i, pick_age = age;
+            }
+            ways[pick] = entry;
+        }
     };
     /// PERF-GT7-060: a FIX-227 draw's reader pass, recorded after its run's barrier: what it
     /// binds and draws.
@@ -3096,10 +3206,6 @@ private:
     /// A block (page << 16 | offset / 256 << 4 | class) of at least `bytes` (~0u: none).
     u32 KeptAllocate(u32 bytes);
     void KeptRetire(u32 block);
-    /// FEAT-SGT-083: the retained draw whose bindings the draw being recorded binds.
-    PreparedDraw* binding_retained = nullptr;
-    bool binding_retained_verify = false; ///< its kept tables are built again and compared
-    bool binding_retained_m3 = false;     ///< M3: the draw being bound has a retained draw
     /// In PushBindless: the retained draw's kept tables put in the push block when they still
     /// hold (false: built again, then StoreKeptTables).
     bool PushKeptTables(PreparedDraw& kept, DrawBindings& b, const std::array<u64, 3>& inputs);
@@ -3524,7 +3630,16 @@ private:
             u64 list = 0, pass = 0;
         } last_draw;
         std::unique_ptr<VertexRecords> vertex_records; ///< FEAT-SGT-090 (made at the first use)
+        /// FEAT-SGT-083: the retained draw whose bindings the draw being recorded binds.
+        PreparedDraw* binding_retained = nullptr;
+        bool binding_retained_verify = false; ///< its kept tables are built again and compared
+        bool binding_retained_m3 = false;     ///< M3: the draw being bound has a retained draw
         bool pass_kept = false;   ///< FEAT-SGT-089: PassIsKept, of the draw being recorded
+        /// FEAT-SGT-089: moves whenever a picture is noted as written, a picture made of others is
+        /// brought up to date (it must be told of their next writes again), or metadata is cleared.
+        /// FEAT-SGT-079: by this recorder's own work. A pass is kept inside one list, whose jobs
+        /// follow each other without another recorder's between them.
+        Native::RelaxedField<u64> image_epoch{1};
         u64 setup_frame = 0;      ///< FEAT-SGT-088
         u32 setup_draws = 0;      ///< the frame's draws (from another number each), one in eight timed
         bool setup_timed = false; ///< this one is
@@ -4226,6 +4341,7 @@ private:
     /// Before the work's draw: a marker per bound picture whose upload or init the command
     /// thread has not met yet.
     void S5Uses(Stream& s, std::span<const Native::ImageEntry* const> bound);
+    static bool S5UseMarksOn();
     static u64 S5Id(const Native::ImageEntry* entry);
     static u64 S5Job();
     void ReportS5();
@@ -4635,9 +4751,6 @@ private:
     /// NAT-104: the write clock, and which version of its sources each subresource of a
     /// texture holds (by mip << 16 | layer).
     std::atomic<u64> write_clock{0}; // FEAT-SGT-079 (free2): see NextWriteVersion
-    /// FEAT-SGT-089: moves whenever a picture is noted as written, a picture made of others is
-    /// brought up to date (it must be told of their next writes again), or metadata is cleared.
-    std::atomic<u64> image_epoch{1}; // FEAT-SGT-079: several recorders move it
     std::unordered_map<const Native::ImageEntry*, std::unordered_map<u32, u64>> held_versions;
 
     /// FEAT-SGT-079 (SHADGT_RECORDER_B_VERSIONS): write versions from the game-command thread's
@@ -5014,6 +5127,7 @@ private:
     void WbHint(const std::vector<Native::ImageEntry*>& queue) {
         if (&queue == &writebacks) {
             wb_shared_hint = true;
+            merge_follow.wb_shared.store(true, std::memory_order_release);
         } else if (t_ctx && &queue == &t_ctx->writebacks) {
             t_ctx->wb_own_hint = true;
         }

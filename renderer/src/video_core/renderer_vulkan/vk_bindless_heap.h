@@ -88,10 +88,13 @@ public:
     /// Slots looked up from here on hold while SlotsHold(it) says so.
     u64 Settle(u64 current_tick, bool& died);
 
-    /// A window slot over buffer [offset, offset + range), freed once retire_tick is done
-    /// (0: the heap is full).
-    u32 TableWindow(vk::Buffer buffer, u64 offset, u64 range, u64 retire_tick,
+    /// A window slot over buffer [offset, offset + range) (0: the heap is full). The list whose
+    /// tables it holds gives it back (GiveBackWindows): a recorder does not know the tick its list
+    /// will run at, others' lists may go first (FEAT-SGT-079).
+    u32 TableWindow(vk::Buffer buffer, u64 offset, u64 range, u64 current_tick,
                     const std::function<bool(u64)>& tick_done);
+    /// The windows of a list that runs at `tick`: free once the GPU ran it.
+    void GiveBackWindows(std::span<const u32> windows, u64 tick);
 
     /// FEAT-SGT-083: a window slot over buffer [offset, offset + range) that is never freed (the
     /// retained draws' table pages, which live as long as the renderer). 0: the heap is full.

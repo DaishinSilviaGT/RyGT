@@ -271,6 +271,7 @@ void NativeRenderer::FlushWritebacks() {
         NativeRenderer& r;
         ~Hints() {
             r.wb_shared_hint = !r.writebacks.empty();
+            r.merge_follow.wb_shared.store(!r.writebacks.empty(), std::memory_order_release); // after S5's count
             r.Ctx().wb_own_hint = !r.Ctx().writebacks.empty();
         }
     } hints{*this};
@@ -910,15 +911,22 @@ void NativeRenderer::PrepareImages(std::span<const Native::ImageEntry* const> sa
     const bool init = InitsPending(Ctx().stream); // FEAT-SGT-079 (S6): see there
     trace.Next(1);
     registry->SetUploadFrame(frame); // PERF-GTS-384
-    // FEAT-SGT-079: the books below take the pictures as one list.
+    // FEAT-SGT-079: the books below take the pictures as one list, made only when they ask.
     const bool s5 = s5_books.load(std::memory_order_relaxed) != nullptr; // FEAT-SGT-079 (S5)
-    std::vector<const Native::ImageEntry*> bound;
-    if (s5 || S8()) [[unlikely]] {
-        bound.reserve(sampled.size() + stored.size());
-        bound.insert(bound.end(), sampled.begin(), sampled.end());
-        bound.insert(bound.end(), stored.begin(), stored.end());
+    boost::container::small_vector<const Native::ImageEntry*, 64> bound;
+    const auto all_bound = [&]() -> std::span<const Native::ImageEntry* const> {
+        if (bound.empty()) {
+            bound.insert(bound.end(), sampled.begin(), sampled.end());
+            bound.insert(bound.end(), stored.begin(), stored.end());
+        }
+        return {bound.data(), bound.size()};
+    };
+    const auto tickets_open = [] {
+        return Native::ImageRegistry::s7_open_tickets.load(std::memory_order_acquire) != 0;
+    };
+    if (S8() && Native::ImageRegistry::s8_waiting.load(std::memory_order_acquire) != 0) [[unlikely]] {
+        S8Uses(all_bound()); // FEAT-SGT-079 (S8): the sequencer's way back first
     }
-    if (S8()) [[unlikely]] S8Uses(bound); // FEAT-SGT-079 (S8): the sequencer's way back first
     // PERF-SGT-467
     const auto stale = [&](const Native::ImageEntry* entry) {
         return entry && entry->from_cpu && registry->UploadDue(*entry);
@@ -926,9 +934,12 @@ void NativeRenderer::PrepareImages(std::span<const Native::ImageEntry* const> sa
     const bool uploads = std::ranges::any_of(sampled, stale) ||
                          std::ranges::any_of(stored, stale) || registry->HasPendingUploads();
     std::vector<std::shared_ptr<Native::UploadTicket>> s7_open; // FEAT-SGT-079 (S7)
-    if (s5 && S7()) [[unlikely]] S7Collect(Ctx().stream, bound, s7_open);
+    if (s5 && S7()) [[unlikely]] {
+        S7Collect(Ctx().stream, tickets_open() ? all_bound() : std::span<const Native::ImageEntry* const>{},
+                  s7_open);
+    }
     if (!init && !uploads && s7_open.empty()) {
-        if (s5) [[unlikely]] S5Uses(Ctx().stream, bound);
+        if (s5 && (tickets_open() || S5UseMarksOn())) [[unlikely]] S5Uses(Ctx().stream, all_bound());
         return;
     }
     Native::LockTime::NoteFreeRead(Native::LockTime::FreePrepareWork); // FEAT-SGT-079 (free1)
@@ -974,7 +985,7 @@ void NativeRenderer::PrepareImages(std::span<const Native::ImageEntry* const> sa
     if (s5) [[unlikely]] { // FEAT-SGT-079 (S5): after the inits and uploads, before the work
         S5Inited(s, s5_inited);
         S5Uploaded(s);
-        S5Uses(s, bound);
+        S5Uses(s, all_bound());
     }
 }
 
@@ -1222,7 +1233,15 @@ struct NativeRenderer::S5Books {
             S8Discard(t);
         } else if (s8 && !t.staging) {
             // FEAT-SGT-079 (S8): due, but a hash only: the next use marks the picture stale again.
-            t.back->s8_restale.store(true, std::memory_order_release);
+            // Counted for its next use (S8Restale), or its end (~ImageEntry): whoever clears the mark
+            // takes the count back. This does, for a picture that is gone already.
+            if (!t.back->s8_restale.exchange(true, std::memory_order_acq_rel)) {
+                auto& waiting = Native::ImageRegistry::s8_waiting;
+                waiting.fetch_add(1, std::memory_order_acq_rel);
+                if (t.back.use_count() == 1 && t.back->s8_restale.exchange(false, std::memory_order_acq_rel)) {
+                    waiting.fetch_sub(1, std::memory_order_acq_rel);
+                }
+            }
             s8_back.fetch_add(1, std::memory_order_relaxed);
             s8_due_old_not.fetch_add(1, std::memory_order_relaxed);
         } else {
@@ -1260,6 +1279,7 @@ struct NativeRenderer::S5Books {
         }
         (taker ? s7_same : s7_earlier).fetch_add(1, std::memory_order_relaxed);
         t.met.store(true, std::memory_order_release);
+        Native::ImageRegistry::s7_open_tickets.fetch_sub(1, std::memory_order_acq_rel);
         // FEAT-SGT-079 (free25c): its buffers go now, from the sequencer (the device frees them once the
         // GPU ran what it recorded here and before); later points do nothing.
         t.owned_staging.reset();
@@ -1403,9 +1423,23 @@ namespace {
 std::shared_ptr<Native::UploadTicket> OpenTicket(Native::ImageEntry& entry); // FEAT-SGT-079 (free28)
 } // namespace
 
+bool NativeRenderer::S5UseMarksOn() {
+    // The books' check "a user replayed before its upload (its image's init)": a look at every picture
+    // of every draw, for two counts. SHADGT_RECORDER_B_USE_MARKS=1 turns it on.
+    static const bool on = [] {
+        const char* env = std::getenv("SHADGT_RECORDER_B_USE_MARKS");
+        return env && env[0] == '1';
+    }();
+    return on;
+}
+
 void NativeRenderer::S5Uses(Stream& s, std::span<const Native::ImageEntry* const> bound) {
     S5Books* const books = s5_books.load(std::memory_order_relaxed);
     if (!books || bound.empty() || !s.list) {
+        return;
+    }
+    const bool marks = S5UseMarksOn();
+    if (!marks && Native::ImageRegistry::s7_open_tickets.load(std::memory_order_acquire) == 0) {
         return;
     }
     constexpr u64 mask = S5Books::TableSize - 1;
@@ -1438,6 +1472,7 @@ void NativeRenderer::S5Uses(Stream& s, std::span<const Native::ImageEntry* const
             ForgetBindings(s);
         }
     }
+    if (!marks) return;
     u64 key = ~u64{0};
     for (std::size_t i = 0; i < bound.size(); ++i) {
         const Native::ImageEntry* entry = bound[i];
@@ -1718,6 +1753,7 @@ void NativeRenderer::S7Point(Stream& s, std::shared_ptr<Native::UploadTicket> ti
 }
 
 void NativeRenderer::S7Uses(Stream& s, std::span<const Native::ImageEntry* const> bound) {
+    if (Native::ImageRegistry::s7_open_tickets.load(std::memory_order_acquire) == 0) bound = {};
     std::vector<std::shared_ptr<Native::UploadTicket>> open;
     S7Collect(s, bound, open);
     if (open.empty() || !s.list || !s.cmd.Ring()) {

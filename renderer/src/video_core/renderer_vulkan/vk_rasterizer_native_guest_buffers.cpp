@@ -368,17 +368,8 @@ std::optional<std::pair<vk::Buffer, u64>> NativeRenderer::GuestBuffer(VAddr addr
         }
         const bool mirror_allowed = memo.generation == buffer_generation &&
             (!memo_m || MirrorOutsideCpuStacks(memo_m->begin, memo_m->end));
-        const bool fresh =
-            mirror_allowed && memo.generation == buffer_generation &&
-            (!memo_r || !memo_r->dirty_any.Any()) && // FEAT-SGT-079: no lock
-            (!memo_r || !memo_r->flush_current_any.Any()) && // PERF-GT7-262: held marks there go
-            (!memo_m || !memo_m->dirty_any.Any()) &&
-            (!memo_m || !MirrorFilledLater(*memo_m)) && // FEAT-SGT-079 (free34): the full lookup reads it in place
-            (!memo_r || !RegionMadeLater(*memo_r)) && // FEAT-SGT-079 (free35): the full lookup (writes noted, reads as of the job)
-            (!memo_r || !Native::LockTime::Free37TakeOn() || [&] { // FEAT-SGT-079 (free37): pages a later job took: the full lookup
-                const u64 job = ClearedMetaJob();
-                return job == 0 || std::atomic_ref<u64>{memo_r->take_job}.load(std::memory_order_relaxed) <= job;
-            }());
+        const bool fresh = mirror_allowed && memo.generation == buffer_generation &&
+                           (!memo_r || RegionFresh(*memo_r)) && (!memo_m || MirrorFresh(*memo_m));
         if (!fresh && memo_r && Native::LockTime::Timed() && RegionMadeLater(*memo_r)) { // FEAT-SGT-079 (free36): counting only
             memo_later_reroutes.fetch_add(1, std::memory_order_relaxed);
         }
@@ -429,6 +420,11 @@ std::optional<std::pair<vk::Buffer, u64>> NativeRenderer::GuestBuffer(VAddr addr
     // FEAT-SGT-079 (free14): a buffer released while the lookup ran may be its answer, and the
     // generation read for the memo below is already past that release: not remembered then.
     const u64 releases_before = release_bumped.load(std::memory_order_acquire);
+    // Nor when another thread changed the maps while it ran, or was changing them as it began (the
+    // lookup may wait for `mutex` with a region in hand that is taken out meanwhile): the generation
+    // read below would stand for a change the answer does not know of.
+    const bool maps_ready = MapsReady();
+    const u64 live_before = buffer_generation.Live(), own_before = RecorderCounter::t_own;
     const auto result = GuestBufferLookup(address, size, write, mirror, copy_small);
     // FEAT-SGT-079 (free47, SHADGT_RECORDER_B_MEMO_MARKED=1): an answer that may be remembered is marked
     // before the generations and the release count are read: a release of it either finds the mark and
@@ -437,6 +433,8 @@ std::optional<std::pair<vk::Buffer, u64>> NativeRenderer::GuestBuffer(VAddr addr
     // The generations first, then the count (a release counts before it bumps them).
     const u64 generation_after = buffer_generation, hard_after = buffer_hard_generation;
     const bool released_meanwhile = release_bumped.load(std::memory_order_acquire) != releases_before;
+    const bool changed_meanwhile =
+        !maps_ready || buffer_generation.Live() - live_before != RecorderCounter::t_own - own_before;
     t_guest_path = Ctx().last_bound == Bound::Region   ? "GuestBuffer: full lookup, a region"
                    : Ctx().last_bound == Bound::Mirror ? "GuestBuffer: full lookup, a mirror"
                                                        : "GuestBuffer: full lookup, in place or a copy"; // FEAT-SGT-079 (free14)
@@ -459,7 +457,7 @@ std::optional<std::pair<vk::Buffer, u64>> NativeRenderer::GuestBuffer(VAddr addr
         Ctx().last_mirror = Ctx().memo_mirror; // OPT-004
     }
     if (result && Ctx().memo_kind != MemoKind::None && result->second <= BufferMemo::OffsetMask &&
-        !released_meanwhile) {
+        !released_meanwhile && !changed_meanwhile) {
         // PERF-SGT-018: a mirror's pointer only when the lookup's kind says mirror, a region's only
         // for a region, as the two separate fields held them.
         Region* const keep_region = Ctx().memo_region;
@@ -485,6 +483,21 @@ std::optional<std::pair<vk::Buffer, u64>> NativeRenderer::GuestBuffer(VAddr addr
                                                                              nullptr, nullptr)});
     }
     return result;
+}
+
+bool NativeRenderer::RegionFresh(const Region& region) {
+    if (region.dirty_any.Any() ||                  // FEAT-SGT-079: no lock
+        region.flush_current_any.Any() ||          // PERF-GT7-262: held marks there go
+        RegionMadeLater(region)) {                 // free35: writes noted, reads as of the job
+        return false;
+    }
+    if (!Native::LockTime::Free37TakeOn()) return true; // free37: pages a later job took
+    const u64 job = ClearedMetaJob();
+    return job == 0 || std::atomic_ref<u64>{const_cast<u64&>(region.take_job)}.load(std::memory_order_relaxed) <= job;
+}
+
+bool NativeRenderer::MirrorFresh(const Mirror& mirror) {
+    return !mirror.dirty_any.Any() && !MirrorFilledLater(mirror); // free34: else read in place
 }
 
 // PERF-SGT-120 (on by default; SHADGT_NATIVE_BUFFER_ORDER=0 turns it off). GT7 Tokyo replay,

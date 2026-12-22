@@ -380,16 +380,20 @@ bool BindlessHeap::Slots(std::span<const u64> handles, std::span<const u8> kinds
     return died;
 }
 
-u32 BindlessHeap::TableWindow(vk::Buffer buffer, u64 offset, u64 range, u64 retire_tick,
+void BindlessHeap::GiveBackWindows(std::span<const u32> windows, u64 tick) {
+    if (windows.empty()) return;
+    std::scoped_lock lock{mutex};
+    for (const u32 slot : windows) retiring[Window].emplace_back(tick, slot);
+}
+
+u32 BindlessHeap::TableWindow(vk::Buffer buffer, u64 offset, u64 range, u64 current_tick,
                               const std::function<bool(u64)>& tick_done) {
     std::scoped_lock lock{mutex};
-    const u32 slot = Allocate(Window, retire_tick, tick_done);
+    const u32 slot = Allocate(Window, current_tick, tick_done);
     if (slot == 0) {
         ++stats.full;
         return 0;
     }
-    // Free again once the list that reads it ran (the list open now, at retire_tick).
-    retiring[Window].emplace_back(retire_tick, slot);
     const vk::DescriptorBufferInfo info{buffer, offset, range};
     const vk::WriteDescriptorSet write{.dstSet = set,
                                        .dstBinding = u32(Window),

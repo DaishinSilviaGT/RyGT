@@ -653,7 +653,7 @@ bool NativeRenderer::MetaClearDispatch(const Shader::Info& cs) {
         const VAddr address = desc.GetSharp(cs).base_address;
         if (!desc.IsSpecial() && desc.is_written && KnownMeta(address)) {
             NoteClearedMeta(address, true); // FEAT-SGT-079 (free6): under its own lock (free39: from a dispatch)
-            ++image_epoch; // FEAT-SGT-089
+            ++Ctx().image_epoch; // FEAT-SGT-089
             cleared = true;
             if (r.FrameDumpActive()) {
                 r.FrameDumpEvent(fmt::format("dispatch: metadata clear {:#x}", address));

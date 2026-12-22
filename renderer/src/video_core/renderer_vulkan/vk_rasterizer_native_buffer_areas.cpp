@@ -124,7 +124,11 @@ u64 NativeRenderer::AreaStamp(bool open) const {
 NativeRenderer::BufferArea* NativeRenderer::MakeArea(BufferAreas& areas, u32 kind, VAddr base, u64 size,
                                                      u64 stamp, u16& index) {
     if (base < ArenaBegin || base + size > ArenaEnd) return nullptr;
-    if (!RangeSettled()) return nullptr; // FEAT-SGT-079: the maps have a later job's change in them
+    // FEAT-SGT-079: not with a later job's change in the maps, or one half made. The indexes are read
+    // under their lock by a draw without `mutex` (let go before the view is asked for).
+    std::shared_lock<Native::LockTime::LeafSharedMutex> map_lock{buffer_map_mutex, std::defer_lock};
+    if (Native::LockTime::FreeLock::Unlocked()) map_lock.lock();
+    if (!MapsReady() || !RangeSettled()) return nullptr;
     const VAddr to = base + size;
     BufferArea made{};
     made.stamp = stamp;
@@ -179,6 +183,7 @@ NativeRenderer::BufferArea* NativeRenderer::MakeArea(BufferAreas& areas, u32 kin
                 made.mirror = mirror_ptrs[mirror - 1];
             } else {
                 if (!gap(mirror_begins, mirror_ends, mirror)) return nullptr;
+                if (map_lock.owns_lock()) map_lock.unlock();
                 auto* const direct = r.buffer_cache.GetDirectMemory();
                 const auto found = direct ? direct->FindBuffer(base, size) : std::nullopt;
                 if (!found) return nullptr;
@@ -398,6 +403,7 @@ bool NativeRenderer::BindPlannedBuffers(const Shader::Info& stage, const AmdGpu:
         VAddr base = 0, records = 0;
         u32 kind = BufferArea::NoKind;
         u64 stamp = 0; // (0: no area asked)
+        bool ready = false; // FEAT-SGT-079: MapsReady then
         // Where the buffer is bound, into `out` (false: BindBuffers says).
         const auto answer = [&]() -> bool {
             // As BindBuffers' rows.
@@ -478,6 +484,7 @@ bool NativeRenderer::BindPlannedBuffers(const Shader::Info& stage, const AmdGpu:
                 return false;
             }
             stamp = AreaStamp(open);
+            ready = !open || MapsReady();
             u16& index = areas.index[BufferAreas::Place(kind, base)];
             BufferArea* area = &areas.areas[index];
             if (!area->Holds(kind, base, size, stamp)) {
@@ -538,14 +545,14 @@ bool NativeRenderer::BindPlannedBuffers(const Shader::Info& stage, const AmdGpu:
                 }
                 if (area->way == BufferArea::InMirror) {
                     Mirror& mirror = *area->mirror;
-                    if (!mirror.dirty_pages.empty() || !MirrorOutsideCpuStacks(mirror.begin, mirror.end)) {
+                    if (!MirrorFresh(mirror) || !MirrorOutsideCpuStacks(mirror.begin, mirror.end)) {
                         areas.Count(Native::MemoAreaOldPending);
                         return false;
                     }
-                    if (mirror.used_frame != frame) mirror.used_frame = frame;
+                    MirrorStamp(mirror);
                     areas.Count(Native::MemoAreaMirror);
                 } else {
-                    if (!area->region->dirty_pages.empty()) {
+                    if (!RegionFresh(*area->region)) {
                         areas.Count(Native::MemoAreaOldPending);
                         return false;
                     }
@@ -602,7 +609,7 @@ bool NativeRenderer::BindPlannedBuffers(const Shader::Info& stage, const AmdGpu:
             const size_t places = b.buffer_places.size(), infos = b.buffers.size();
             const VAddr records_before = b.diag_records;
             BindBuffers(stage, regs, false, binding, b, i, i + 1);
-            const bool learn = !answered && kind >= BufferArea::OpenView && kind != BufferArea::NoKind;
+            const bool learn = !answered && ready && kind >= BufferArea::OpenView && kind != BufferArea::NoKind;
             if (!answered && !learn) continue;
             const u32 offset = at < b.push.buf_offsets.size() ? b.push.buf_offsets[at] : 0u;
             const PlannedBuffer bound = LastBuffer(b, table_set, offset);
@@ -768,7 +775,11 @@ void NativeRenderer::SetLean(bool on, bool check) {
 // and drop some of the pictures that went idle in on turns: the first makes the difference shown too
 // small, the second that of the idle pictures too large (the phases show those).
 void NativeRenderer::BufferAreasFrame() {
-    if (BufferAreas* const areas = Ctx().buffer_areas.get()) {
+    // FEAT-SGT-079: every recorder's (the other threads' are at rest: BufferOrderFrame).
+    for (RecordContext* const context : {&main_record_context, b_record_context.get(), more_contexts[2].get(),
+                                         more_contexts[3].get()}) {
+        BufferAreas* const areas = context ? context->buffer_areas.get() : nullptr;
+        if (!areas) continue;
         for (u32 i = 0; i < areas->counts.size(); ++i) {
             if (areas->counts[i]) {
                 Native::MemoCount(Native::MemoCounter(Native::MemoAreaFirst + i), areas->counts[i]);

@@ -425,7 +425,7 @@ bool NativeRenderer::PassIsKept(const AmdGpu::Regs& regs, const GraphicsPipeline
     if (kept.frame != frame || kept.list != s.serial) {
         return no(Native::MemoPassList);
     }
-    if (kept.written != image_epoch) {
+    if (kept.written != Ctx().image_epoch) {
         return no(Native::MemoPassWritten);
     }
     const TargetsMemo& m = Ctx().targets_memo;
@@ -465,7 +465,7 @@ bool NativeRenderer::PassIsKept(const AmdGpu::Regs& regs, const GraphicsPipeline
 
 bool NativeRenderer::PassStillKept(const Targets& targets) {
     const auto& kept = Ctx().stream.kept_pass;
-    if (!Ctx().pass_kept || kept.written != image_epoch || kept.depth != targets.depth ||
+    if (!Ctx().pass_kept || kept.written != Ctx().image_epoch || kept.depth != targets.depth ||
         kept.colors != targets.colors ||
         std::memcmp(&kept.color_ranges, &targets.color_ranges, sizeof(kept.color_ranges)) != 0 ||
         Ctx().targets_memo.generation !=
@@ -491,7 +491,7 @@ bool NativeRenderer::WritesAlreadyNoted(const Targets& targets) {
     if (kept.pass != s.pass_serial || kept.list != s.serial || !s.rendering) {
         return no(Native::MemoNotePass);
     }
-    if (kept.written != image_epoch) {
+    if (kept.written != Ctx().image_epoch) {
         return no(Native::MemoNoteWritten);
     }
     if (kept.depth != targets.depth || kept.colors != targets.colors ||
@@ -515,7 +515,7 @@ void NativeRenderer::KeepPass(const Targets& targets, bool whole) {
     kept.frame = frame;
     kept.list = s.serial;
     kept.pass = s.pass_serial;
-    kept.written = image_epoch;
+    kept.written = Ctx().image_epoch;
     kept.memo = m.serial;
     kept.depth = targets.depth;
     kept.colors = targets.colors;
@@ -541,10 +541,10 @@ bool NativeRenderer::ResolveTargets(const AmdGpu::Regs& regs, const GraphicsPipe
         }
         const Targets kept = Ctx().targets_memo.targets;
         const u64 recorded = Ctx().stream.resource_recording_serial;
-        const u64 written = image_epoch;
+        const u64 written = Ctx().image_epoch;
         const bool found = TargetsFromMemo(regs, pipeline, out);
         const bool same = found && recorded == Ctx().stream.resource_recording_serial &&
-                          written == image_epoch && out.state == kept.state &&
+                          written == Ctx().image_epoch && out.state == kept.state &&
                           out.colors == kept.colors && out.depth == kept.depth &&
                           out.color_formats == kept.color_formats &&
                           std::memcmp(&out.color_ranges, &kept.color_ranges,
@@ -558,7 +558,7 @@ bool NativeRenderer::ResolveTargets(const AmdGpu::Regs& regs, const GraphicsPipe
                             "FEAT-SGT-089: kept targets are not the draw's: found {}, recorded {}, "
                             "written {}, state {}, pictures {}",
                             found, recorded != Ctx().stream.resource_recording_serial,
-                            written != image_epoch, out.state == kept.state,
+                            written != Ctx().image_epoch, out.state == kept.state,
                             out.colors == kept.colors && out.depth == kept.depth);
             }
         }
@@ -794,14 +794,16 @@ bool NativeRenderer::ResolveTargets(const AmdGpu::Regs& regs, const GraphicsPipe
         m.db_extent = r.liverpool->DrawDbExtent();
         m.htile_meta = htile_meta;
         m.targets = out;
-        // FEAT-SGT-089: remembered without this draw's clears (each draw has its own).
+        // FEAT-SGT-089: remembered without this draw's clears (each draw has its own). FEAT-SGT-079
+        // (free13): but for the value of one the sequencer decides on as the pass begins (clear_if):
+        // every draw of the pass has it, and a kept one without it would not be of the same pass.
         for (auto& attachment : m.targets.state.color_attachments) {
             attachment.is_clear = false;
-            attachment.clear_value = std::array<u32, 4>{};
+            if (attachment.clear_if == 0) attachment.clear_value = std::array<u32, 4>{};
         }
         auto& depth = m.targets.state.depth_stencil_attachment;
         depth.depth_clear = depth.stencil_clear = false;
-        depth.clear_value = {};
+        if (depth.clear_if == 0) depth.clear_value = {};
     }
     return true;
 }
@@ -1029,6 +1031,8 @@ void NativeRenderer::BindStagesNow(std::span<const Shader::Info* const> stages,
             Native::MemoCount(Native::MemoBufStages);
         }
     }
+    // FEAT-SGT-079 (HITS): the pictures' stamps go in one record for the draw.
+    std::optional<HitRun> hit_run{std::in_place, *this};
     for (u32 i = 0; i < stages.size(); ++i) {
         if (const auto* stage = stages[i]; stage && !(i == 0 && pixel_kept)) {
             auto texture_binding = plans[i].textures;
@@ -1047,6 +1051,7 @@ void NativeRenderer::BindStagesNow(std::span<const Shader::Info* const> stages,
             }
         }
     }
+    hit_run.reset();
     if (note_pixel && !b.failed) {
         noted.run = r.Rec().pixel_run;
         noted.stage = pixel;

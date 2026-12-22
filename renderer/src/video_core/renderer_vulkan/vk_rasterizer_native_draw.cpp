@@ -1271,9 +1271,9 @@ void NativeRenderer::RecordDraw(bool is_indexed, u32 index_offset, const Indirec
         PreparedDraw* p;
         ~GiveBack() {
             n.Ctx().binding_prepared = nullptr; // FEAT-SGT-022
-            n.binding_retained = nullptr; // FEAT-SGT-083
-            n.binding_retained_verify = false;
-            n.binding_retained_m3 = false;
+            n.Ctx().binding_retained = nullptr; // FEAT-SGT-083
+            n.Ctx().binding_retained_verify = false;
+            n.Ctx().binding_retained_m3 = false;
             if (p) {
                 n.FreePrepared(p);
             }
@@ -2425,8 +2425,8 @@ void NativeRenderer::RecordDraw(bool is_indexed, u32 index_offset, const Indirec
             retained_draw->image_generation = retained_generation;
             retained_draw->buffer_seq = buffer_freshness_seq;
             retained_draw->retained_frame = frame;
-            binding_retained = retained_draw; // its kept tables (PushBindless)
-            binding_retained_verify = retained_verify;
+            Ctx().binding_retained = retained_draw; // its kept tables (PushBindless)
+            Ctx().binding_retained_verify = retained_verify;
         }
     }
     DrawBindings& b = from_prepared ? prepared->bindings : NextBindings();
@@ -2584,7 +2584,7 @@ void NativeRenderer::RecordDraw(bool is_indexed, u32 index_offset, const Indirec
         bind_stages(false);
     }
     if (retained_tag && !retained_m2) SweepRetained(); // the report
-    binding_retained_m3 = retained_m3_hit; // (PushBindless's timer)
+    Ctx().binding_retained_m3 = retained_m3_hit; // (PushBindless's timer)
     if (retained_timed && !retained_verify) { // FEAT-SGT-083: what a retained hit costs against a full bind
         const u32 slot = retained_m3_hit || (from_prepared && retained_draw) ? 0 : 1;
         retained.bind_ns[slot] += u64(std::chrono::duration_cast<std::chrono::nanoseconds>(
@@ -2789,7 +2789,9 @@ void NativeRenderer::RecordDraw(bool is_indexed, u32 index_offset, const Indirec
     // FEAT-SGT-079 (free19): 1 in n draws, the first vertex stream as the GPU reads it here against guest
     // memory now (VertexCheckEvery; at a configured FREE of 2 or 3). Not HUD draws (its Begin would split
     // their batch) nor indirect ones.
-    if (!indirect && !hud_mirrored) CheckVertexBytes(*pipeline, *vi);
+    // Nor one bound from a vertex record (FEAT-SGT-090): vertex_index then has its indices only, the rest
+    // is an earlier draw's, whose buffers may be gone.
+    if (!indirect && !hud_mirrored && !vertex_record) CheckVertexBytes(*pipeline, *vi);
     // DLSS-GT7-001: in a frame left as the game draws it, a HUD draw goes into the display in the
     // main list as the game draws it, and into the HUD pictures in two lists of their own that
     // run after the main one: consecutive HUD draws then stay in one pass each, instead of
@@ -5083,7 +5085,8 @@ void NativeRenderer::RecordDraw(bool is_indexed, u32 index_offset, const Indirec
             const auto* vs = pipeline->GetStages()[u32(Shader::SwStage::Vertex)];
             const auto* fs = pipeline->GetStages()[u32(Shader::SwStage::Fragment)];
             LostBook::NotePipe(std::hash<GraphicsPipelineKey>{}(pipeline->GetGraphicsKey()), vs ? vs->pgm_hash : 0,
-                               fs ? fs->pgm_hash : 0, vi->check_index_base, vi->check_index_bytes);
+                               fs ? fs->pgm_hash : 0, vertex_record ? 0 : vi->check_index_base, // (a record's: not known)
+                               vertex_record ? 0 : vi->check_index_bytes);
         }
         if (indirect) {
             RecordIndirect(*indirect, *arguments, is_indexed); // NAT-161

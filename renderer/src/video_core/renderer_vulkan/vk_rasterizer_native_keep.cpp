@@ -69,7 +69,9 @@ bool NativeRenderer::KeepAllowed() const {
     static constexpr bool allowed = false; // debug builds watch every bind
 #endif
     using std::memory_order_relaxed;
-    return allowed && Native::g_keep_draws.load(memory_order_relaxed) && !CtxBinder() && !Ctx().active_slots &&
+    // FEAT-SGT-079: not with several recorders. What stands between two draws of one is looked at as if
+    // nobody else recorded (the sources a later job took, the write-backs queued, the write sorts).
+    return allowed && Native::g_keep_draws.load(memory_order_relaxed) && !r.liverpool->SecondQueueOn() && !CtxBinder() && !Ctx().active_slots &&
            !one_off_observer && read_clean_sources && !Ctx().widen_flat && !per_frame_drop_due &&
            Native::DirectTablesOn() &&
            Native::PictureSetsOn() && (Common::BufferParts() & Common::BufferPlans) &&

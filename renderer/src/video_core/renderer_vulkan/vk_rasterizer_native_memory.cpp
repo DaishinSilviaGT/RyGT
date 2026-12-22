@@ -88,7 +88,7 @@ void NativeRenderer::FillBuffer(VAddr address, u32 num_bytes, u32 value, bool is
     }
     if (meta) {
         NoteClearedMeta(address); // a CMASK/HTILE cleared by the CP (FEAT-SGT-079 free6: own lock)
-        ++image_epoch;                // FEAT-SGT-089
+        ++Ctx().image_epoch;                // FEAT-SGT-089
         NATIVE_DIAGNOSTIC(++stats.meta_clears);
     }
     RecordRegionWriteback(writeback);

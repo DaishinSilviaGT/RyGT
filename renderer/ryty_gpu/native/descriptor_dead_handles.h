@@ -74,6 +74,19 @@ inline std::shared_mutex dead_mutex;
 inline std::array<std::unordered_map<std::uint64_t, DeadInfo>, 3> dead; ///< [0] buffers, [1] image views, [2] images
 inline std::array<std::unordered_map<std::uint64_t, DeadInfo>, 3> retiring; ///< free14: unlinked, not destroyed yet
 enum DeadKind : int { DeadBuffer = 0, DeadView = 1, DeadImage = 2, DeadOther = -1 };
+/// How many handles of the dead sets fall into each slot, so that "not dead", the answer of nearly
+/// every check, takes one load: the sets' lock was taken by every recorder at every handle bound, on
+/// one line. Counted under the lock, before the handle is destroyed.
+inline constexpr std::uint32_t DeadSlotBits = 15;
+inline std::array<std::array<std::atomic<std::uint16_t>, std::size_t{1} << DeadSlotBits>, 3> dead_slots{};
+inline std::atomic<std::uint16_t>& DeadSlot(std::uint64_t value, int kind) {
+    return dead_slots[kind][(value * 0x9E3779B97F4A7C15ull) >> (64 - DeadSlotBits)];
+}
+/// False: not in the dead set (or not tracked). True: ask IsDead.
+inline bool MayBeDead(std::uint64_t value, int kind) {
+    return value != 0 && kind >= 0 && track.load(std::memory_order_relaxed) &&
+           DeadSlot(value, kind).load(std::memory_order_acquire) != 0;
+}
 template <class Handle>
 constexpr int KindOf() {
     if constexpr (std::is_same_v<Handle, VkBuffer_T*>) return DeadBuffer;
@@ -127,7 +140,10 @@ void Note(Handle handle) {
             destroy.serial = destroy_serial.fetch_add(1, std::memory_order_relaxed) + 1;
             std::unique_lock lock{dead_mutex};
             auto& set = dead[KindOf<Handle>()];
-            if (set.size() >= (1u << 20)) set.clear(); // bounded: the oldest are forgotten at once
+            if (set.size() >= (1u << 20)) { // bounded: the oldest are forgotten at once
+                set.clear();
+                for (auto& slot : dead_slots[KindOf<Handle>()]) slot.store(0, std::memory_order_release);
+            }
             auto& side = retiring[KindOf<Handle>()];
             DeadInfo info{};
             if (const auto it = side.find(value); it != side.end()) {
@@ -140,7 +156,9 @@ void Note(Handle handle) {
             info.taken = destroy.taken;
             info.thread = destroy.thread;
             info.owner = destroy.owner;
-            set[value] = info;
+            if (set.insert_or_assign(value, info).second) {
+                DeadSlot(value, KindOf<Handle>()).fetch_add(1, std::memory_order_release);
+            }
         }
     }
     release();
@@ -168,14 +186,16 @@ void Born(Handle handle) {
         if (!dead[KindOf<Handle>()].contains(value) && !retiring[KindOf<Handle>()].contains(value)) return;
     }
     std::unique_lock lock{dead_mutex};
-    dead[KindOf<Handle>()].erase(value);
+    if (dead[KindOf<Handle>()].erase(value) != 0) {
+        DeadSlot(value, KindOf<Handle>()).fetch_sub(1, std::memory_order_release);
+    }
     retiring[KindOf<Handle>()].erase(value); // free14: a side entry of an earlier object
 }
 
 /// free13: whether a buffer (kind 0) or image view (kind 1) was destroyed and not made again (as
 /// far as the sites tell).
 inline bool IsDead(std::uint64_t value, int kind) {
-    if (value == 0 || kind < 0 || !track.load(std::memory_order_relaxed)) {
+    if (!MayBeDead(value, kind)) {
         return false;
     }
     std::shared_lock lock{dead_mutex};
@@ -184,7 +204,7 @@ inline bool IsDead(std::uint64_t value, int kind) {
 
 /// free14: IsDead, with what is known of it.
 inline bool DeadWith(std::uint64_t value, int kind, DeadInfo& out) {
-    if (value == 0 || kind < 0 || !track.load(std::memory_order_relaxed)) {
+    if (!MayBeDead(value, kind)) {
         return false;
     }
     std::shared_lock lock{dead_mutex};
