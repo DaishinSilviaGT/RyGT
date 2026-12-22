@@ -544,6 +544,17 @@ bool NativeRenderer::CaptureLdsReader(LdsReader& reader, const DrawBindings& b) 
     out.writes = b.writes;
     out.write_sets = b.write_sets;
     out.push = b.push;
+    // FEAT-SGT-085: its tables, or (made from the writes) the rows they need: without them
+    // PushBindless turned such a reader down.
+    out.bindless_rows.assign(b.bindless_rows.begin(), b.bindless_rows.end());
+    out.direct_tables = b.direct_tables;
+    out.verify_tables = b.verify_tables;
+    out.table_sets = b.table_sets;
+    out.tables = b.tables;
+    out.buffer_places.assign(b.buffer_places.begin(), b.buffer_places.end());
+    out.image_places.assign(b.image_places.begin(), b.image_places.end());
+    out.heap = b.heap;
+    out.slot_sequence = b.slot_sequence;
     const auto index_of = [](const auto* info, u32 count, const auto& from) {
         if (!info) return u32{~0u};
         const auto at = reinterpret_cast<uintptr_t>(info);
@@ -706,7 +717,9 @@ void NativeRenderer::FlushLdsReaders(u32) {
         const std::array<u32, 2> words{u32(reader.address), u32(reader.address >> 32)};
         s.cmd.pushConstants(pipeline.GetLayout(), AllGraphicsStageBits,
                            u32(offsetof(Shader::PushData, quad_sample_mask)), 8u, words.data());
-        if (reader.indexed) {
+        if (bound.failed) {
+            // PERF-SGT-478: no tables, so no draw (it would read the last draw's).
+        } else if (reader.indexed) {
             if (reader.count) s.cmd.drawIndexed(reader.count, reader.instances, 0,
                                                 s32(reader.vertex_offset), reader.first_instance);
         } else s.cmd.draw(reader.count, reader.instances, reader.vertex_offset, reader.first_instance);
@@ -1003,6 +1016,7 @@ void NativeRenderer::BeginRendering(const RenderState& state) {
     });
     s.rendering = true;
     s.render = state;
+    ++s.pass_serial; // FEAT-SGT-089
     NATIVE_DIAGNOSTIC(++stats.passes);
 }
 #if !defined(NDEBUG)

@@ -9,6 +9,7 @@
 #include "common/assert.h"
 #include "common/bindless_switch.h"
 #include "ryty_gpu/native/descriptor_dead_handles.h"
+#include "ryty_gpu/native/image_registry.h" // FEAT-SGT-086: KeepSlotsOn, the counts
 #include "common/logging/log.h"
 #include "shader_recompiler/resource.h"
 #include "video_core/renderer_vulkan/vk_bindless_heap.h"
@@ -26,6 +27,9 @@ constexpr std::array<vk::DescriptorType, BindlessHeap::Kinds> Types{
 } // namespace
 
 BindlessHeap::BindlessHeap(vk::Device device_) : device{device_} {
+    for (u32 kind = 0; kind < u32(Window); ++kind) {
+        owners[kind] = std::make_unique<std::atomic<u64>[]>(Capacity[kind]);
+    }
     std::array<vk::DescriptorSetLayoutBinding, Kinds> bindings{};
     std::array<vk::DescriptorBindingFlags, Kinds> flags{};
     for (u32 i = 0; i < Kinds; ++i) {
@@ -164,7 +168,8 @@ BindlessHeap::~BindlessHeap() {
     if (layout) device.destroyDescriptorSetLayout(layout);
 }
 
-void BindlessHeap::Drop(std::span<const u64> dead, u64 current_tick) {
+u32 BindlessHeap::Drop(std::span<const u64> dead, u64 current_tick) {
+    u32 dropped = 0;
     for (const u64 handle : dead) {
         for (u32 kind = 0; kind < u32(Window); ++kind) {
             const auto it = slots.find(handle << 2 | kind);
@@ -173,10 +178,13 @@ void BindlessHeap::Drop(std::span<const u64> dead, u64 current_tick) {
             }
             // The open list may still read the slot: free once the GPU ran it.
             retiring[kind].emplace_back(current_tick, it->second);
+            owners[kind][it->second].store(0, std::memory_order_release); // FEAT-SGT-086
             slots.erase(it);
             ++stats.dropped;
+            ++dropped;
         }
     }
+    return dropped;
 }
 
 u32 BindlessHeap::Allocate(Kind kind, u64 current_tick, const std::function<bool(u64)>& tick_done) {
@@ -209,15 +217,62 @@ struct SlotCache {
 thread_local SlotCache t_slots;
 } // namespace
 
+bool BindlessHeap::DropWaiting(u64 current_tick) {
+    static thread_local std::vector<u64> dead;
+    bool died = false;
+    if (Native::DeadHandles::pending.load(std::memory_order_acquire)) {
+        drop_sequence.fetch_add(1, std::memory_order_acq_rel); // odd: dropping
+        if (Native::DeadHandles::Take(dead)) {
+            died = true;
+            const u32 dropped = Drop(dead, current_tick);
+            Native::MemoCountNow(Native::MemoDrops);
+            Native::MemoCountNow(Native::MemoDropHandles, dead.size());
+            Native::MemoCountNow(Native::MemoDropSlots, dropped);
+        }
+        drop_sequence.fetch_add(1, std::memory_order_acq_rel);
+    }
+    return died;
+}
+
+u64 BindlessHeap::Settle(u64 current_tick, bool& died) {
+    died = false;
+    if (const u64 sequence = drop_sequence.load(std::memory_order_acquire);
+        !(sequence & 1) && !Native::DeadHandles::pending.load(std::memory_order_acquire)) {
+        return sequence;
+    }
+    std::scoped_lock lock{mutex};
+    died = DropWaiting(current_tick);
+    return drop_sequence.load(std::memory_order_acquire);
+}
+
+bool BindlessHeap::Cached(u64 handle, u32 kind, u32& slot) const {
+    const SlotCache& cache = t_slots;
+    if (Native::DeadHandles::pending.load(std::memory_order_acquire)) {
+        return false;
+    }
+    const u64 sequence = drop_sequence.load(std::memory_order_acquire);
+    const bool keep = Native::KeepSlotsOn(); // FEAT-SGT-086
+    if (keep ? (sequence & 1) != 0 : cache.sequence != sequence) {
+        return false; // (a cache's sequence is never odd)
+    }
+    const u64 key = handle << 2 | kind;
+    const auto& entry = cache.entries[SlotCache::Index(key)];
+    slot = entry.second;
+    return entry.first == key && (!keep || Owns(kind, slot, handle));
+}
+
 bool BindlessHeap::Slots(std::span<const u64> handles, std::span<const u8> kinds,
                          std::span<u32> out, u64 current_tick,
-                         const std::function<bool(u64)>& tick_done) {
+                         const std::function<bool(u64)>& tick_done, bool from_map) {
     SlotCache& cache = t_slots;
+    // FEAT-SGT-086: an answer stands while its handle owns the slot; the cache is not emptied (its
+    // sequence then stays behind, so it is once this is turned off).
+    const bool keep = Native::KeepSlotsOn();
     // Without the lock: nothing died since this thread's answers and nothing is being dropped.
-    if (!Native::DeadHandles::pending.load(std::memory_order_acquire)) {
+    if (!from_map && !Native::DeadHandles::pending.load(std::memory_order_acquire)) {
         const u64 sequence = drop_sequence.load(std::memory_order_acquire);
         if (!(sequence & 1)) {
-            if (cache.sequence != sequence) {
+            if (!keep && cache.sequence != sequence) {
                 cache.entries.fill({});
                 cache.sequence = sequence;
             }
@@ -229,7 +284,7 @@ bool BindlessHeap::Slots(std::span<const u64> handles, std::span<const u8> kinds
                 }
                 const u64 key = handles[i] << 2 | kinds[i];
                 const auto& entry = cache.entries[SlotCache::Index(key)];
-                if (entry.first != key) {
+                if (entry.first != key || (keep && !Owns(kinds[i], entry.second, handles[i]))) {
                     all = false;
                     break;
                 }
@@ -241,24 +296,21 @@ bool BindlessHeap::Slots(std::span<const u64> handles, std::span<const u8> kinds
         }
     }
     std::scoped_lock lock{mutex};
-    static thread_local std::vector<u64> dead;
-    bool died = false;
-    if (Native::DeadHandles::pending.load(std::memory_order_acquire)) {
-        drop_sequence.fetch_add(1, std::memory_order_acq_rel); // odd: dropping
-        if (Native::DeadHandles::Take(dead)) {
-            died = true;
-            Drop(dead, current_tick);
-        }
-        drop_sequence.fetch_add(1, std::memory_order_acq_rel);
-    }
+    const bool died = DropWaiting(current_tick);
     if (const u64 sequence = drop_sequence.load(std::memory_order_acquire);
-        cache.sequence != sequence) {
+        !keep && cache.sequence != sequence) {
         cache.entries.fill({});
         cache.sequence = sequence;
     }
     static thread_local std::vector<vk::DescriptorImageInfo> infos;
     static thread_local std::vector<vk::DescriptorBufferInfo> buffer_infos;
     static thread_local std::vector<vk::WriteDescriptorSet> writes;
+    struct Given {
+        u64 handle;
+        u32 kind, slot;
+    };
+    static thread_local std::vector<Given> given; // FEAT-SGT-086: the slots given out here
+    given.clear();
     infos.clear();
     buffer_infos.clear();
     writes.clear();
@@ -282,6 +334,7 @@ bool BindlessHeap::Slots(std::span<const u64> handles, std::span<const u8> kinds
                 continue;
             }
             it->second = slot;
+            given.push_back({handle, u32(kind), slot});
             if (kind == Buffer) {
                 // The whole buffer: draws index it from their table's offset.
                 const vk::DescriptorBufferInfo& info = buffer_infos.emplace_back(
@@ -318,6 +371,11 @@ bool BindlessHeap::Slots(std::span<const u64> handles, std::span<const u8> kinds
     if (!writes.empty()) {
         // infos and buffer_infos are reserved to the handle count: the pointers above stay valid.
         device.updateDescriptorSets(writes, {});
+    }
+    // FEAT-SGT-086: owned from here on, its descriptor written (another thread may still hold the
+    // slot from an earlier object with the same handle value).
+    for (const Given& made : given) {
+        owners[made.kind][made.slot].store(made.handle, std::memory_order_release);
     }
     return died;
 }

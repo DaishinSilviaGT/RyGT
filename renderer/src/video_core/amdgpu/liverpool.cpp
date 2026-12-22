@@ -23,6 +23,7 @@
 #include "common/diagnostics.h"
 #include "common/sampling_profiler.h"
 #include "common/scope_exit.h"
+#include "common/buffer_parts.h"
 #include "common/debug.h"
 #include "common/guest_clock.h"
 #include "common/mapping_writeback_gate.h"
@@ -450,6 +451,7 @@ void Liverpool::StartDrawPipe() {
     // Dispatches carry their queue's compute registers; there is no current queue here.
     recorder->cb_extent = last_cb_extent;
     recorder->db_extent = last_db_extent;
+    recorder->versions.last = RegVersions::NewSpace(); // FEAT-SGT-088
     regs_dirty = {};
     seen_select = Vulkan::Rasterizer::SeenSelectOn(); // FEAT-SGT-080
     seen_regs_written = true;
@@ -1042,6 +1044,20 @@ void Liverpool::RecordDraw(Common::UniqueFunction<void>&& draw, bool compute, bo
                                               : static_cast<const void*>(selected.get());
     const void* const delta_hint = delta.data();
     const size_t delta_hint_bytes = std::min<size_t>(delta.size() * sizeof(u32), 512);
+    // FEAT-SGT-091: and the first two stages' user data. The job itself asks for it as it installs the
+    // stages (PERF-GT7-122), which was too late: its first V# still took 0.35 ms a frame to arrive.
+    std::array<std::pair<const void*, size_t>, 2> data_hints{};
+    if (const auto* const chosen = staged ? staged->selected.get() : selected.get();
+        chosen && !compute && (Common::BufferParts() & Common::BufferPlans)) {
+        u32 hints = 0;
+        for (const auto& stage : chosen->stages) {
+            if (!stage.present || stage.flattened.empty()) continue;
+            if (stage.same_run) continue; // FEAT-SGT-094: not read
+            data_hints[hints] = {stage.flattened.data(),
+                                 std::min<size_t>(stage.flattened.size() * sizeof(u32), 1024)};
+            if (++hints == data_hints.size()) break;
+        }
+    }
     DrawPipe::Work job{[this, delta = std::move(delta), cs, cb_extent = last_cb_extent,
                      db_extent = last_db_extent, expected = std::move(expected),
                      selected = std::move(selected), draw = std::move(draw),
@@ -1065,12 +1081,24 @@ void Liverpool::RecordDraw(Common::UniqueFunction<void>&& draw, bool compute, bo
             reinterpret_cast<std::uintptr_t>(sel->compute), indirect_selected, bool(staged));
 #endif
         auto& state = *recorder;
-        RegsDelta<Regs::NumRegs>::Apply(delta, std::span<u32, Regs::NumRegs>{state.regs.reg_array});
+        if (StateVersionsOn() || KeepPassOn()) { // FEAT-SGT-088
+            ApplyVersioned(delta, state.regs, state.versions);
+            if (std::memcmp(&state.cb_extent, &cb_extent, sizeof(cb_extent)) != 0 ||
+                state.db_extent.raw != db_extent.raw) {
+                state.cb_extent = cb_extent;
+                state.db_extent = db_extent;
+                state.versions.Touch(1u << RegVersions::Targets);
+            }
+        } else {
+            RegsDelta<Regs::NumRegs>::Apply(delta,
+                                            std::span<u32, Regs::NumRegs>{state.regs.reg_array});
+            state.cb_extent = cb_extent;
+            state.db_extent = db_extent;
+            state.versions.Forget();
+        }
         if (cs) {
             state.cs = *cs;
         }
-        state.cb_extent = cb_extent;
-        state.db_extent = db_extent;
         if (expected) {
             VerifyRecorderRegs(*expected);
         }
@@ -1093,6 +1121,9 @@ void Liverpool::RecordDraw(Common::UniqueFunction<void>&& draw, bool compute, bo
     }};
     job.SetPrefetchHint(0, selection_hint, selection_hint ? 960 : 0);
     job.SetPrefetchHint(1, delta_hint, delta_hint_bytes);
+    for (u32 i = 0; i < data_hints.size(); ++i) {
+        job.SetPrefetchHint(2 + i, data_hints[i].first, data_hints[i].second);
+    }
     draw_pipe->Push(std::move(job), kind, std::move(prepare), std::move(order));
     if (read_ahead_states && !compute) {
         OfferDrawState(ahead_sequence, built_ahead
@@ -1197,6 +1228,7 @@ bool Liverpool::WaitsYieldToRecorder() const {
 }
 
 void Liverpool::SyncRecorder(std::string_view reason) {
+    if (rasterizer) rasterizer->ForgetPixelRun(); // FEAT-SGT-094: memory may be written after it
     if (!draw_pipe) {
         return;
     }
@@ -1356,6 +1388,7 @@ void Liverpool::VerifyRecorderRegs(const Regs& expected) {
                           actual[i], expected.reg_array[i]);
             }
             recorder->regs = expected;
+            recorder->versions.Touch(RegVersions::All); // FEAT-SGT-088
             return;
         }
     }
@@ -3139,6 +3172,7 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<c
                 break;
             }
             case PM4ItOpcode::WaitRegMem: {
+                if (rasterizer) rasterizer->ForgetPixelRun(); // FEAT-SGT-094: the CPU wrote before it
                 const auto* wait_reg_mem = reinterpret_cast<const PM4CmdWaitRegMem*>(header);
                 // ASSERT(wait_reg_mem->engine.Value() == PM4CmdWaitRegMem::Engine::Me);
                 // Optimization: VO label waits are special because the emulator
@@ -3936,6 +3970,7 @@ Liverpool::Task Liverpool::ProcessCompute(std::span<const u32> acb, u32 vqid) {
             break;
         }
         case PM4ItOpcode::WaitRegMem: {
+                if (rasterizer) rasterizer->ForgetPixelRun(); // FEAT-SGT-094: the CPU wrote before it
             const auto* wait_reg_mem = reinterpret_cast<const PM4CmdWaitRegMem*>(header);
             ASSERT(wait_reg_mem->engine.Value() == PM4CmdWaitRegMem::Engine::Me);
             const auto wait_start = FrontendWaitNow();

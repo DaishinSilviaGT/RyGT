@@ -72,6 +72,7 @@ const GraphicsPipeline* Rasterizer::AcquireGraphicsPipeline(const DrawIndirectPa
                                                             std::shared_ptr<const void>* owner) {
     Native::OrderedTiming::Scope ordered_timing{Native::OrderedTiming::PipelineLookup}; // DIAG-SGT-023
     if (owner) owner->reset();
+    Rec().pixel_run = 0; // FEAT-SGT-094
     if (!SelectsPipelinesAhead()) {
         // A cached pipeline may still point at a per-race shadow. Reinstall a
         // recorder-owned stage from the current lookup after leaving race mode.

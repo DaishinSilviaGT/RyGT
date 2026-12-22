@@ -39,6 +39,14 @@ bool DirectLoadGroupsEnabled() {
     }();
     return enabled;
 }
+
+bool BindlessWalkBranchEnabled() {
+    static const bool enabled = [] {
+        const char* env = std::getenv("SHADGT_BINDLESS_WALK_BRANCH");
+        return !(env && env[0] == '0');
+    }();
+    return enabled;
+}
 namespace {
 
 static constexpr spv::ExecutionMode GetInputPrimitiveType(AmdGpu::PrimitiveType type) {

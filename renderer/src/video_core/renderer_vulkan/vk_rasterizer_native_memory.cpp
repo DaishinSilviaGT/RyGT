@@ -88,6 +88,7 @@ void NativeRenderer::FillBuffer(VAddr address, u32 num_bytes, u32 value, bool is
     }
     if (meta) {
         cleared_meta.insert(address); // a CMASK/HTILE cleared by the CP
+        ++image_epoch;                // FEAT-SGT-089
         NATIVE_DIAGNOSTIC(++stats.meta_clears);
     }
     RecordRegionWriteback(writeback);
@@ -605,6 +606,7 @@ void NativeRenderer::FaultAhead(VAddr begin, VAddr end) {
                     if (!Native::CopyPageWithoutFault(copy->data(), reinterpret_cast<void*>(page), 4096))
                         return false;
                     page_snapshots.emplace(page, std::move(copy));
+                    ++snapshots_taken; // PERF-SGT-473
                 }
                 ahead_pages.insert(page);
                 return true;
@@ -693,6 +695,7 @@ void NativeRenderer::OnCpuWrite(VAddr address, u64 size, u64 exact) {
                 auto& slot = page_snapshots[page];
                 if (!slot) {
                     slot = std::move(copy); // the first write since the page was copied in counts
+                    ++snapshots_taken; // PERF-SGT-473
                 }
             }
         }

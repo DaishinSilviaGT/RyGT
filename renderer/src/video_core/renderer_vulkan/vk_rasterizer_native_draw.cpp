@@ -771,6 +771,25 @@ void NativeRenderer::RecordDraw(bool is_indexed, u32 index_offset, const Indirec
     GpuMarkers::ResetInputs(); // DIAG-SGT-474
     YieldToMappingChanges(); // PERF-GTS-368
     std::scoped_lock lock{mutex};
+    struct DrawTimer { // FEAT-SGT-085: all of a draw, for the report
+        const u64 from = Native::MemoCountsOn() ? __rdtsc() : 0;
+        ~DrawTimer() {
+            if (!from) return;
+            const u64 ticks = __rdtsc() - from;
+            Native::MemoCount(Native::MemoDrawTicks, ticks);
+            Native::MemoCount(Native::MemoDraws);
+            Native::t_draw_ticks.ticks += ticks; // FEAT-SGT-091
+            ++Native::t_draw_ticks.draws;
+        }
+    } draw_timer;
+    // FEAT-SGT-088: one draw in eight has the parts of its set-up timed, others in each frame.
+    if (Ctx().setup_frame != frame) {
+        Ctx().setup_frame = frame;
+        Ctx().setup_draws = u32(frame);
+    }
+    Ctx().setup_timed = Native::MemoCountsOn() && (++Ctx().setup_draws & 7) == 0;
+    const bool after_plain = std::exchange(Ctx().last_draw.plain, false); // FEAT-SGT-095
+    if (Ctx().setup_timed) Native::MemoCount(Native::MemoSetupTimed);
     EnsureAheadArena(); // PERF-GTS-377
     struct StreamUnwindGuard {
         NativeRenderer& renderer;
@@ -1063,6 +1082,11 @@ void NativeRenderer::RecordDraw(bool is_indexed, u32 index_offset, const Indirec
         NATIVE_DIAGNOSTIC(stats.prepared_missing += prepared ? 0 : 1);
         Native::OrderedTiming::NotePrepared(prepared ? Native::OrderedTiming::PreparedFound
                                                      : Native::OrderedTiming::PreparedMissing);
+    }
+    // DIAG-SGT-085: the draw's identity tag, for the tables' verify phase.
+    u64 changed_tag = 0;
+    if (Native::g_direct_tables_verify.load(std::memory_order_relaxed)) {
+        if (const auto* selection = r.Rec().selected_pipeline) changed_tag = selection->seen_tag;
     }
     // FEAT-SGT-083 (M2): the draw's identity tag, for its retained draw (plain direct draws).
     static const bool retained_on = RetainedDrawsOn();
@@ -1455,6 +1479,15 @@ void NativeRenderer::RecordDraw(bool is_indexed, u32 index_offset, const Indirec
         }
     }
 #endif
+    // FEAT-SGT-095: a draw that changes neither state nor pipeline does only what is its own.
+    bool check_repeat = false;
+    if (after_plain && !indirect && !world_hud && !quad_list && !use_game_taa && !prepared && !retained_tag) {
+        const Repeat repeat = RepeatDraw(regs, *pipeline, pipeline_owner, is_indexed, index_offset);
+        if (repeat == Repeat::Done) return;
+        check_repeat = repeat == Repeat::Check;
+    }
+    const u64 repeat_list = Ctx().stream.serial, repeat_pass = Ctx().stream.pass_serial;
+    bool repeat_state = true;
     Stream& s = Begin();
     // NAT-161: the arguments are looked up before the draw's other buffers, as DispatchIndirect
     // does: a region a later lookup makes takes theirs in and leaves it as it was, holding what
@@ -1493,6 +1526,7 @@ void NativeRenderer::RecordDraw(bool is_indexed, u32 index_offset, const Indirec
     Targets targets;
     {
         PhaseClock clock{stats.phase_ns[1]};
+        SetupClock setup{Ctx().setup_timed, Native::MemoSetupTargetTicks};
         ResolveTargets(regs, *pipeline, targets);
     }
 
@@ -2051,8 +2085,7 @@ void NativeRenderer::RecordDraw(bool is_indexed, u32 index_offset, const Indirec
         }
     };
     if (!from_prepared) {
-        b.Clear();
-        b.push = UserData(regs);
+        StartBindings(*pipeline, regs, b, !retained_tag && !RytyUpscale::GuestOutputDlss()); // FEAT-SGT-094
         // FEAT-SGT-189: GT7's final composition (0xdf75f23b) reads an unwritten full-screen
         // RGBA16F input described at the guest output's size (2560x1440) over memory the game
         // allocated for the scene (1280x720): it read other resources' data, a dark band across
@@ -2103,6 +2136,10 @@ void NativeRenderer::RecordDraw(bool is_indexed, u32 index_offset, const Indirec
         if (bind_start) {
             Native::MemoCount(Native::MemoBindTicks, __rdtsc() - bind_start);
             Native::MemoCount(Native::MemoBindDraws);
+        }
+        if (b.verify_tables && !b.failed && changed_tag) { // DIAG-SGT-085
+            NoteChangedSlots(b, pipeline->GetStages(),
+                             changed_tag ^ (reinterpret_cast<u64>(pipeline) * 0x9E3779B97F4A7C15ull));
         }
         ctx.active_slots = nullptr;
         if (retained_m3_hit && retained_verify) {
@@ -2183,10 +2220,22 @@ void NativeRenderer::RecordDraw(bool is_indexed, u32 index_offset, const Indirec
     NoteSkippedReads(b, pipeline->GetStages()[u32(Shader::SwStage::Fragment)]); // FIX-SGT-048
     static thread_local VertexIndexState vertex_index;
     const VertexIndexState* vi = &vertex_index;
+    // FEAT-SGT-090: the record the draw's vertices are bound from. vertex_index then has its
+    // indices only; what reads more of it asks full_vertices first.
+    const VertexRecord* vertex_record = nullptr;
+    const auto full_vertices = [&] {
+        if (vertex_record) FillVertexState(*vertex_record, vertex_index);
+        vertex_record = nullptr;
+    };
+    const bool recordable = !indirect && !quad_triangles && !pipeline->LdsEmulation() &&
+                            !ParallelRecordingRequested();
     {
         PhaseClock clock{stats.phase_ns[5]};
+        SetupClock setup{Ctx().setup_timed, Native::MemoSetupVertexTicks};
         if (from_prepared && prepared_vertices_valid) {
             vi = prepared->vertex_index.get(); // OPT-011
+        } else if (recordable && (vertex_record = FindVertexRecord(*pipeline, regs, is_indexed,
+                                                                   index_offset, vertex_index))) {
         } else {
             // PERF-SGT-463: emptied in place. Assigning a new state built and copied six
             // 32-entry arrays' bookkeeping at every draw (2% of the recorder's time in GT7's
@@ -2209,7 +2258,8 @@ void NativeRenderer::RecordDraw(bool is_indexed, u32 index_offset, const Indirec
                 vertex_index.index_type = vk::IndexType::eUint32;
                 vertex_index.index_count = 0;
             }
-            ResolveVertexBuffers(*pipeline, regs, vertex_index);
+            ResolveVertexBuffers(*pipeline, regs, vertex_index,
+                                 recordable ? RawVertexSharps() : nullptr);
             // NAT-161: an indexed indirect draw's indices start at the index base; num_indices
             // is then the index buffer's size (INDEX_BUFFER_SIZE), as the old path binds it.
             if (!ResolveIndices(regs, is_indexed, index_offset, quad_triangles, vertex_index)) {
@@ -2239,6 +2289,7 @@ void NativeRenderer::RecordDraw(bool is_indexed, u32 index_offset, const Indirec
             if (!indirect) { // NAT-161: an indirect draw's counts are in GPU memory
                 CheckVertexReach(*pipeline, regs, is_indexed, index_offset); // FIX-181 (diagnosis)
             }
+            if (recordable) MakeVertexRecord(*pipeline, vertex_index); // FEAT-SGT-090
         }
     }
     // DLSS-GT7-001: in a frame left as the game draws it, a HUD draw goes into the display in the
@@ -2273,7 +2324,10 @@ void NativeRenderer::RecordDraw(bool is_indexed, u32 index_offset, const Indirec
     }
     {
         PhaseClock clock{stats.phase_ns[6]};
-        PrepareImages(b.sampled, b.stored); // PERF-SGT-467
+        // (FEAT-SGT-094: a kept stage's pictures are quiet.)
+        PrepareImages(std::span<const Native::ImageEntry* const>{b.sampled}.subspan(
+                          b.pixel.kept ? b.pixel.sampled : 0),
+                      b.stored); // PERF-SGT-467
     }
     if (g_gt7_title_frame != frame && Gt7WideMenusNow() && targets.colors[0] &&
         IsDisplayAddress(targets.colors[0]->info.guest_address)) { // FEAT-GT7-204 (F04): the title's logo
@@ -2387,6 +2441,7 @@ void NativeRenderer::RecordDraw(bool is_indexed, u32 index_offset, const Indirec
         BindStagesStable(pipeline->GetStages(), regs, false, b);
         if (b.failed) return;
         vertex_index = {};
+        vertex_record = nullptr; // FEAT-SGT-090
         ResolveVertexBuffers(*pipeline, regs, vertex_index);
         if (!ResolveIndices(regs, is_indexed, index_offset, quad_triangles, vertex_index)) return;
         vi = &vertex_index;
@@ -2772,6 +2827,8 @@ void NativeRenderer::RecordDraw(bool is_indexed, u32 index_offset, const Indirec
             return env && env[0] == '1';
         }();
         const bool reads_written = !no_draw_barriers && NeedsBarrierFor(b);
+        // FEAT-SGT-095: a repeat is given up there too.
+        if (reads_written || !s.rendering || b.region_writeback) check_repeat = false;
         if (!pass_barriers) {
             if (pass_change || reads_written || reads_arguments) {
                 GlobalBarrier();
@@ -2789,7 +2846,11 @@ void NativeRenderer::RecordDraw(bool is_indexed, u32 index_offset, const Indirec
     }
     // FIX-210: a target's pending pictures (from the targets it is made of, and from the larger
     // target it is a part of) go in before the draw, which counts as drawing its whole view.
-    if (PartSyncOn()) {
+    // FEAT-SGT-089: the draw before did, and nothing was written since.
+    const bool parts_synced = PassStillKept(targets);
+    const bool sync_verify = parts_synced && Native::g_setup_verify.load(std::memory_order_relaxed);
+    if (PartSyncOn() && (!parts_synced || sync_verify)) {
+        SetupClock setup{Ctx().setup_timed, Native::MemoSetupTargetTicks};
         const u64 copies_before = stats.source_copies;
         const u64 sources_serial = Ctx().stream.resource_recording_serial; // DIAG-SGT-023
         for (size_t cb = 0; cb < targets.colors.size(); ++cb) {
@@ -2799,6 +2860,18 @@ void NativeRenderer::RecordDraw(bool is_indexed, u32 index_offset, const Indirec
             }
         }
         resolve_recorded |= Ctx().stream.resource_recording_serial != sources_serial;
+        if (sync_verify) {
+            Native::MemoCount(Native::MemoPassVerified);
+            if (stats.source_copies != copies_before ||
+                Ctx().stream.resource_recording_serial != sources_serial) {
+                Native::MemoCount(Native::MemoPassDiffered);
+                static std::atomic<u32> logged{0};
+                if (logged.fetch_add(1, std::memory_order_relaxed) < 20) {
+                    LOG_WARNING(Render_Vulkan,
+                                "FEAT-SGT-089: a kept target had pictures to be copied in");
+                }
+            }
+        }
         if (stats.source_copies != copies_before) {
 #if !defined(NDEBUG)
             g_barrier_draw_rule = 4; // DIAG-GTS-451
@@ -4059,6 +4132,7 @@ void NativeRenderer::RecordDraw(bool is_indexed, u32 index_offset, const Indirec
     // DIAG-208 (diagnosis): the vertex data of a logged draw as the GPU reads it (GT7's probe
     // passes take each triangle's layer, LOD and scale from it).
     if (std::ranges::any_of(targets.colors, [&](const auto* color) { return SeqTraced(color); })) {
+        full_vertices(); // FEAT-SGT-090
         for (size_t i = 0; i < vi->buffers.size() && i < 2 && refresh_probes.size() < 64; ++i) {
             const u64 bytes = std::min<u64>(vi->sizes[i], 2048);
             if (bytes == 0 || !vi->buffers[i]) {
@@ -4150,12 +4224,12 @@ void NativeRenderer::RecordDraw(bool is_indexed, u32 index_offset, const Indirec
             }
         }
         r.ctx->attachment_feedback_loop = feedback_aspects;
-        r.UpdateViewportScissorState();
+        {
+            SetupClock clock{Ctx().setup_timed, Native::MemoSetupStateTicks};
+            r.UpdateChangedState(pipeline, is_indexed, quad_triangles); // FEAT-SGT-088
+        }
+        if (check_repeat) repeat_state = !s.dynamic.Pending(); // FEAT-SGT-095
         hud_view_state(); // DLSS-GT7-001
-        r.UpdateDepthStencilState();
-        r.UpdatePrimitiveState(is_indexed, quad_triangles);
-        r.UpdateRasterizationState(pipeline);
-        r.UpdateColorBlendingState(pipeline);
         if (scale_composition) {
             auto viewports = s.dynamic.viewports;
             auto scissors = s.dynamic.scissors;
@@ -4222,7 +4296,10 @@ void NativeRenderer::RecordDraw(bool is_indexed, u32 index_offset, const Indirec
     }
     {
         PhaseClock part{stats.record_ns[3]};
-        if(!parallel_draw) RecordVertexIndex(*vi);
+        SetupClock setup{Ctx().setup_timed, Native::MemoSetupVertexTicks};
+        if (vertex_record) {
+            BindVertexRecord(*vertex_record, vertex_index); // FEAT-SGT-090
+        } else if(!parallel_draw) RecordVertexIndex(*vi);
     }
     const u32 index_count = vi->index_count;
     const CmdBuf cmdbuf{s.cmd};
@@ -4297,7 +4374,11 @@ void NativeRenderer::RecordDraw(bool is_indexed, u32 index_offset, const Indirec
                 NATIVE_DIAGNOSTIC(++parallel->missing_sets);NATIVE_DIAGNOSTIC(++stats.skipped);
                 return;
             }
-        } else PushBindings(*pipeline, vk::PipelineBindPoint::eGraphics, b);
+        } else {
+            const u64 push_start = Native::MemoCountsOn() ? __rdtsc() : 0; // FEAT-SGT-085
+            PushBindings(*pipeline, vk::PipelineBindPoint::eGraphics, b);
+            if (push_start) Native::MemoCount(Native::MemoPushTicks, __rdtsc() - push_start);
+        }
         if (one_off_observer && one_off_observer->HasWatches()) {
             const auto outputs = GetOneOffOutputs(regs);
             for (size_t i = 0; i < outputs.count; ++i) one_off_observer->Redrawn(outputs.keys[i]);
@@ -4446,6 +4527,9 @@ void NativeRenderer::RecordDraw(bool is_indexed, u32 index_offset, const Indirec
         }
         };
         const auto issue = [&] {
+        // PERF-SGT-478: PushBindings made no tables: the draw would read the last draw's, and
+        // constants are read unchecked.
+        if (b.failed) return;
         const CmdBuf cmdbuf{Ctx().stream.cmd}; // GT7-UW: the HUD list's when it is swapped in
         const OcclusionScope occlusion_scope{*this, regs}; // FIX-SGT-314
         if (indirect) {
@@ -4481,6 +4565,7 @@ void NativeRenderer::RecordDraw(bool is_indexed, u32 index_offset, const Indirec
             r.UpdateColorBlendingState(pipeline);
             s.dynamic.Commit(r.instance, CmdBuf{s.cmd});
             Rasterizer::t_dynamic_state = saved;
+            full_vertices();
             RecordVertexIndex(*vi);
             BindGraphics(s, *pipeline, pipeline_owner);
             PushBindings(*pipeline, vk::PipelineBindPoint::eGraphics, b);
@@ -4871,6 +4956,7 @@ void NativeRenderer::RecordDraw(bool is_indexed, u32 index_offset, const Indirec
                 s.dynamic = *lds_draw_dynamic;
                 s.dynamic.Invalidate();
                 s.dynamic.Commit(r.instance, CmdBuf{s.cmd});
+                full_vertices();
                 RecordVertexIndex(*vi);
                 BindGraphics(s, *pipeline, pipeline_owner);
                 PushBindings(*pipeline, vk::PipelineBindPoint::eGraphics, b);
@@ -5175,6 +5261,60 @@ void NativeRenderer::RecordDraw(bool is_indexed, u32 index_offset, const Indirec
     ++s.commands;
     if (Gt7TemporalActive()) {
         NoteTemporalDraw(*pipeline, targets, b); // DLSS-GT7-001
+    }
+    // FEAT-SGT-095: whether the next draw can repeat this one: nothing of the above but the ordinary was
+    // done for it, and it went on in, or began, a pass whose writes are noted.
+    if (Native::RepeatDrawsOn()) {
+        const auto* const versions = r.liverpool->DrawRegVersions();
+        const auto* const last_fs = pipeline->GetStages()[u32(Shader::SwStage::Fragment)];
+        const u64 last_hash = last_fs ? last_fs->pgm_hash : 0;
+        const auto& last_depth = targets.state.depth_stencil_attachment;
+        bool clears = last_depth.depth_clear || last_depth.stencil_clear;
+        for (u32 cb = 0; cb < targets.state.num_color_attachments; ++cb) {
+            clears |= bool(targets.state.color_attachments[cb].is_clear);
+        }
+        // (Programs with a rule of their own above: photo mode's box, the TAA's atlas, the composition.)
+        const bool own_rule = last_hash == 0xcc4e73c3 || last_hash == 0x184b619c || last_hash == 0xdf75f23b;
+        static const bool every_barrier = [] { // (FIX-183: a full barrier before every draw)
+            const char* env = std::getenv("SHADGT_NATIVE_DRAW_BARRIER");
+            return env && env[0] == '1';
+        }();
+        const bool plain =
+            versions && versions->Known() && s.list && s.rendering && s.kept_pass.registers != 0 &&
+            s.kept_pass.pass == s.pass_serial && s.kept_pass.list == s.serial && !clears && !indirect &&
+            !world_hud && !quad_list && !use_game_taa && !prepared && !retained_tag && !retained_draw &&
+            !hud_black_state && !hud_white_state && !hud_batched && !hud_layer && !raw_scene_state &&
+            !kept_result_state && !jitter_shift && feedback.empty() && !depth_snapshot &&
+            !scale_composition && !native_fsr_composition && !scale_guest_display && !widen_flat &&
+            !widen_3d && !hud_spread && !own_rule && !every_barrier && !b.failed && b.stored.empty() && b.gpu_writes.empty() &&
+            !b.writes_buffers && !b.region_writeback && !parallel && s.lds_readers.empty() && !s.fb_held &&
+            pipeline->LdsEmulation() == 0 && !pipeline->UsesSampleTable() &&
+            !pipeline->UsesSample0Offsets() && pipeline->RasterSamples() != 2 &&
+            UiHires::Get().scale == 0.0f && !Gt7TemporalRequested() && !Gt7WideNow() && !RytyWideViews() &&
+            !(targets.colors[0] && IsDisplayAddress(targets.colors[0]->info.guest_address));
+        if (plain) {
+            Ctx().last_draw = {.plain = true,
+                               .is_indexed = is_indexed,
+                               .pipeline = pipeline,
+                               .registers = versions->at,
+                               .commands = s.list,
+                               .list = s.serial,
+                               .pass = s.pass_serial};
+        }
+        if (check_repeat) {
+            Native::MemoCount(Native::MemoRepeatChecked);
+            if (!plain || !repeat_state || s.serial != repeat_list || s.pass_serial != repeat_pass) {
+                Native::MemoCount(Native::MemoRepeatDiffered);
+                static std::atomic<u32> logged{};
+                if (logged.fetch_add(1) < 20) {
+                    LOG_WARNING(Render_Vulkan,
+                                "FEAT-SGT-095: a repeated draw is not the last one's: plain {}, state {}, "
+                                "list {}, pass {}, ps {:#x}",
+                                plain, repeat_state, s.serial == repeat_list, s.pass_serial == repeat_pass,
+                                last_hash);
+                }
+            }
+        }
     }
     tail_partition.Finish();
     {RecordPartitionClock chunk_partition{parallel?&parallel->record_partition[partition_mode][2]:nullptr};ChunkFlushCheck();}

@@ -390,6 +390,12 @@ struct PushData {
         std::memcpy(&buf_offsets[BindlessTableByte(set)], &address, sizeof(address));
     }
 
+    u64 BindlessTable(u32 set) const { // FEAT-SGT-094
+        u64 address = 0;
+        std::memcpy(&address, &buf_offsets[BindlessTableByte(set)], sizeof(address));
+        return address;
+    }
+
     void AddOffset(u32 binding, u32 offset) {
         ASSERT(offset < 256 && binding < buf_offsets.size());
         buf_offsets[binding] = offset;

@@ -37,6 +37,7 @@
 #include "common/read_capture.h"
 #include "video_core/amdgpu/regs.h"
 #include "video_core/amdgpu/regs_delta.h"
+#include "video_core/amdgpu/regs_versions.h"
 
 namespace Vulkan {
 class Rasterizer;
@@ -110,6 +111,7 @@ public:
         ComputeProgram cs{};
         std::array<CbDbExtent, NUM_COLOR_BUFFERS> cb_extent{};
         CbDbExtent db_extent{};
+        RegVersions versions{}; ///< FEAT-SGT-088: of regs and the extents (a pipe's recorder only)
     };
     /// NAT-030: the calling thread's own draw registers (a native render job's, read from the
     /// job's commands), or nullptr for the live ones. DrawRegs() and the extents follow it.
@@ -130,6 +132,11 @@ public:
     }
     const CbDbExtent& DrawDbExtent() const {
         return recorder_state ? recorder_state->db_extent : last_db_extent;
+    }
+    /// FEAT-SGT-088: the versions of DrawRegs() and the extents, or null where none are kept.
+    const RegVersions* DrawRegVersions() const {
+        return recorder_state && recorder_state->versions.Known() ? &recorder_state->versions
+                                                                  : nullptr;
     }
 
     /// PERF-031: whether draws are recorded on a second thread (SHADGT_DRAW_PIPE=1).

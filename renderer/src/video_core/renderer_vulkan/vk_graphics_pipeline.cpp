@@ -533,6 +533,8 @@ GraphicsPipeline::GraphicsPipeline(
     const Shader::Gcn::FetchShaderData* fetch_shader_, std::span<const vk::ShaderModule> modules,
     SerializationSupport& sdata, bool preloading, bool try_whole_binary)
     : Pipeline{instance, scheduler, desc_heap, profile, pipeline_cache}, key{key_} {
+    static std::atomic<u32> serials{0};
+    serial = serials.fetch_add(1, std::memory_order_relaxed) + 1; // FEAT-SGT-090
     if (infos[u32(Shader::SwStage::TessellationControl)]) {
         const auto& tcs = runtime_infos[u32(Shader::SwStage::TessellationControl)].sw.tcs;
         lds_emulation = tcs.lds_emulation;
@@ -547,6 +549,9 @@ GraphicsPipeline::GraphicsPipeline(
             return !(env && std::string_view(env) == "0");
         }();
         group_vertex_sharps = group && ConsecutiveVertexSharps(fetch_shader);
+        single_vertex_sharp = group && fetch_shader.attributes.size() == 1 &&
+                              fetch_shader.attributes.front().sgpr_base !=
+                                  Shader::IR::NumScalarRegs;
 #endif
     }
 
@@ -2382,7 +2387,7 @@ void GraphicsPipeline::GetVertexInputs(
     VertexInputs<Attribute>& attributes, VertexInputs<Binding>& bindings,
     VertexInputs<vk::VertexInputBindingDivisorDescriptionEXT>& divisors,
     VertexInputs<AmdGpu::Buffer>& guest_buffers, u32 step_rate_0, u32 step_rate_1,
-    const Shader::Info& vs_info) const {
+    const Shader::Info& vs_info, const AmdGpu::Buffer* raw) const {
     if (fetch_shader.Empty() || fetch_shader.attributes.empty()) {
         return;
     }
@@ -2392,10 +2397,26 @@ void GraphicsPipeline::GetVertexInputs(
                          undefined_formats, excessive_strides, read, attributes, bindings, divisors,
                          guest_buffers, step_rate_0, step_rate_1, vs_info);
     };
+    if (raw) { // FEAT-SGT-090
+        build([&](const auto& attrib, u32 i) { return attrib.ApplyFetchOverrides(raw[i]); });
+        return;
+    }
     if (group_vertex_sharps && BuildGroupedInputs(fetch_shader, vs_info, build)) {
         return;
     }
     build([&](const auto& attrib, u32) { return attrib.GetSharp(vs_info); });
+}
+
+int GraphicsPipeline::ReadRawVertexSharps(
+    std::array<AmdGpu::Buffer, MaxVertexBufferCount>& raw) const {
+    if (fetch_shader.Empty() || fetch_shader.attributes.empty()) {
+        return 0;
+    }
+    if (!(group_vertex_sharps || single_vertex_sharp) ||
+        !ReadVertexSharpTable(fetch_shader, GetStage(Shader::SwStage::Vertex), raw)) {
+        return -1;
+    }
+    return static_cast<int>(fetch_shader.attributes.size());
 }
 
 // Declare templated GetVertexInputs for necessary types.
@@ -2404,13 +2425,13 @@ template void GraphicsPipeline::GetVertexInputs(
     VertexInputs<vk::VertexInputBindingDescription>& bindings,
     VertexInputs<vk::VertexInputBindingDivisorDescriptionEXT>& divisors,
     VertexInputs<AmdGpu::Buffer>& guest_buffers, u32 step_rate_0, u32 step_rate_1,
-    const Shader::Info& vs_info) const;
+    const Shader::Info& vs_info, const AmdGpu::Buffer* raw) const;
 template void GraphicsPipeline::GetVertexInputs(
     VertexInputs<vk::VertexInputAttributeDescription2EXT>& attributes,
     VertexInputs<vk::VertexInputBindingDescription2EXT>& bindings,
     VertexInputs<vk::VertexInputBindingDivisorDescriptionEXT>& divisors,
     VertexInputs<AmdGpu::Buffer>& guest_buffers, u32 step_rate_0, u32 step_rate_1,
-    const Shader::Info& vs_info) const;
+    const Shader::Info& vs_info, const AmdGpu::Buffer* raw) const;
 
 void GraphicsPipeline::BuildDescSetLayout(bool preloading) {
     if (BindlessHeap* const heap = BindlessHeap::Get(instance.GetDevice())) {

@@ -880,6 +880,7 @@ set(GCN_TEST_SOURCES
     test_resource_patching.cpp
     test_color_export.cpp
     test_tess_lds_shader.cpp
+    test_bindless_reads.cpp
     test_srt_walker_registry.cpp
     test_descriptor_guards.cpp
     test_number_conversion.cpp
@@ -888,6 +889,10 @@ set(GCN_TEST_SOURCES
 add_executable(shadps4_settings_test ${SETTINGS_TEST_SOURCES})
 add_executable(shadps4_ngs2_test ${NGS2_TEST_SOURCES})
 add_executable(shadps4_gcn_test ${GCN_TEST_SOURCES})
+# PERF-SGT-477, 479: the forms behind switches that are read once.
+add_test(NAME bindless_reads_switched COMMAND shadps4_gcn_test --gtest_filter=BindlessReads.*)
+set_tests_properties(bindless_reads_switched PROPERTIES ENVIRONMENT
+    "SHADGT_BINDLESS=1;SHADGT_JOINED_MAD=1")
 
 foreach(t ${TEST_TARGETS})
     target_include_directories(${t} PRIVATE

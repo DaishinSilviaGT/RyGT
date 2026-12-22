@@ -59,7 +59,7 @@ static std::pair<Id, bool> OutputAttrComponentType(EmitContext& ctx, IR::Attribu
 }
 
 Id EmitGetUserData(EmitContext& ctx, IR::ScalarReg reg) {
-    const Id ud_reg{ctx.EmitFlatbufferLoad(ctx.ConstU32(static_cast<u32>(reg)))};
+    const Id ud_reg{ctx.EmitFlatbufferLoadAt(static_cast<u32>(reg))};
     ctx.Name(ud_reg, fmt::format("ud_{}", u32(reg)));
     return ud_reg;
 }
@@ -67,12 +67,12 @@ Id EmitGetUserData(EmitContext& ctx, IR::ScalarReg reg) {
 Id EmitReadConst(EmitContext& ctx, IR::Inst* inst, Id addr, Id offset) {
     const u32 flatbuf_off_dw = inst->Flags<u32>();
     if (!EmulatorSettings.IsDirectMemoryAccessEnabled()) {
-        return ctx.EmitFlatbufferLoad(ctx.ConstU32(flatbuf_off_dw));
+        return ctx.EmitFlatbufferLoadAt(flatbuf_off_dw);
     }
     if (flatbuf_off_dw == 0) {
         return ctx.OpFunctionCall(ctx.U32[1], ctx.read_const_dynamic, addr, offset);
     } else {
-        return ctx.EmitFlatbufferLoad(ctx.ConstU32(flatbuf_off_dw));
+        return ctx.EmitFlatbufferLoadAt(flatbuf_off_dw);
     }
 }
 
@@ -115,7 +115,7 @@ Id EmitReadConstBuffer(EmitContext& ctx, u32 handle, Id index) {
     if (const Id offset = buffer.Offset(PointerSize::B32); Sirit::ValidId(offset)) {
         index = ctx.OpIAdd(ctx.U32[1], index, offset);
     }
-    return ctx.BufferLoad(ctx.BufferPointer(handle, PointerType::U32, index, false), ctx.U32[1]);
+    return ctx.BufferRead(handle, PointerType::U32, index, ctx.U32[1]);
 }
 
 Id EmitGetAttribute(EmitContext& ctx, IR::Attribute attr, u32 comp, u32 index) {
@@ -692,7 +692,7 @@ static Id EmitLoadBufferB32xN(EmitContext& ctx, IR::Inst* inst, u32 handle, Id a
     boost::container::static_vector<Id, N> ids;
     for (u32 i = 0; i < N; i++) {
         const Id index_i = i == 0 ? address : ctx.OpIAdd(ctx.U32[1], address, ctx.ConstU32(i));
-        ids.push_back(ctx.BufferLoad(ctx.BufferPointer(handle, alias, index_i, false), data_types[1]));
+        ids.push_back(ctx.BufferRead(handle, alias, index_i, data_types[1]));
     }
 
     const Id result = N == 1 ? ids[0] : ctx.OpCompositeConstruct(data_types[N], ids);
@@ -748,7 +748,7 @@ Id EmitLoadBufferU8(EmitContext& ctx, IR::Inst* inst, u32 handle, Id address) {
     if (const Id offset = spv_buffer.Offset(PointerSize::B8); Sirit::ValidId(offset)) {
         address = ctx.OpIAdd(ctx.U32[1], address, offset);
     }
-    return ctx.BufferLoad(ctx.BufferPointer(handle, PointerType::U8, address, false), ctx.U8);
+    return ctx.BufferRead(handle, PointerType::U8, address, ctx.U8);
 }
 
 Id EmitLoadBufferU16(EmitContext& ctx, IR::Inst* inst, u32 handle, Id address) {
@@ -759,7 +759,7 @@ Id EmitLoadBufferU16(EmitContext& ctx, IR::Inst* inst, u32 handle, Id address) {
     if (const Id offset = spv_buffer.Offset(PointerSize::B16); Sirit::ValidId(offset)) {
         address = ctx.OpIAdd(ctx.U32[1], address, offset);
     }
-    return ctx.BufferLoad(ctx.BufferPointer(handle, PointerType::U16, address, false), ctx.U16);
+    return ctx.BufferRead(handle, PointerType::U16, address, ctx.U16);
 }
 
 // DIAG-SGT-144: in the traced hull, each loaded dword goes to the read trace too (vertex field
@@ -807,7 +807,7 @@ Id EmitLoadBufferU64(EmitContext& ctx, IR::Inst* inst, u32 handle, Id address) {
     if (const Id offset = spv_buffer.Offset(PointerSize::B64); Sirit::ValidId(offset)) {
         address = ctx.OpIAdd(ctx.U32[1], address, offset);
     }
-    return ctx.BufferLoad(ctx.BufferPointer(handle, PointerType::U64, address, false), ctx.U64);
+    return ctx.BufferRead(handle, PointerType::U64, address, ctx.U64);
 }
 
 std::optional<u32> GroupableDirectLoad(const EmitContext& ctx, const IR::Inst& inst) {

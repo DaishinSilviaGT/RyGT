@@ -185,6 +185,10 @@ void NativeRenderer::DrawBindings::Clear() {
     buffers.clear();
     images.clear();
     bindless_rows.clear();
+    direct_tables = verify_tables = false; // FEAT-SGT-085 (a table is emptied as its bind begins)
+    table_sets = 0;
+    buffer_places.clear();
+    image_places.clear();
     push = {};
     sampled.clear();
     stored.clear();
@@ -198,6 +202,7 @@ void NativeRenderer::DrawBindings::Clear() {
     writes_buffers = false;
     failed = false;
     diag_records = 0;
+    pixel = {}; // FEAT-SGT-094
 }
 
 GtsSceneImage NativeRenderer::TemporalImage(const Native::ImageEntry& entry) {

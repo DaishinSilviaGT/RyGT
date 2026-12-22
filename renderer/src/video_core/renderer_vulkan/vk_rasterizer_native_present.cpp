@@ -346,6 +346,8 @@ std::optional<NativeRenderer::Display> NativeRenderer::FindDisplay(const VideoCo
     }
     ++frame;
     BufferOrderFrame(); // PERF-SGT-120
+    VertexRecordsFrame(); // FEAT-SGT-090
+    BufferAreasFrame(); // FEAT-SGT-091
     TrimIdleChunks();
     {
         std::scoped_lock watch_lock{fill_watch_mutex};
@@ -689,7 +691,10 @@ std::optional<NativeRenderer::Display> NativeRenderer::FindDisplay(const VideoCo
         }
     }
     VerifyMirrors(); // FIX-176 (diagnosis)
-    EvictImages(); // (the display picture was just used: it stays)
+    {
+        LeanTimer lean_timer{&Native::DrawTicks::evictions, Native::MemoLeanEvictTicks}; // PERF-SGT-472
+        EvictImages(); // (the display picture was just used: it stays)
+    }
     ReleaseUnusedWatches();
     return display;
 }

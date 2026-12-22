@@ -7,6 +7,7 @@
 #include <atomic>
 #include <deque>
 #include <functional>
+#include <memory>
 #include <mutex>
 #include <span>
 #include <unordered_map>
@@ -68,9 +69,24 @@ public:
 
     /// The slots of a draw's views, samplers and buffers (a null handle: slot 0), any recorder thread.
     /// Handles destroyed since the last call (Native::DeadHandles) are dropped first. A thread's
-    /// own cache answers without the lock while nothing was dropped. True when handles died.
+    /// own cache answers without the lock while nothing was dropped (FEAT-SGT-086: for each handle
+    /// that still owns its slot). True when handles died. from_map: never from that cache.
     bool Slots(std::span<const u64> handles, std::span<const u8> kinds, std::span<u32> slots,
-               u64 current_tick, const std::function<bool(u64)>& tick_done);
+               u64 current_tick, const std::function<bool(u64)>& tick_done, bool from_map = false);
+
+    /// FEAT-SGT-086: whether a slot this thread was given for `handle` earlier is still its slot
+    /// (no lock). Ask after Settle: a handle destroyed since then still owns its slot, and
+    /// SlotsHold of that sequence says no.
+    bool Owns(u32 kind, u32 slot, u64 handle) const {
+        return owners[kind][slot].load(std::memory_order_acquire) == handle;
+    }
+
+    /// FEAT-SGT-085: the calling thread's own answer for one handle, without the lock (false:
+    /// not held; ask Slots).
+    bool Cached(u64 handle, u32 kind, u32& slot) const;
+    /// FEAT-SGT-085: destroyed handles are dropped now if any wait; the drop sequence (even).
+    /// Slots looked up from here on hold while SlotsHold(it) says so.
+    u64 Settle(u64 current_tick, bool& died);
 
     /// A window slot over buffer [offset, offset + range), freed once retire_tick is done
     /// (0: the heap is full).
@@ -97,7 +113,8 @@ public:
 
 private:
     u32 Allocate(Kind kind, u64 current_tick, const std::function<bool(u64)>& tick_done);
-    void Drop(std::span<const u64> dead, u64 current_tick);
+    u32 Drop(std::span<const u64> dead, u64 current_tick); ///< the slots dropped
+    bool DropWaiting(u64 current_tick); ///< (mutex held) true when handles had died
 
     vk::Device device;
     vk::DescriptorSetLayout layout{};
@@ -112,6 +129,9 @@ private:
     std::mutex mutex;
     /// (handle << 2 | kind) -> slot
     std::unordered_map<u64, u32> slots;
+    /// FEAT-SGT-086: slot -> the handle whose descriptor it holds, 0 from the moment that handle is
+    /// dropped (written with the mutex held). 8 bytes a slot in use; slots are given out in order.
+    std::array<std::unique_ptr<std::atomic<u64>[]>, Window> owners;
     std::array<u32, Kinds> next{1, 1, 1, 1, 1};
     std::array<std::vector<u32>, Kinds> free;
     /// Slots of destroyed handles, free once the GPU ran the list open when they were dropped.

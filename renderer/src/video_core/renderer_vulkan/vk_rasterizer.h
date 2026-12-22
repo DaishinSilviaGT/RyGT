@@ -89,6 +89,10 @@ public:
         /// FIX-077: a copy of the cache's info, made under the lookup lock the first time the
         /// command thread selects it, so the recorder makes its shadow without taking the lock.
         std::shared_ptr<const Shader::Info> seed;
+        /// FEAT-SGT-094 (a pixel stage selected by SelectSeenAhead, else 0): one number for as long
+        /// as its program, registers and flattened user data stay the same from draw to draw.
+        u64 run{};
+        bool same_run{}; ///< the draw before's
     };
     struct SelectedPipeline {
         SelectedPipeline() = default;
@@ -472,6 +476,10 @@ private:
 
     void UpdateDynamicState(const GraphicsPipeline* pipeline, bool is_indexed,
                             bool quad_triangles = false) const;
+    /// FEAT-SGT-088: all of these for a draw, but for the parts whose registers are as they were
+    /// when DynState() was last made from them.
+    void UpdateChangedState(const GraphicsPipeline* pipeline, bool is_indexed,
+                            bool quad_triangles) const;
     void UpdateViewportScissorState() const;
     void UpdateDepthStencilState() const;
     void UpdatePrimitiveState(bool is_indexed, bool quad_triangles) const;
@@ -552,6 +560,7 @@ private:
         std::unique_ptr<Shader::Info> info;
         u64 identity{};
         std::array<u32, Shader::NUM_USER_DATA_REGS> user_data{};
+        u64 run{}; ///< FEAT-SGT-094: SelectedStage::run of what was put in last
     };
     /// FEAT-SGT-022 step 2: what one recorder thread installs and reads for the draw it records.
     /// Its own shadow infos, so two recorders binding the same shader never write one copy.
@@ -561,6 +570,7 @@ private:
         std::array<std::pair<const Shader::Info*, ShadowInfo*>, 512> shadow_lookup{};
         SelectedPipeline* selected_pipeline{}; ///< PERF-047
         BufferPlan* buffer_plan{};             ///< PERF-067
+        u64 pixel_run{}; ///< FEAT-SGT-094: SelectedStage::run of the draw's pixel stage
     };
     RecorderStages main_recorder_stages;
     RecorderStages& Rec() {
@@ -587,6 +597,11 @@ private:
     struct SeenTable; ///< FEAT-SGT-080 (vk_rasterizer_seen.cpp)
     SeenTable* seen_table{};
     void SeenTick(SeenTable& t);
+public:
+    /// FEAT-SGT-094 (command thread): the next pixel stage selected is not the last one's, whatever it
+    /// reads: guest memory may have been written since without a job of the recorder's.
+    void ForgetPixelRun();
+private:
     void SeenWindow(SeenTable& t, bool force_line);
     const Common::ReadCapture* read_capture{}; // PERF-063
     const char* capture_failure{};

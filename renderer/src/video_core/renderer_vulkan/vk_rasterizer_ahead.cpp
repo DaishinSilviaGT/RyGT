@@ -128,6 +128,8 @@ void Rasterizer::CopySelectedStages(std::array<SelectedStage, Shader::MaxStageTy
         const Shader::Info* info = stage < infos.size() ? infos[stage] : nullptr;
         selected.present = info != nullptr;
         selected.seed.reset();
+        selected.run = 0;
+        selected.same_run = false;
         if (!info) {
             continue;
         }
@@ -210,6 +212,8 @@ void Rasterizer::CopyComputeStage(std::array<SelectedStage, Shader::MaxStageType
     auto& selected = out[u32(Shader::SwStage::Compute)];
     selected.present = info != nullptr;
     selected.seed.reset();
+    selected.run = 0;
+    selected.same_run = false;
     if (!info) {
         return;
     }
@@ -991,12 +995,14 @@ Rasterizer::ShadowInfo& Rasterizer::ShadowOf(const Shader::Info* canonical,
         if (seed && seed->identity == canonical->identity) {
             shadow.info = std::make_unique<Shader::Info>(*seed);
             shadow.identity = seed->identity;
+            shadow.run = 0; // FEAT-SGT-094
             return shadow;
         }
         // The command thread rewrites the cached info's per-draw fields under the lock.
         std::scoped_lock lk{pipeline_cache.LookupMutex()};
         shadow.info = std::make_unique<Shader::Info>(*canonical);
         shadow.identity = canonical->identity;
+        shadow.run = 0; // FEAT-SGT-094
     }
     return shadow;
 }
@@ -1006,6 +1012,11 @@ bool Rasterizer::InstallDrawStages(const Pipeline* pipeline,
                                    bool validate) {
     const auto& canonical = pipeline->CanonicalStages();
     std::array<const Shader::Info*, Shader::MaxStageTypes> draw_stages{};
+    // PERF-061: the flattened user data the command thread read is used as is; the
+    // recorder no longer walks the shader resource tables again to check it (in millions of
+    // checks it never differed). -DisablePerf 69 reads them again and compares.
+    static const bool trust_selection = Common::PerfFeatureEnabled(69);
+    Rec().pixel_run = 0;
     for (u32 stage = 0; stage < Shader::MaxStageTypes; ++stage) {
         auto& selected = stages[stage];
         if (!canonical[stage] || !selected.present) {
@@ -1033,13 +1044,18 @@ bool Rasterizer::InstallDrawStages(const Pipeline* pipeline,
         DEBUG_ASSERT(found->info && found->identity == canonical[stage]->identity);
         auto& shadow = *found;
         auto& info = *shadow.info;
+        // FEAT-SGT-094: as the draw before put it in: its lines on the command thread's core are not
+        // read at all.
+        const u64 run = validate && trust_selection ? selected.run : 0;
+        if (stage == u32(Shader::SwStage::Fragment)) Rec().pixel_run = run;
+        if (run != 0 && shadow.run == run) {
+            draw_stages[stage] = &info;
+            continue;
+        }
+        shadow.run = run;
         std::copy_n(selected.user_data.begin(), selected.num_user_data, shadow.user_data.begin());
         info.user_data = std::span<const u32>{shadow.user_data.data(), selected.num_user_data};
         info.pgm_base = selected.pgm_base;
-        // PERF-061: the flattened user data the command thread read is used as is; the
-        // recorder no longer walks the shader resource tables again to check it (in millions of
-        // checks it never differed). -DisablePerf 69 reads them again and compares.
-        static const bool trust_selection = Common::PerfFeatureEnabled(69);
         if (validate && trust_selection) {
             // PERF-065: moved, not copied; the selection is recycled after the draw and keeps
             // the shadow's old buffer (its capacity).

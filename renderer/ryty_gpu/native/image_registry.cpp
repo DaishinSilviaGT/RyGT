@@ -18,6 +18,7 @@ bool RytyWideScene(); // WIDE-001 (ryty_game_patch.cpp)
 #include <cstring>
 
 #include "common/diagnostics.h"
+#include "common/lean_switch.h"
 #include "common/logging/log.h"
 #include "core/guest_hash.h"
 #include "core/memory.h"
@@ -547,6 +548,7 @@ ImageEntry* ImageRegistry::Find(const VideoCore::ImageInfo& info, bool render_ta
     auto entry = std::make_unique<ImageEntry>();
     entry->info = info;
     entry->from_cpu = !render_target;
+    entry->large_layers = info.resources.layers >= 16 && info.guest_size > (4ull << 20); // FEAT-SGT-087
     entry->made_frame = frame; // FIX-157
     if (image_factory) {
         MadeImage made = image_factory(info, render_target);
@@ -576,6 +578,10 @@ ImageEntry* ImageRegistry::Find(const VideoCore::ImageInfo& info, bool render_ta
         return nullptr;
     }
     entry->last_use.store(frame, std::memory_order_relaxed);
+    // FEAT-SGT-087: records of the picture that had this number before are all older than this.
+    entry->id.value = PictureIds::Take();
+    PictureIds::touched[entry->id.value].store(generation.load(std::memory_order_acquire) + 1,
+                                               std::memory_order_release);
     ImageEntry* result;
     bool remembered = false;
     // A CPU invalidation must see either the journal entry or the fully indexed target.
@@ -746,6 +752,75 @@ ImageEntry* ImageRegistry::Find(const VideoCore::ImageInfo& info, bool render_ta
         QueueUpload(result);
     }
     return result;
+}
+
+// FEAT-SGT-087
+namespace {
+struct FreeIds {
+    std::mutex mutex;
+    std::vector<u16> free;
+    u32 next = 1;
+};
+FreeIds& PictureIdPool() {
+    static FreeIds* const pool = new FreeIds; // (pictures may be freed as the process ends)
+    return *pool;
+}
+} // namespace
+
+u16 PictureIds::Take() {
+    auto& pool = PictureIdPool();
+    std::scoped_lock lock{pool.mutex};
+    if (!pool.free.empty()) {
+        const u16 id = pool.free.back();
+        pool.free.pop_back();
+        return id;
+    }
+    return pool.next < Max ? u16(pool.next++) : u16{0};
+}
+
+void PictureIds::Return(u16 id) {
+    auto& pool = PictureIdPool();
+    std::scoped_lock lock{pool.mutex};
+    pool.free.push_back(id);
+}
+
+u64 ImageRegistry::NoteTouched() {
+    std::scoped_lock noting{note_mutex};
+    std::vector<Change> fresh;
+    u64 upto = 0;
+    bool all = false;
+    {
+        std::scoped_lock lock{changes_mutex};
+        upto = generation.load(std::memory_order_relaxed);
+        const u64 since = noted_generation.load(std::memory_order_relaxed);
+        const u64 kept = std::min<u64>(change_count, changes.size());
+        u64 i = 0;
+        for (; i < kept; ++i) {
+            const Change& change = changes[(change_count - 1 - i) % changes.size()];
+            if (change.generation <= since) break;
+            fresh.push_back(change);
+        }
+        all = i == kept && change_count > kept; // the log no longer reaches back that far
+    }
+    const auto touch = [](u32 id, u64 at) {
+        auto& touched = PictureIds::touched[id];
+        u64 was = touched.load(std::memory_order_relaxed);
+        while (was < at && !touched.compare_exchange_weak(was, at, std::memory_order_acq_rel)) {
+        }
+    };
+    if (all) {
+        for (u32 id = 1; id < PictureIds::Max; ++id) touch(id, upto);
+    } else {
+        // No lock of the registry is held here. A picture still indexed can't have been marked
+        // dropped: RetireTaken takes it out of the index first.
+        for (const Change& change : fresh) {
+            ForEachOverlapping(change.begin, change.end, [&](ImageEntry& entry) {
+                touch(entry.id.value, change.generation);
+            });
+        }
+    }
+    noted_generation.store(upto, std::memory_order_release);
+    return upto;
 }
 
 void ImageRegistry::NoteChanges(std::span<const std::pair<VAddr, VAddr>> ranges, u8 kind) {
@@ -1070,6 +1145,7 @@ void ImageRegistry::IndexEntry(ImageEntry& entry) {
     std::unique_lock lock{granule_mutex};
     for (u64 g = base >> GranuleBits; g <= (base + span - 1) >> GranuleBits; ++g) {
         granules[g].push_back(&entry);
+        if (g < MarkedGranules) granule_marks[g >> 6] |= u64{1} << (g & 63); // PERF-SGT-475
     }
 }
 
@@ -1088,6 +1164,7 @@ void ImageRegistry::UnindexEntry(ImageEntry& entry) {
         }
         if (list.empty()) {
             granules.erase(it);
+            if (g < MarkedGranules) granule_marks[g >> 6] &= ~(u64{1} << (g & 63)); // PERF-SGT-475
         }
     }
 }
@@ -1300,7 +1377,11 @@ void ImageRegistry::ForEachOverlapping(VAddr begin, VAddr end,
         }
         return;
     }
+    const bool marked = Common::LeanOn(); // PERF-SGT-475
     for (u64 g = first; g <= last; ++g) {
+        if (marked && g < MarkedGranules && !((granule_marks[g >> 6] >> (g & 63)) & 1)) {
+            continue;
+        }
         if (const auto it = granules.find(g); it != granules.end()) {
             visit(g, it->second);
         }
@@ -1366,12 +1447,13 @@ u32 ImageRegistry::Evict(u64 before, const std::function<void(ImageEntry&)>& on_
     // shard whenever something went (1.8%). With fewer shards a frame the scan goes round
     // the table over several frames; a frame's budget is still filled whenever the shards
     // it visits hold that many idle pictures.
-    static const u32 scan_shards = [] {
+    static const u32 set_shards = [] {
         const char* env = std::getenv("SHADGT_EVICT_SCAN_SHARDS");
-        // PERF-GTS-407: 8 shards a frame unless set.
-        const u32 value = env && *env ? u32(std::strtoul(env, nullptr, 10)) : 8;
-        return std::clamp<u32>(value, 1, NumShards);
+        return env && *env ? std::clamp<u32>(u32(std::strtoul(env, nullptr, 10)), 1, NumShards) : 0u;
     }();
+    // PERF-GTS-407: 8 shards a frame unless set. PERF-SGT-474: 2. GT7's replay drops one picture a
+    // frame, and each shard is still looked at every 32 frames, for pictures idle for 120.
+    const u32 scan_shards = set_shards != 0 ? set_shards : Common::LeanOn() ? 2u : 8u;
     const u32 visits = bounded ? scan_shards : NumShards;
     if (bounded) eviction_shard_cursor = (first + visits) % NumShards;
     for (u32 i = 0; i < visits; ++i) {
@@ -1390,6 +1472,9 @@ u32 ImageRegistry::Evict(u64 before, const std::function<void(ImageEntry&)>& on_
             gone.insert(entry);
         }
     }
+    // PERF-SGT-474: more may be left in these shards than a frame lets go: they come next again, or a
+    // busy one (all pictures of an address share a shard) could fill faster than it is emptied.
+    if (bounded && gone.size() >= max_retired && Common::LeanOn()) eviction_shard_cursor = first;
     if (gone.empty()) {
         return 0;
     }
@@ -1484,6 +1569,10 @@ u32 ImageRegistry::RetireTaken(std::vector<std::unique_ptr<ImageEntry>>& taken,
         for (const auto& entry : taken) {
             UnindexEntry(*entry);
         }
+    }
+    // FEAT-SGT-087: before the generation moves on: no record reads them from then on.
+    for (const auto& entry : taken) {
+        PictureIds::touched[entry->id.value].store(~u64{0}, std::memory_order_release);
     }
     // Pending receipts without a submitted stream retire with their entry. Submitted
     // receipts remain owned by the scheduler until the graphics tick completes.

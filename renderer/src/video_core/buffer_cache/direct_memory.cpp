@@ -626,6 +626,18 @@ namespace {
 const std::vector<std::pair<VAddr, VAddr>>& ListedInPlaceRanges();
 } // namespace
 
+std::optional<std::pair<const Buffer*, u64>> DirectMemory::FindSpan(VAddr address, u64 size) const {
+    if (size == 0 || address > UINT64_MAX - size) return std::nullopt;
+    std::scoped_lock lk{mutex};
+    for (const auto& [key, span] : span_views) {
+        if (key > address) break;
+        if (span.begin <= address && address + size <= span.end && span.wrapper) {
+            return std::make_pair(static_cast<const Buffer*>(span.wrapper.get()), address - span.begin);
+        }
+    }
+    return std::nullopt;
+}
+
 std::optional<std::pair<const Buffer*, u64>> DirectMemory::FindOrImportSpan(VAddr address,
                                                                            u64 size) {
     Native::OrderedTiming::Scope ordered_timing{Native::OrderedTiming::Import}; // DIAG-SGT-023
@@ -685,6 +697,8 @@ std::optional<std::pair<const Buffer*, u64>> DirectMemory::FindOrImportSpan(VAdd
     // a failed one left the reads it held to import it again (14-24 ms each, every frame).
     const auto retire_at = [&](VAddr at) {
         if (const auto old = span_views.find(at); old != span_views.end()) {
+            // FEAT-SGT-092: remembered binds (and PERF-SGT-457's) must not outlive it.
+            imported_view_epoch.fetch_add(1, std::memory_order_acq_rel);
             held_native_releases.push_back(std::move(old->second.lease));
             span_views.erase(old);
             if (!hold_native_releases) {

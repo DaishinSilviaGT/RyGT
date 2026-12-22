@@ -15,6 +15,8 @@
 // with the full one). SHADGT_SEEN_STATS=1: a line every 5 s. SHADGT_SEEN_AB=<s>: phases of <s>
 // seconds in cycles of off, on, off, on, verify for the whole run, with a line at each phase's end.
 #include "video_core/renderer_vulkan/vk_rasterizer_internal.h"
+#include "common/buffer_parts.h"
+#include "common/lean_switch.h"
 #include "video_core/amdgpu/read_ahead_states.h"
 #include "ryty_gpu/ryty_hdr_ui.h"
 #include "shader_recompiler/frontend/fetch_shader.h"
@@ -262,6 +264,16 @@ struct Rasterizer::SeenTable {
     /// retained draws on and off (and check them in the fifth) while seen-select stays on.
     bool retained_phase{true};
     bool retained_verify{};
+    /// FEAT-SGT-094: the last pixel stage selected here, and its number.
+    struct {
+        const Shader::Info* info{};
+        u64 identity{};
+        u32 num_user_data{};
+        std::array<u32, Shader::NUM_USER_DATA_REGS> user_data{};
+        std::vector<u32> flattened;
+        u64 run{};
+    } pixel;
+    u64 pixel_runs{};
 };
 
 static bool RetainedAb() {
@@ -280,6 +292,116 @@ static bool RangeAb() {
         return v && v[0] == '1';
     }();
     return on;
+}
+
+/// FEAT-SGT-085 (SHADGT_TABLES_AB=1 with SHADGT_SEEN_AB): the phases have the bind write the stage
+/// tables itself or by way of descriptor writes (both, compared, in the fifth).
+static bool TablesAb() {
+    static const bool on = [] {
+        const char* v = std::getenv("SHADGT_TABLES_AB");
+        return v && v[0] == '1';
+    }();
+    return on;
+}
+
+/// FEAT-SGT-086 (SHADGT_SLOTS_AB=1 with SHADGT_SEEN_AB): the phases keep heap slots while their own
+/// handles live, or look all up again when any handle died (the fifth: kept, and compared with
+/// tables whose slots come from the heap's map).
+static bool SlotsAb() {
+    static const bool on = [] {
+        const char* v = std::getenv("SHADGT_SLOTS_AB");
+        return v && v[0] == '1';
+    }();
+    return on;
+}
+
+/// FEAT-SGT-087 (SHADGT_SETS_AB=1 with SHADGT_SEEN_AB): the phases bind a stage's pictures from
+/// records or one by one (the fifth: one by one, and compared with the record).
+static bool SetsAb() {
+    static const bool on = [] {
+        const char* v = std::getenv("SHADGT_SETS_AB");
+        return v && v[0] == '1';
+    }();
+    return on;
+}
+
+/// FEAT-SGT-088 to 090 (SHADGT_SETUP_AB=1 with SHADGT_SEEN_AB): a draw's set-up done anew at every
+/// draw (phases 1 and 3 of five), with its state and vertices kept (2), with its pass kept too (4),
+/// and all of it, compared with the full way (5).
+static bool SetupAb() {
+    static const bool on = [] {
+        const char* v = std::getenv("SHADGT_SETUP_AB");
+        return v && v[0] == '1';
+    }();
+    return on;
+}
+static void SetupPhase(u32 in_cycle) {
+    const bool some = in_cycle == 1 || in_cycle == 3 || in_cycle == 4;
+    AmdGpu::g_state_versions.store(some, std::memory_order_relaxed);
+    Native::g_vertex_records.store(some, std::memory_order_relaxed);
+    AmdGpu::g_keep_pass.store(some && in_cycle != 1, std::memory_order_relaxed);
+    Native::g_setup_verify.store(in_cycle == 4, std::memory_order_relaxed);
+}
+static const char* SetupName() {
+    return Native::g_setup_verify.load()   ? "setup verify"
+           : AmdGpu::KeepPassOn()          ? "setup all"
+           : AmdGpu::StateVersionsOn()     ? "setup state and vertices"
+           : Native::VertexRecordsOn()     ? "setup vertices"
+                                           : "setup off";
+}
+
+/// FEAT-SGT-091 to 093 (SHADGT_AREAS_AB=1 with SHADGT_SEEN_AB): a draw's buffers bound in full (the
+/// first phase of five), by plan with only what needs no view or mirror (2), all and none in turns of 16
+/// frames (3, see BufferAreasFrame), all (4), and all, compared with the full way (5).
+static bool AreasAb() {
+    static const bool on = [] {
+        const char* v = std::getenv("SHADGT_AREAS_AB");
+        return v && v[0] == '1';
+    }();
+    return on;
+}
+static void AreasPhase(u32 in_cycle) {
+    Common::g_buffer_parts.store(in_cycle == 0   ? 0u
+                                 : in_cycle == 1 ? u32(Common::BufferPlans)
+                                                 : 7u,
+                                 std::memory_order_relaxed);
+    Common::g_buffer_pairs.store(in_cycle == 2, std::memory_order_relaxed);
+    Common::g_buffer_verify.store(in_cycle == 4, std::memory_order_relaxed);
+}
+static const char* AreasName() {
+    if (Common::g_buffer_verify.load()) return "areas verify";
+    if (Common::g_buffer_pairs.load()) return "areas in turns";
+    const u32 parts = Common::BufferParts();
+    return parts == 0 ? "areas off" : parts == Common::BufferPlans ? "areas plans only" : "areas all";
+}
+
+/// PERF-SGT-472 to 475 (SHADGT_LEAN_AB=1 with SHADGT_SEEN_AB): the ways before (the first phase of
+/// five), the new ones (2, 4), both in turns of 16 frames (3, see BufferAreasFrame), and the new ones
+/// with the write notes kept and asked both ways, and buffers bound both ways (5).
+static bool LeanAb() {
+    static const bool on = [] {
+        const char* v = std::getenv("SHADGT_LEAN_AB");
+        return v && v[0] == '1';
+    }();
+    return on;
+}
+static void SetLeanPhase(u32 in_cycle) {
+    using Common::LeanPhase;
+    Common::g_lean_phase.store(in_cycle == 0   ? LeanPhase::Off
+                               : in_cycle == 2 ? LeanPhase::Turns
+                               : in_cycle == 4 ? LeanPhase::Verify
+                                               : LeanPhase::On,
+                               std::memory_order_relaxed);
+    Common::g_buffer_verify.store(in_cycle == 4, std::memory_order_relaxed);
+}
+static const char* LeanName() {
+    switch (Common::g_lean_phase.load(std::memory_order_relaxed)) {
+    case Common::LeanPhase::AsSet: return "lean as set";
+    case Common::LeanPhase::Off: return "lean off";
+    case Common::LeanPhase::On: return "lean on";
+    case Common::LeanPhase::Turns: return "lean in turns";
+    default: return "lean verify";
+    }
 }
 
 /// FEAT-SGT-084: the memo counts since the last line, a frame.
@@ -308,6 +430,157 @@ static void MemoLine(u32 phase, u32 frames, double ticks_per_us) {
                 c[MemoMovePicMade], c[MemoMovePicEvicted], c[MemoMovePicReused], c[MemoMoveRegion],
                 c[MemoMoveRegionDrop], c[MemoMovePromote], c[MemoMoveMirrorDrop],
                 c[MemoMoveMirrorEvict], c[MemoMoveHard], c[MemoMoveImport]);
+    // FEAT-SGT-085: the bind and the push together (the tables' work moves between them).
+    const auto us = [&](MemoCounter ticks, MemoCounter calls) {
+        return c[calls] ? c[ticks] / ticks_per_us / c[calls] : 0.0;
+    };
+    LOG_WARNING(Render_Vulkan,
+                "FEAT-SGT-085: tables phase {} ({}{}), bind {:.2f} + push {:.2f} = {:.2f} us a draw, all of "
+                "a draw {:.2f} us ({:.0f} draws a frame); a frame: slots not in the thread's cache {:.1f}, "
+                "memos' slots looked up {:.1f}, tables looked up again {:.1f}; verified {:.0f} differed {:.1f}",
+                phase, DirectTablesOn() ? "direct" : "writes", g_direct_tables_verify.load() ? ", verify" : "",
+                us(MemoBindTicks, MemoBindDraws), us(MemoPushTicks, MemoBindDraws),
+                us(MemoBindTicks, MemoBindDraws) + us(MemoPushTicks, MemoBindDraws),
+                us(MemoDrawTicks, MemoDraws), c[MemoDraws], c[MemoSlotLookup],
+                c[MemoSlotAgain] + c[MemoSlotMoved], c[MemoTablesAgain] + c[MemoTablesSwapped],
+                c[MemoVerified], c[MemoVerifyDiffered]);
+    LOG_WARNING(Render_Vulkan,
+                "FEAT-SGT-086: slots phase {} ({}), a frame: handles dropped {:.1f} times, {:.1f} handles, "
+                "{:.1f} with a slot; memos after a drop: slots held {:.0f}, looked up {:.0f}; new memos' "
+                "{:.0f}; look-ups past the thread's cache {:.0f} taking {:.3f} ms; tables looked up again at "
+                "the push: a drop {:.1f}, a picture swapped {:.1f}",
+                phase, KeepSlotsOn() ? "kept" : "all again", c[MemoDrops], c[MemoDropHandles], c[MemoDropSlots],
+                c[MemoSlotKept], c[MemoSlotMoved], c[MemoSlotAgain], c[MemoSlotLookup],
+                c[MemoSlotTicks] / ticks_per_us / 1000.0, c[MemoTablesAgain], c[MemoTablesSwapped]);
+    const double others = c[MemoPicStages] - c[MemoSetHit];
+    LOG_WARNING(Render_Vulkan,
+                "FEAT-SGT-087: sets phase {} ({}{}), pictures {:.3f} us a draw; a frame: stages {:.0f}, from "
+                "a record {:.0f} at {:.3f} us, others {:.0f} at {:.3f} us; verified {:.0f} differed {:.1f} "
+                "not quiet {:.1f}",
+                phase, PictureSetsOn() ? "on" : "off", g_picture_sets_verify.load() ? ", verify" : "",
+                us(MemoPicTicks, MemoBindDraws), c[MemoPicStages], c[MemoSetHit],
+                us(MemoSetHitTicks, MemoSetHit), others,
+                others > 0 ? (c[MemoPicTicks] - c[MemoSetHitTicks]) / ticks_per_us / others : 0.0,
+                c[MemoSetVerified], c[MemoSetDiffered], c[MemoSetNotQuiet]);
+    LOG_WARNING(Render_Vulkan,
+                "FEAT-SGT-087: sets phase {} why, a frame: no record {:.0f}, touched {:.0f}, slots {:.0f}, "
+                "samplers {:.0f}, not kept for the stage {:.0f}; made {:.0f}, not made (null {:.0f}, no memo "
+                "{:.0f}, range {:.0f}, slot {:.0f}); plans {:.1f} (moved {:.1f}); pictures asked about {:.0f}, settled "
+                "{:.0f}; records used {:.0f}, {:.0f} KB",
+                phase, c[MemoSetNew], c[MemoSetTouched], c[MemoSetSlots], c[MemoSetSamplers],
+                c[MemoSetNotPlain], c[MemoSetMade], c[MemoSetUnfitNull], c[MemoSetUnfitNoMemo],
+                c[MemoSetUnfitRange], c[MemoSetUnfitSlot], c[MemoSetPlans],
+                c[MemoSetPlansMoved], c[MemoSetAsked],
+                c[MemoSetSettled], c[MemoSetUsed], c[MemoSetBytes] / 1024.0);
+    LOG_WARNING(Render_Vulkan,
+                "FEAT-SGT-087: sets phase {} pictures that move, a frame: looked up beside a record {:.0f}, not "
+                "found so {:.0f} (memo of another T# {:.0f}, changed there {:.0f}, no slot {:.0f}); places that "
+                "turned {:.2f}",
+                phase, c[MemoSetMoves], c[MemoSetMoveOther] + c[MemoSetMoveChanged] + c[MemoSetMoveSlot],
+                c[MemoSetMoveOther], c[MemoSetMoveChanged], c[MemoSetMoveSlot], c[MemoSetMoveTurned]);
+    if (const double seen = c[MemoMissSets]; seen > 0) { // a few frames of 16: shares, not counts
+        LOG_WARNING(Render_Vulkan,
+                    "FEAT-SGT-087: sets phase {} missed sets against the most alike of three frames: stage not "
+                    "seen {:.1f}%; parts that differ {:.2f} a set; of 100 sets: T# address {:.0f}, rest of word 0 "
+                    "{:.0f}, word 1 {:.0f}, word 2 {:.0f}, word 3 {:.0f}, S# {:.0f}",
+                    phase, 100 * c[MemoMissStage] / seen, c[MemoMissParts] / seen,
+                    100 * c[MemoMissAddress] / seen, 100 * c[MemoMissWord0] / seen,
+                    100 * c[MemoMissWord1] / seen, 100 * c[MemoMissWord2] / seen,
+                    100 * c[MemoMissWord3] / seen, 100 * c[MemoMissSampler] / seen);
+    }
+    LOG_WARNING(Render_Vulkan,
+                "FEAT-SGT-088: setup phase {} ({}), us a draw: state {:.3f}, targets {:.3f}, vertices "
+                "{:.3f} ({:.0f} draws a frame timed); state parts a frame: kept {:.0f}, made {:.0f}; "
+                "verified {:.0f} differed {:.3f}",
+                phase, SetupName(), us(MemoSetupStateTicks, MemoSetupTimed),
+                us(MemoSetupTargetTicks, MemoSetupTimed), us(MemoSetupVertexTicks, MemoSetupTimed),
+                c[MemoSetupTimed], c[MemoStateKept], c[MemoStateMade], c[MemoStateVerified],
+                c[MemoStateDiffered]);
+    LOG_WARNING(Render_Vulkan,
+                "FEAT-SGT-089: setup phase {} targets, a frame: as the draw before {:.0f}; not: registers "
+                "{:.0f}, frame or list {:.0f}, written {:.0f}, pictures {:.0f}, clear {:.0f}, pending {:.0f}; "
+                "writes already noted {:.0f}, noted {:.0f} (pass begun {:.0f}, written {:.0f}, others {:.0f}; "
+                "written back {:.0f}); verified {:.0f} differed {:.3f}",
+                phase, c[MemoPassKept], c[MemoPassRegs], c[MemoPassList], c[MemoPassWritten],
+                c[MemoPassMemo], c[MemoPassClear], c[MemoPassPending], c[MemoNoteKept], c[MemoNoteMade],
+                c[MemoNotePass], c[MemoNoteWritten], c[MemoNoteOther], c[MemoNoteWriteback],
+                c[MemoPassVerified], c[MemoPassDiffered]);
+    LOG_WARNING(Render_Vulkan,
+                "FEAT-SGT-090: setup phase {} vertices, a frame: from a record {:.0f} (next in order {:.0f}); "
+                "not: none {:.0f}, cut {:.0f}, touched {:.0f}, pending {:.0f}, not plain {:.0f}; made {:.0f} "
+                "({:.1f} attributes, {:.1f} sources), not made: listed {:.0f}, in place {:.0f}, unmapped "
+                "{:.0f}, too many sources {:.0f}, no room {:.0f}; verified {:.0f} differed {:.3f}",
+                phase, c[MemoVertexHit], c[MemoVertexNext], c[MemoVertexNone], c[MemoVertexCut],
+                c[MemoVertexTouched], c[MemoVertexPending], c[MemoVertexNotPlain], c[MemoVertexMade],
+                c[MemoVertexMade] ? c[MemoVertexAttributes] / c[MemoVertexMade] : 0.0,
+                c[MemoVertexMade] ? c[MemoVertexSources] / c[MemoVertexMade] : 0.0, c[MemoVertexListed],
+                c[MemoVertexInPlace], c[MemoVertexNoOwner], c[MemoVertexWide], c[MemoVertexFull],
+                c[MemoVertexVerified], c[MemoVertexDiffered]);
+    LOG_WARNING(Render_Vulkan,
+                "FEAT-SGT-091: areas phase {} ({}), buffers {:.3f} us a draw; a frame: stages {:.0f} (by plan "
+                "{:.0f}, not to be planned {:.0f}); null {:.0f}, user data {:.0f}, copied {:.0f}, in a mirror "
+                "{:.0f}, region {:.0f}, view {:.0f}, open-ended in a view {:.0f}, by page table {:.0f}; "
+                "verified {:.0f} differed {:.3f}",
+                phase, AreasAb() ? AreasName() : "as set", us(MemoBufTicks, MemoBindDraws), c[MemoBufStages],
+                c[MemoAreaStages], c[MemoAreaUnplanned], c[MemoAreaNull], c[MemoAreaFlat],
+                c[MemoAreaCopy], c[MemoAreaMirror], c[MemoAreaRegion], c[MemoAreaView],
+                c[MemoAreaOpenView], c[MemoAreaRow], c[MemoAreaVerified], c[MemoAreaDiffered]);
+    LOG_WARNING(Render_Vulkan,
+                "FEAT-SGT-091: areas phase {} bound in full, a frame: written {:.0f}, special {:.0f}, large "
+                "{:.0f}, written lately or not readable {:.0f}, first offered {:.0f}, pages pending {:.0f}, no "
+                "area {:.0f}, part off {:.0f}; areas made {:.1f}, found {:.1f}, learnt {:.1f}, not to be learnt "
+                "{:.1f}; stages planned {:.1f}; verify: changed meanwhile {:.2f}, other view {:.1f}, bytes "
+                "(of one copy in 16) {:.2f}",
+                phase, c[MemoAreaOldWritten], c[MemoAreaOldSpecial], c[MemoAreaOldLarge],
+                c[MemoAreaOldWrote], c[MemoAreaOldOffer], c[MemoAreaOldPending], c[MemoAreaOldNone],
+                c[MemoAreaOldPart], c[MemoAreaMade], c[MemoAreaFound], c[MemoAreaLearnt],
+                c[MemoAreaUnfit], c[MemoAreaPlans], c[MemoAreaMoved], c[MemoAreaOtherView],
+                c[MemoAreaBytes]);
+    const auto ms = [&](MemoCounter i) { return c[i] / ticks_per_us / 1000.0; };
+    LOG_WARNING(Render_Vulkan,
+                "PERF-SGT-472: lean phase {} ({}), a frame: dispatches {:.0f} in {:.3f} ms; refreshes {:.0f} "
+                "of {:.0f} pages in {:.3f} ms (some in dispatches); idle pictures {:.3f} ms; written lately "
+                "asked both ways {:.0f} differed {:.3f}",
+                phase, LeanAb() ? LeanName() : "as set", c[MemoLeanDispatches], ms(MemoLeanDispatchTicks),
+                c[MemoLeanRefreshes], c[MemoLeanRefreshPages], ms(MemoLeanRefreshTicks),
+                ms(MemoLeanEvictTicks), c[MemoLeanAsked], c[MemoLeanDiffered]);
+    LOG_WARNING(Render_Vulkan,
+                "FEAT-SGT-094: keep phase {} (pixel stage {}), a frame: as the draw before {:.0f}, kept {:.0f}; "
+                "not: a job between {:.0f}, another list {:.0f}, buffers or pictures made or written {:.0f}, a "
+                "picture with work {:.0f}, other {:.0f}; checked {:.2f} differed {:.4f}",
+                phase, KeepPixelOn() ? "on" : "off", c[MemoKeepAsked], c[MemoKept], c[MemoKeepJob],
+                c[MemoKeepList], c[MemoKeepStamp], c[MemoKeepPicture], c[MemoKeepOther], c[MemoKeepChecked],
+                c[MemoKeepDiffered]);
+    LOG_WARNING(Render_Vulkan,
+                "FEAT-SGT-095: keep phase {} (repeated draws {}), a frame: after a plain draw {:.0f}, repeated "
+                "{:.0f}; not: pipeline or registers {:.0f}, pass {:.0f}, given up {:.0f}; checked {:.2f} "
+                "differed {:.4f}",
+                phase, RepeatDrawsOn() ? "on" : "off", c[MemoRepeatAsked], c[MemoRepeated],
+                c[MemoRepeatState], c[MemoRepeatPass], c[MemoRepeatGaveUp], c[MemoRepeatChecked],
+                c[MemoRepeatDiffered]);
+    if (c[MemoChDraws] + c[MemoChNew] >= 1.0) { // DIAG-SGT-085 (less: counts late from the phase before)
+        static constexpr std::array<const char*, MemoChKinds> names{
+            "draws, all parts", "draws, pictures and samplers", "V#s", "buffer places", "user data",
+            "user data but V#s", "user data read from memory but V#s", "pictures", "samplers"};
+        LOG_WARNING(Render_Vulkan, "DIAG-SGT-085: draws compared {:.0f} a frame, not seen in the last {} frames {:.0f}",
+                    c[MemoChDraws], MemoChBack, c[MemoChNew]);
+        for (u32 kind = 0; kind < MemoChKinds; ++kind) {
+            const double* const at = c.data() + MemoChFirst + kind * (MemoChBack + 1);
+            double all = 0;
+            for (u32 n = 0; n <= MemoChBack; ++n) all += at[n];
+            std::string text;
+            for (u32 n = 0; n <= MemoChBack && all > 0; ++n) {
+                text += n < MemoChBack ? fmt::format(" {}:{:.1f}%", n + 1, 100.0 * at[n] / all)
+                                       : fmt::format(" none:{:.1f}%", 100.0 * at[n] / all);
+            }
+            LOG_WARNING(Render_Vulkan, "DIAG-SGT-085: {} ({:.0f} a frame) last the same, frames back:{}",
+                        names[kind], all, text);
+        }
+    }
+}
+
+void Rasterizer::ForgetPixelRun() {
+    if (seen_table) seen_table->pixel.run = 0;
 }
 
 bool Rasterizer::SeenSelectOn() {
@@ -353,8 +626,17 @@ void Rasterizer::SeenWindow(SeenTable& t, bool force_line) {
                 "{:.0f} hits {:.0f}; check {:.2f} us a hit, full {:.2f} us a miss, select {:.2f} ms; "
                 "recorded {:.0f} not {:.0f} rehash {:.0f}; verified {} failed {} flat {}",
                 t.phase_index,
+                AreasAb() ? AreasName() :
+                LeanAb() ? LeanName() :
                 RangeAb() ? (Native::g_range_verify.load() ? "range verify"
                              : Native::RangeMemosOn() ? "range on" : "range off") :
+                TablesAb() ? (Native::g_direct_tables_verify.load() ? "tables verify"
+                              : Native::DirectTablesOn() ? "tables direct" : "tables by writes") :
+                SlotsAb() ? (Native::g_direct_tables_verify.load() ? "slots verify"
+                             : Native::KeepSlotsOn() ? "slots kept" : "slots all again") :
+                SetsAb() ? (Native::g_picture_sets_verify.load() ? "sets verify"
+                            : Native::PictureSetsOn() ? "sets on" : "sets off") :
+                SetupAb() ? SetupName() :
                 RetainedAb() ? (t.retained_verify ? "retained verify" : t.retained_phase ? "retained on" : "retained off")
                              : t.verify_phase ? "verify" : t.phase_on ? "on" : "off",
                 frames ? seconds * 1000.0 / frames : 0.0, frames, s.draws * per_frame,
@@ -383,7 +665,15 @@ void Rasterizer::SeenWindow(SeenTable& t, bool force_line) {
         const u32 in_cycle = t.phase_index % 5;
         t.phase_on = in_cycle == 1 || in_cycle == 3 || in_cycle == 4;
         t.verify_phase = in_cycle == 4;
-        if (RetainedAb()) { // FEAT-SGT-083
+        if (AreasAb()) { // FEAT-SGT-091
+            AreasPhase(in_cycle);
+            t.phase_on = true;
+            t.verify_phase = false;
+        } else if (LeanAb()) { // PERF-SGT-472
+            SetLeanPhase(in_cycle);
+            t.phase_on = true;
+            t.verify_phase = false;
+        } else if (RetainedAb()) { // FEAT-SGT-083
             t.retained_phase = t.phase_on;
             t.retained_verify = t.verify_phase;
             t.phase_on = true;
@@ -391,6 +681,25 @@ void Rasterizer::SeenWindow(SeenTable& t, bool force_line) {
         } else if (RangeAb()) { // FEAT-SGT-084
             Native::g_range_memos.store(t.phase_on, std::memory_order_relaxed);
             Native::g_range_verify.store(t.verify_phase, std::memory_order_relaxed);
+            t.phase_on = true;
+            t.verify_phase = false;
+        } else if (TablesAb()) { // FEAT-SGT-085
+            Native::g_direct_tables.store(t.phase_on, std::memory_order_relaxed);
+            Native::g_direct_tables_verify.store(t.verify_phase, std::memory_order_relaxed);
+            t.phase_on = true;
+            t.verify_phase = false;
+        } else if (SlotsAb()) { // FEAT-SGT-086
+            Native::g_keep_slots.store(t.phase_on, std::memory_order_relaxed);
+            Native::g_direct_tables_verify.store(t.verify_phase, std::memory_order_relaxed);
+            t.phase_on = true;
+            t.verify_phase = false;
+        } else if (SetsAb()) { // FEAT-SGT-087
+            Native::g_picture_sets.store(t.phase_on, std::memory_order_relaxed);
+            Native::g_picture_sets_verify.store(t.verify_phase, std::memory_order_relaxed);
+            t.phase_on = true;
+            t.verify_phase = false;
+        } else if (SetupAb()) { // FEAT-SGT-088
+            SetupPhase(in_cycle);
             t.phase_on = true;
             t.verify_phase = false;
         }
@@ -442,9 +751,18 @@ Rasterizer::SelectedPipelinePtr Rasterizer::SelectSeenAhead(u64 tag, bool& regs_
         // pipeline cache's own teardown never waits for.
         seen_table = new SeenTable{};
         if (std::getenv("SHADGT_SEEN_AB")) {
-            seen_table->phase_on = RetainedAb() || RangeAb(); // FEAT-SGT-083: seen-select stays on
+            // FEAT-SGT-083: seen-select stays on
+            seen_table->phase_on =
+                RetainedAb() || RangeAb() || TablesAb() || SlotsAb() || SetsAb() || SetupAb() ||
+                AreasAb() || LeanAb();
             seen_table->retained_phase = !RetainedAb();
-            if (RangeAb()) Native::g_range_memos.store(false, std::memory_order_relaxed); // phase 0: off
+            if (AreasAb()) AreasPhase(0);
+            else if (LeanAb()) SetLeanPhase(0);
+            else if (RangeAb()) Native::g_range_memos.store(false, std::memory_order_relaxed); // phase 0: off
+            else if (TablesAb() && !RetainedAb()) Native::g_direct_tables.store(false, std::memory_order_relaxed);
+            else if (SlotsAb() && !RetainedAb()) Native::g_keep_slots.store(false, std::memory_order_relaxed);
+            else if (SetsAb() && !RetainedAb()) Native::g_picture_sets.store(false, std::memory_order_relaxed);
+            else if (SetupAb() && !RetainedAb()) SetupPhase(0);
         }
     }
     auto& t = *seen_table;
@@ -582,6 +900,20 @@ Rasterizer::SelectedPipelinePtr Rasterizer::SelectSeenAhead(u64 tag, bool& regs_
                 break;
             }
             out.flattened.resize(flat_dw);
+            // FEAT-SGT-094: the program and registers of the last pixel stage: its words first (some of
+            // them no walker writes), then what they are now.
+            auto& pixel = t.pixel;
+            const bool is_pixel = rec.sw[i] == u8(Shader::SwStage::Fragment) && Native::KeepPixelOn();
+            const bool as_last = is_pixel && pixel.run != 0 && pixel.info == &info &&
+                                 pixel.identity == info.identity &&
+                                 pixel.num_user_data == out.num_user_data &&
+                                 pixel.flattened.size() == flat_dw &&
+                                 std::equal(out.user_data.begin(),
+                                            out.user_data.begin() + out.num_user_data,
+                                            pixel.user_data.begin());
+            if (as_last) std::memcpy(out.flattened.data(), pixel.flattened.data(), flat_dw * 4);
+            out.run = 0;
+            out.same_run = false;
             std::memcpy(out.flattened.data(), out.user_data.data(), out.num_user_data * 4);
             if (info.srt_info.walker_func) {
                 static thread_local std::vector<u64> sources;
@@ -593,6 +925,18 @@ Rasterizer::SelectedPipelinePtr Rasterizer::SelectSeenAhead(u64 tag, bool& regs_
                     ok = false;
                     break;
                 }
+            }
+            if (is_pixel) {
+                out.same_run = as_last && out.flattened == pixel.flattened;
+                if (!out.same_run) {
+                    pixel.info = &info;
+                    pixel.identity = info.identity;
+                    pixel.num_user_data = out.num_user_data;
+                    pixel.user_data = out.user_data;
+                    pixel.flattened = out.flattened;
+                    pixel.run = ++t.pixel_runs;
+                }
+                out.run = pixel.run;
             }
             const std::span<const u32> ud{out.user_data.data(), out.num_user_data};
             if (StageInputs(parts, rec.sw[i], info, out.flattened, ud, fetch_of(info, ud, false)) != KeyOk) {

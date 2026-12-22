@@ -655,6 +655,7 @@ void DrawPipe::Run(std::stop_token stop) {
                 }
                 batch.front().PrefetchHints();
             }
+            ++t_recorder_jobs; // FEAT-SGT-094
             work();
             ++ran;
 #ifndef NDEBUG

@@ -244,6 +244,7 @@ void NativeRenderer::WrittenSubresources(const Native::ImageEntry* entry, u64 at
     if (!entry) {
         return;
     }
+    ++image_epoch; // FEAT-SGT-089
     auto* written = const_cast<Native::ImageEntry*>(entry);
 #if !defined(NDEBUG)
     const bool watched = Native::WatchedTexture(entry->info.guest_address,
@@ -397,6 +398,7 @@ void NativeRenderer::CheckAndRefreshSources(Native::ImageEntry& texture) {
         }
         return;
     }
+    ++image_epoch; // FEAT-SGT-089: the next draw into one of its sources marks it again
     // FIX-207: textures made of a target that is itself made of targets. GT7 draws each
     // reflection probe into a 128x128 cube target and its mips 1-7 as targets of their own
     // (FIX-197 copies those into the cube target), and the lighting samples the probe through a
@@ -1047,6 +1049,37 @@ void NativeRenderer::DiagWrites(const Targets* targets, const DrawBindings& b) {
     }
 }
 
+void NativeRenderer::VerifyNotedWrites(const Targets& targets) {
+    // FEAT-SGT-089, the verify phase: noted again, these writes would change nothing but clocks.
+    const Stream& s = Ctx().stream;
+    bool noted = true;
+    const auto look = [&](const Native::ImageEntry* entry) {
+        if (!entry) return;
+        auto* target = const_cast<Native::ImageEntry*>(entry);
+        noted = noted && s.written.Contains(entry, s.hud) && s.attach_dirty.Contains(entry, s.hud) &&
+                target->write_version.load(std::memory_order_relaxed) != 0 &&
+                target->written_frame.load(std::memory_order_relaxed) == frame &&
+                target->rewrite == Native::ImageEntry::Rewrite::None;
+        std::scoped_lock lock{target->sources_mutex};
+        for (const auto* texture : target->dependents) {
+            noted = noted && texture->sources_dirty.load(std::memory_order_relaxed);
+        }
+    };
+    for (const auto* entry : targets.colors) look(entry);
+    look(targets.depth);
+    Native::MemoCount(Native::MemoPassVerified);
+    if (!noted) {
+        Native::MemoCount(Native::MemoPassDiffered);
+        static std::atomic<u32> logged{0};
+        if (logged.fetch_add(1, std::memory_order_relaxed) < 20) {
+            LOG_WARNING(Render_Vulkan, "FEAT-SGT-089: a draw's writes into {:#x} were not all noted",
+                        targets.colors[0] ? targets.colors[0]->info.guest_address
+                        : targets.depth   ? targets.depth->info.guest_address
+                                          : 0);
+        }
+    }
+}
+
 void NativeRenderer::NoteWrites(const Targets* targets, const DrawBindings& b) {
     Native::OrderedTiming::Scope ordered_timing{Native::OrderedTiming::NoteWrites}; // DIAG-SGT-023
 #ifdef SHADGT_DIAGNOSTICS // PERF-SGT-470
@@ -1119,7 +1152,15 @@ void NativeRenderer::NoteWrites(const Targets* targets, const DrawBindings& b) {
     for (const auto* entry : b.sampled) {
         s.read.Add(entry, s.hud); // NAT-140
     }
-    if (targets) {
+    if (targets && WritesAlreadyNoted(*targets)) { // FEAT-SGT-089
+        Native::MemoCount(Native::MemoNoteKept);
+        if (Native::g_setup_verify.load(std::memory_order_relaxed)) {
+            VerifyNotedWrites(*targets);
+        }
+    } else if (targets) {
+        SetupClock clock{Ctx().setup_timed, Native::MemoSetupTargetTicks};
+        Native::MemoCount(Native::MemoNoteMade);
+        bool each_draw = false; // a target goes back to guest memory: looked at at every draw
         const auto attached = [&](const Native::ImageEntry* entry) {
             s.attach_dirty.Add(entry, s.hud); // NAT-140
         };
@@ -1134,8 +1175,10 @@ void NativeRenderer::NoteWrites(const Targets* targets, const DrawBindings& b) {
                 const u64 size = entry->info.guest_size;
                 const auto initial = Native::ClassifyHighCpuWriteback(entry->info.guest_address,
                     size, NativeInplaceFrom(), 0, 0, extra_cpu_writebacks, writeback_size(*entry));
+                each_draw |= initial == Native::HighCpuWriteback::Admit ||
+                             initial == Native::HighCpuWriteback::OverLimit;
                 if (initial == Native::HighCpuWriteback::Existing) {
-                    QueueWriteback(entry); // Preserve all pre-existing GTS cases.
+                    each_draw |= QueueWriteback(entry); // Preserve all pre-existing GTS cases.
                 } else if (initial == Native::HighCpuWriteback::Admit &&
                            std::ranges::find(writebacks, entry) == writebacks.end()) {
                     auto* direct = r.buffer_cache.GetDirectMemory();
@@ -1183,6 +1226,7 @@ void NativeRenderer::NoteWrites(const Targets* targets, const DrawBindings& b) {
             }
         }
         note(targets->depth);
+        KeepPass(*targets, !each_draw); // FEAT-SGT-089
     }
     for (const auto* entry : b.stored) {
         note(entry);

@@ -244,8 +244,8 @@ EmitContext::SpirvAttribute EmitContext::GetAttributeInfo(AmdGpu::NumberFormat f
 Id EmitContext::GetBufferSize(const u32 sharp_idx) {
     // Can this be done with memory access? Like we do now with ReadConst
     ASSERT(buffers[flatbuf_index].buffer_type == BufferType::Flatbuf);
-    const auto rsrc1{EmitFlatbufferLoad(ConstU32(sharp_idx + 1))};
-    const auto rsrc2{EmitFlatbufferLoad(ConstU32(sharp_idx + 2))};
+    const auto rsrc1{EmitFlatbufferLoadAt(sharp_idx + 1)};
+    const auto rsrc2{EmitFlatbufferLoadAt(sharp_idx + 2)};
 
     const auto stride{OpBitFieldUExtract(U32[1], rsrc1, ConstU32(16u), ConstU32(14u))};
     const auto num_records{rsrc2};
@@ -288,6 +288,12 @@ void EmitContext::DefineBufferProperties() {
         for (u32 h = 0; h < info.buffers.size(); ++h) {
             const u32 entry = TableEntry(h);
             const bool descriptor = BindlessBufferIsDescriptor(h);
+            if (!descriptor && info.buffers[h].buffer_type == BufferType::Flatbuf) {
+                load(entry);
+                load(entry + 1);
+                DefineFlatConstants(entry);
+                continue;
+            }
             any_pointer |= !descriptor;
             for (u32 word = entry; word < entry + (descriptor ? 3u : 4u); ++word) {
                 load(word);
@@ -1521,6 +1527,23 @@ Id EmitContext::DefineUfloatM5ToFloat32(u32 mantissa_bits, const std::string_vie
     return func;
 }
 
+// PERF-SGT-478: the flattened user data as an array behind their device address. The reads' offsets
+// are constants below flattened_bufsize_dw, and a draw or dispatch whose row has no address is not
+// recorded, so there is no bounds check.
+void EmitContext::DefineFlatConstants(u32 entry) {
+    // (A length of its own: this type's decorations must not land on another u32 array's.)
+    const Id words = TypeArray(U32[1], ConstU32(65536U));
+    Decorate(words, spv::Decoration::ArrayStride, 4U);
+    const Id block = TypeStruct(words);
+    Decorate(block, spv::Decoration::Block);
+    MemberName(block, 0, "constants");
+    MemberDecorate(block, 0, spv::Decoration::Offset, 0U);
+    MemberDecorate(block, 0, spv::Decoration::NonWritable);
+    flat_constants = OpConvertUToPtr(TypePointer(spv::StorageClass::PhysicalStorageBuffer, block),
+                                     DirectTableAddress(entry));
+    Name(flat_constants, "flat_constants");
+}
+
 Id EmitContext::DirectTableWord(u32 index) {
     if (index < direct_table_words.size() && Sirit::ValidId(direct_table_words[index])) {
         return direct_table_words[index];
@@ -1806,14 +1829,8 @@ Id EmitContext::BindlessTableWord(Id word) {
     const Id pointer = TypePointer(spv::StorageClass::Uniform, U32[1]);
     return OpLoad(U32[1], OpAccessChain(pointer, heap_tables, slot, u32_zero_value, vec, comp));
 }
-EmitContext::BufferElement EmitContext::BufferPointer(u32 handle, PointerType alias, Id index,
-                                                      bool write) {
-    const auto& buffer = buffers[handle];
-    if (!profile.bindless) {
-        const auto [id, pointer_type] = buffer.Alias(alias);
-        const Id zero = alias == PointerType::U64 ? u64_zero_value : u32_zero_value;
-        return {OpAccessChain(pointer_type, id, zero, index), 0, false};
-    }
+
+std::pair<u32, Id> EmitContext::PhysicalElement(PointerType alias) {
     u32 shift{};
     Id physical{};
     switch (alias) {
@@ -1837,6 +1854,69 @@ EmitContext::BufferElement EmitContext::BufferPointer(u32 handle, PointerType al
     }
     ASSERT_MSG(Sirit::ValidId(physical), "FEAT-SGT-082: no physical pointer type for alias {}",
                u32(alias));
+    return {shift, physical};
+}
+
+bool EmitContext::BindlessWalks(u32 handle) const {
+    return profile.bindless && Sirit::ValidId(direct_translate) && info.uses_direct &&
+           handle < info.buffers.size() && info.buffers[handle].IsDirectEligible();
+}
+
+// PERF-SGT-476: a buffer that may hold a guest address is read behind a branch on its row's mode,
+// as EmitDirectLoad does without bindless: the page-table walk runs for a guest address only.
+// Selecting between the two addresses instead ran the walk on every read and threw it away (GT7's
+// heaviest compute shader has 249 such reads, and next to no draw binds a guest address). Each arm
+// loads for itself, as there: the form whose walk the driver was seen to skip.
+Id EmitContext::BufferRead(u32 handle, PointerType alias, Id index, Id type) {
+    if (!BindlessWalks(handle) || !BindlessWalkBranchEnabled()) {
+        return BufferLoad(BufferPointer(handle, alias, index, false), type);
+    }
+    const auto [shift, physical] = PhysicalElement(alias);
+    const u32 bytes = 1u << shift;
+    const u32 entry = TableEntry(handle);
+    const bool coherent = buffers[handle].coherent;
+    const Id byte = shift == 0 ? index : OpShiftLeftLogical(U32[1], index, ConstU32(shift));
+    const Id size = DirectTableWord(entry + 2);
+    const Id end = OpIAdd(U32[1], byte, ConstU32(bytes));
+    const Id in_bounds = OpLogicalAnd(U1[1], OpULessThanEqual(U1[1], end, size),
+                                      OpUGreaterThanEqual(U1[1], end, byte));
+    const Id address = OpIAdd(U64, DirectTableAddress(entry), OpUConvert(U64, byte));
+    // The branch depends on the row alone, so every read of a buffer branches the same way.
+    const Id is_guest = OpIEqual(U1[1], DirectTableWord(entry + 3), u32_one_value);
+    const Id guest_label = OpLabel();
+    const Id device_label = OpLabel();
+    const Id merge_label = OpLabel();
+    OpSelectionMerge(merge_label, spv::SelectionControlMask::MaskNone);
+    OpBranchConditional(is_guest, guest_label, device_label);
+
+    // Outside the buffer (mode 0: size 0) either arm reads the zero page.
+    // Mode 1: a guest address.
+    AddLabel(guest_label);
+    const Id walked = OpFunctionCall(U64, direct_translate,
+                                     OpSelect(U64, in_bounds, address, u64_zero_value));
+    const Id guest = OpSelect(U64, in_bounds, walked, DirectTableAddress(2));
+    const Id guest_value = BufferLoad({OpConvertUToPtr(physical, guest), bytes, coherent}, type);
+    OpBranch(merge_label);
+
+    // Mode 2: a device address.
+    AddLabel(device_label);
+    const Id device = OpSelect(U64, in_bounds, address, DirectTableAddress(2));
+    const Id device_value = BufferLoad({OpConvertUToPtr(physical, device), bytes, coherent}, type);
+    OpBranch(merge_label);
+
+    AddLabel(merge_label);
+    return OpPhi(type, guest_value, guest_label, device_value, device_label);
+}
+
+EmitContext::BufferElement EmitContext::BufferPointer(u32 handle, PointerType alias, Id index,
+                                                      bool write) {
+    const auto& buffer = buffers[handle];
+    if (!profile.bindless) {
+        const auto [id, pointer_type] = buffer.Alias(alias);
+        const Id zero = alias == PointerType::U64 ? u64_zero_value : u32_zero_value;
+        return {OpAccessChain(pointer_type, id, zero, index), 0, false};
+    }
+    const auto [shift, physical] = PhysicalElement(alias);
     const u32 bytes = 1u << shift;
     const u32 entry = TableEntry(handle);
     const Id byte = shift == 0 ? index : OpShiftLeftLogical(U32[1], index, ConstU32(shift));
@@ -1864,9 +1944,7 @@ EmitContext::BufferElement EmitContext::BufferPointer(u32 handle, PointerType al
     Id in_bounds = OpLogicalAnd(U1[1], OpULessThanEqual(U1[1], end, size),
                                       OpUGreaterThanEqual(U1[1], end, byte));
     const Id address = OpIAdd(U64, base, OpUConvert(U64, byte));
-    const bool may_be_guest = info.uses_direct && handle < info.buffers.size() &&
-                              info.buffers[handle].IsDirectEligible();
-    const bool walks = !write && Sirit::ValidId(direct_translate) && may_be_guest;
+    const bool walks = !write && BindlessWalks(handle);
     if (!walks) {
         // A guest address (mode 1) is only read, and only where this shader walks the page
         // table: elsewhere it counts as outside (zero page, sink).
@@ -2028,7 +2106,11 @@ void EmitContext::DefineFunctions() {
     if (info.uses_dma) {
         get_bda_pointer = DefineGetBdaPointer();
     }
-    if (info.uses_direct) {
+    // PERF-SGT-477: bindless, only where a read may take it.
+    if (info.uses_direct &&
+        (!profile.bindless || std::ranges::any_of(info.buffers, [](const auto& buffer) {
+             return buffer.IsDirectEligible();
+         }))) {
         direct_translate = DefineDirectTranslate();
     }
 

@@ -35,7 +35,7 @@ static bool GtsCpuWritebackNow(const Native::ImageEntry* entry) {
 // ~100 such pictures a frame: on its pre-race screens ~210 write-backs a frame, nearly all tiled (a
 // copy, a tiling dispatch and their barriers each) took 17% of the GPU's time in a GPU Trace.
 // SHADGT_NATIVE_WRITEBACK_EACH=1: after each draw, as before.
-void NativeRenderer::QueueWriteback(const Native::ImageEntry* entry) {
+bool NativeRenderer::QueueWriteback(const Native::ImageEntry* entry) {
     static const bool each = [] {
         const char* env = std::getenv("SHADGT_NATIVE_WRITEBACK_EACH");
         return env && env[0] == '1';
@@ -54,13 +54,13 @@ void NativeRenderer::QueueWriteback(const Native::ImageEntry* entry) {
         entry->info.guest_address < 0xe000000000ULL &&
         entry->info.pixel_format != vk::Format::eR16G16B16A16Sfloat &&
         entry->info.pixel_format != vk::Format::eR32Sfloat) {
-        return;
+        return false;
     }
     if (each || entry->info.guest_size > 64_KB || GtsCpuWritebackNow(entry)) {
         if (std::ranges::find(writebacks, entry) == writebacks.end()) {
             writebacks.push_back(const_cast<Native::ImageEntry*>(entry));
         }
-        return;
+        return true;
     }
     // Pictures of the same size at the same memory each write all of it: only the last one drawn
     // counts, and goes last.
@@ -69,6 +69,7 @@ void NativeRenderer::QueueWriteback(const Native::ImageEntry* entry) {
                other->info.guest_size == entry->info.guest_size;
     });
     frame_writebacks.push_back(const_cast<Native::ImageEntry*>(entry));
+    return true;
 }
 
 // PERF-GT7-044: work that writes memory a waiting picture covers comes after that picture, as the
