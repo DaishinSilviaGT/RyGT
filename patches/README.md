@@ -22,8 +22,10 @@ license or redistribution terms. RyGT does not assign a license to that XML.
 
 ## Experimental GT7 1.73 setup
 
-The combined XML includes the 1.73 group. **KingStrikerz** adapted the 1.71
-Offline mode work for GT7 1.73 with AI assistance.
+The bundled `patches/CUSA24769.xml` covers GT7 1.71 and 1.73. A fresh installation
+needs no separate XML download.
+
+**KingStrikerz** adapted the 1.71 Offline mode work for GT7 1.73 with AI assistance.
 
 Original work by High-Speed007 and PSVIETHOA,
 with testing by Dr.Yenyen.
@@ -56,13 +58,6 @@ None matches both the address and the value of an optional 1.71 DLC, store
 rotation or debug entry. Equivalent effects on 1.73 remain unverified.
 No separate public source or explicit redistribution terms for the 1.73
 adaptation have been verified.
-
-Setup requires the matching 1.73 profile even for a pre-patched executable.
-The combined XML supplies it automatically. An existing local
-`patches/CUSA24769-01.73.xml` with one `Offline mode` group takes priority.
-Both forms must target CUSA24769 and `eboot.bin` and match the expected profile.
-An invalid standalone file stops setup. A version field of 13.37 only selects
-the compatibility checks.
 
 Run **Set up** when switching game versions. The `Offline mode` patch applies to
 the working copy of `eboot.bin`. It leaves RyGT's [Online play](../loader/GT7-LAUNCHER.md#online)
