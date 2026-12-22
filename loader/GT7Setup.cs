@@ -277,7 +277,6 @@ namespace RyGT
     // FEAT-GT7-275: 1.73 has a different segment layout and different guest addresses.
     internal static partial class Gt7Update173
     {
-        internal const string PatchName = "CUSA24769-01.73.xml";
         const string Original = "C9A594AEA8799E6925100B2C60DC6B33886A8C622F2FF594E73B1426E973AA20";
         const string Extended = "F72A350FBF5BEB1E4682440271AA13A9ABC541C23312021B2F6FE9C95B833AD0";
         const string Prepared = "50D1F9446FF9CC68E68B87073E835424F1049370B88DEEDC94349DB59AAF6883";
@@ -359,7 +358,7 @@ namespace RyGT
             if (hash != Original && hash != Extended)
                 throw new InvalidDataException("The executable is not a verified GT7 1.73 image.");
             if (patch == null || patch.Version != "1.73")
-                throw new InvalidDataException("GT7 1.73 needs its matching local offline profile.");
+                throw new InvalidDataException("GT7 1.73 needs its matching group in CUSA24769.xml.");
             if (hash == Original) elf = Grow173(elf);
             else elf = (byte[])elf.Clone();
             NormalizeModule(elf);
@@ -609,7 +608,7 @@ namespace RyGT
     }
 
     // The community "Offline mode" patch (ps-patch-system XML, Proper Offline Patch v1.0), which gives
-    // the dealerships a local catalog. Releases bundle patches\CUSA24769.xml; only its
+    // the dealerships a local catalog. Releases bundle patches\CUSA24769.xml; only the matching
     // Offline mode group is read, never the file's other groups (DLC unlocks, debug settings). Its
     // addresses are the console's, with the executable at 0x400000, and it is only applied to the
     // verified executable. Its injected code lies past the end of the first and last loadable segments,
@@ -645,46 +644,10 @@ namespace RyGT
 
         internal static OfflinePatch Load173(string folder)
         {
-            string local = Path.Combine(folder, Gt7Update173.PatchName);
-            string shared = Path.Combine(folder, GameLayout.TitleId + ".xml");
-            if (File.Exists(local)) return Parse(ReadXml(local), GroupName, true);
-            if (File.Exists(shared) && new FileInfo(shared).Length <= 1024 * 1024)
-            {
-                var doc = ReadXml(shared);
-                if (doc.SelectSingleNode("/Patch/Metadata[@Name='" + Group173 + "']") != null)
-                    return Parse(doc, Group173, true);
-            }
-            throw new InvalidDataException("GT7 1.73 requires a matching profile. Restore the combined " +
-                shared + " or supply " + local + ".");
-        }
-
-        // FEAT-GT7-312: keep the local group when an update replaces the bundled XML.
-        internal static void Preserve173(string folder)
-        {
-            string local = Path.Combine(folder, Gt7Update173.PatchName);
-            string shared = Path.Combine(folder, GameLayout.TitleId + ".xml");
-            if (File.Exists(local) || !File.Exists(shared)) return;
-            if (new FileInfo(shared).Length > 1024 * 1024)
-                throw new InvalidDataException("Back up the oversized local GT7 patch before updating.");
-            if (!File.ReadAllText(shared).Contains(Group173)) return;
-            var doc = ReadXml(shared);
-            if (doc.SelectSingleNode("/Patch/Metadata[@Name='" + Group173 + "']") == null) return;
-            var profile = Parse(doc, Group173, true);
-            var saved = new XmlDocument { XmlResolver = null };
-            var root = saved.AppendChild(saved.CreateElement("Patch"));
-            root.AppendChild(saved.ImportNode(doc.SelectSingleNode("/Patch/TitleID"), true));
-            var group = (XmlElement)root.AppendChild(saved.ImportNode(
-                doc.SelectSingleNode("/Patch/Metadata[@Name='" + Group173 + "']"), true));
-            group.SetAttribute("Name", GroupName);
-            string tmp = local + "." + Guid.NewGuid().ToString("N");
-            try
-            {
-                using (var output = new FileStream(tmp, FileMode.CreateNew, FileAccess.Write)) saved.Save(output);
-                if (Parse(ReadXml(tmp), GroupName, true).Identity() != profile.Identity())
-                    throw new IOException("Unable to preserve the GT7 1.73 offline profile.");
-                File.Move(tmp, local);
-            }
-            finally { if (File.Exists(tmp)) File.Delete(tmp); }
+            string path = Path.Combine(folder, GameLayout.TitleId + ".xml");
+            if (!File.Exists(path) || new FileInfo(path).Length > 1024 * 1024)
+                throw new InvalidDataException("Restore the bundled GT7 patch file " + path + ".");
+            return Parse(ReadXml(path), Group173, true);
         }
 
         internal string Identity()
@@ -712,8 +675,7 @@ namespace RyGT
         {
             var groups = document.SelectNodes("/Patch/Metadata[@Name='" + name + "']");
             if (groups.Count != 1)
-                throw new InvalidDataException("Expected one " + name + " group." +
-                    (newer ? " For GT7 1.73 supply a local " + Gt7Update173.PatchName + "." : ""));
+                throw new InvalidDataException("Expected one " + name + " group in " + GameLayout.TitleId + ".xml.");
             var group = (XmlElement)groups[0];
             string app = group.GetAttribute("AppVer");
             string expected = newer ? "1.73" : "1.71";

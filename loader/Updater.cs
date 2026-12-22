@@ -511,7 +511,7 @@ namespace RyGT
         {
             string path = relative.Replace('/', '\\').TrimStart('\\');
             if (path.Contains("..") || Path.IsPathRooted(path)) return true;
-            if (path.Equals(@"patches\" + Gt7Update173.PatchName, StringComparison.OrdinalIgnoreCase)) return true;
+            if (IsVersionedGt7Xml(path)) return true;
             if (path.Equals(@"patches\" + Gt7Update173.IndexName, StringComparison.OrdinalIgnoreCase)) return true;
             foreach (var folder in ProtectedFolders)
                 if (path.StartsWith(folder + "\\", StringComparison.OrdinalIgnoreCase)) return true;
@@ -666,8 +666,6 @@ namespace RyGT
             files = files.Where(f => !VersionFiles.Contains(f, StringComparer.OrdinalIgnoreCase))
                          .Concat(files.Where(f => VersionFiles.Contains(f, StringComparer.OrdinalIgnoreCase))).ToList();
 
-            PreserveLocalProfile(root, files);
-
             string installed = InstalledVersion(root) ?? "unknown";
             string backup = Path.Combine(folder, "backup-" + installed);
             if (Directory.Exists(backup)) Directory.Delete(backup, true);
@@ -736,10 +734,12 @@ namespace RyGT
             File.WriteAllText(Path.Combine(backup, "rollback.json"), new JavaScriptSerializer().Serialize(record));
         }
 
-        static void PreserveLocalProfile(string root, IEnumerable<string> paths)
+        // Leave obsolete, version-specific XML files untouched, including when
+        // an older package or rollback manifest still lists them.
+        static bool IsVersionedGt7Xml(string path)
         {
-            if (paths.Any(p => p.Replace('/', '\\').Equals(@"patches\CUSA24769.xml", StringComparison.OrdinalIgnoreCase)))
-                OfflinePatch.Preserve173(Path.Combine(root, "patches"));
+            return path.Replace('/', '\\').StartsWith(@"patches\CUSA24769-", StringComparison.OrdinalIgnoreCase) &&
+                   path.EndsWith(".xml", StringComparison.OrdinalIgnoreCase);
         }
 
         static void Restore(string root, string backup, List<string> replaced, List<string> added)
@@ -785,16 +785,8 @@ namespace RyGT
             var record = (Dictionary<string, object>)new JavaScriptSerializer().DeserializeObject(File.ReadAllText(Path.Combine(last.Item1, "rollback.json")));
             var replaced = ((object[])record["replaced"]).Cast<string>().ToList();
             var added = ((object[])record["added"]).Cast<string>().ToList();
-            // The user may have added a local group since installing the update.
-            // Preserve it before Restore moves any files, including newly added XML.
-            Predicate<string> localProfile = p => p.Replace('/', '\\').Equals(
-                @"patches\" + Gt7Update173.PatchName, StringComparison.OrdinalIgnoreCase);
-            PreserveLocalProfile(root, replaced.Concat(added));
-            if (File.Exists(Path.Combine(root, "patches", Gt7Update173.PatchName)))
-            {
-                replaced.RemoveAll(localProfile);
-                added.RemoveAll(localProfile);
-            }
+            replaced.RemoveAll(IsVersionedGt7Xml);
+            added.RemoveAll(IsVersionedGt7Xml);
             Restore(root, last.Item1, replaced, added);
             Directory.Delete(last.Item1, true);
             RecordInstalled(root, last.Item2);

@@ -37,11 +37,10 @@ the player's game files after setup.
 
 ## GT7 1.73 and Nightly updates
 
-The launcher reads both versions in `patches/CUSA24769.xml`. Set up reads
-`Offline mode` for 1.71 and `Offline mode (1.73)` for 1.73. The 1.73 profile
-is required even with a pre-patched executable. The combined file is sufficient.
-If a local `patches/CUSA24769-01.73.xml` exists, it takes precedence for 1.73
-and must contain a valid `Offline mode` group. See the
+Set up and Play use only `patches/CUSA24769.xml` for GT7 offline profiles.
+The launcher selects `Offline mode` for 1.71 and `Offline mode (1.73)` for 1.73.
+Version-specific XML files are ignored. If the required 1.73 group is missing,
+restore the combined file and run **Set up** again. See the
 [1.73 profile notes](../patches/README.md#experimental-gt7-173-setup) for credits,
 the 1.71 comparison and known limits on attribution.
 
@@ -51,8 +50,8 @@ does not block 1.71. This check cannot repair a damaged save. Keep separate back
 The stricter layout and path checks still apply to 1.73 and save import.
 
 Play checks the source, the selected profile and the converted executable. A setup from an older
-build needs one refresh. When the updater replaces a combined XML, it keeps a local copy of
-the 1.73 group in the standalone file. The package and rollback files remain unchanged.
+build needs one refresh. Updates and rollback use the package's combined XML.
+Rolling back to a 1.71-only package also removes access to the 1.73 profile.
 A rebuilt MOZA Windows placeholder is staged again on Play. Unrecognized app0 files stop Play.
 
 ### Import an offline save

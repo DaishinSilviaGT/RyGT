@@ -118,29 +118,38 @@ namespace RyGT
         static void Nightly173Checks(string root)
         {
             string folder = Path.Combine(root, "profiles");
-            string shared = GameLayout.TitleId + ".xml", local = Path.Combine(folder, Gt7Update173.PatchName);
+            string shared = GameLayout.TitleId + ".xml";
+            string oldName = "CUSA24769-01.73.xml", local = Path.Combine(folder, oldName);
             string xml = PatchXml(GameLayout.TitleId, OfflinePatch.GroupName,
                 "<Line Type=\"bytes\" Address=\"0x400100\" Value=\"01\"/>");
             string newer = "<Metadata Name=\"Offline mode (1.73)\" AppVer=\"01.73\" AppElf=\"eboot.bin\" PatchVer=\"1.73\">" +
                 "<PatchList><Line Type=\"bytes\" Address=\"0x400100\" Value=\"02\"/></PatchList></Metadata>";
             string merged = xml.Replace("</Patch>", newer + "</Patch>");
+            string legacy = "<Patch><TitleID><ID>" + GameLayout.TitleId + "</ID></TitleID>" +
+                newer.Replace("Offline mode (1.73)", "Offline mode").Replace("Value=\"02\"", "Value=\"09\"") + "</Patch>";
+            Put(folder, oldName, legacy);
+            Reject(() => OfflinePatch.Load173(folder), "Used a legacy profile without the combined XML");
             Put(folder, shared, xml);
-            OfflinePatch.Preserve173(folder);
-            Check(!File.Exists(local), "No local profile created for stock 1.71");
             try
             {
                 OfflinePatch.Load173(folder);
-                throw new Exception("1.73 fell back to the 1.71 group");
+                throw new Exception("1.73 fell back to another group or file");
             }
             catch (InvalidDataException e)
             {
-                Check(e.Message.Contains(local) && e.Message.Contains(shared), "Missing 1.73 profile did not identify both files");
+                Check(e.Message.Contains(shared) && !e.Message.Contains(oldName), "Missing group must identify only the combined XML");
             }
-            Put(folder, Gt7Update173.PatchName, xml);
-            Reject(() => OfflinePatch.Load173(folder), "Renamed stock XML accepted as 1.73");
             Put(folder, shared, merged);
-            Reject(() => OfflinePatch.Load173(folder), "Invalid standalone profile silently ignored");
-            File.Delete(local);
+            Check(OfflinePatch.Load173(folder).Writes.Single().Value[0] == 2, "Legacy profile overrode the combined XML");
+            Put(folder, oldName, "invalid XML");
+            Check(OfflinePatch.Load173(folder).Writes.Single().Value[0] == 2, "Invalid legacy XML blocked setup");
+            Check(File.ReadAllText(local) == "invalid XML", "Loading changed a legacy file");
+            Put(folder, shared, merged.Replace("eboot.bin", "other.bin"));
+            Reject(() => OfflinePatch.Load173(folder), "Wrong executable accepted");
+            Put(folder, shared, merged.Replace(GameLayout.TitleId, "CUSA03220"));
+            Reject(() => OfflinePatch.Load173(folder), "Wrong title accepted");
+            Put(folder, shared, new string(' ', 1024 * 1024 + 1));
+            Reject(() => OfflinePatch.Load173(folder), "Oversized XML accepted");
             Put(folder, shared, merged.Replace("01.73", "01.71"));
             Reject(() => OfflinePatch.Load173(folder), "Group with wrong game version accepted");
             Put(folder, shared, merged.Replace("</Patch>", newer + "</Patch>"));
@@ -172,14 +181,19 @@ namespace RyGT
             Check(!current(), "Changed 1.73 profile");
             Put(folder, shared, merged.Replace("Value=\"01\"", "Value=\"04\""));
             Check(current(), "Unrelated 1.71 change ignored");
-            OfflinePatch.Preserve173(folder);
-            Check(File.Exists(local) && !File.ReadAllText(local).Contains("Unlock Vehicle"), "Only 1.73 saved");
+            Put(folder, oldName, legacy);
+            Check(current(), "An obsolete file changed the Play check");
             Put(folder, shared, xml);
-            Check(current(), "Profile survives Nightly replacement");
-            string original = File.ReadAllText(local);
+            Reject(() => current(), "Play used a legacy file when the combined group was missing");
             Put(folder, shared, merged.Replace("Value=\"02\"", "Value=\"05\""));
-            OfflinePatch.Preserve173(folder);
-            Check(File.ReadAllText(local) == original && current(), "Standalone profile has priority");
+            Check(!current(), "An obsolete file masked a changed group");
+            File.Delete(local);
+            Put(folder, shared, merged);
+            Check(current() && !File.Exists(local), "Play created a version-specific profile");
+            var filter = typeof(Updater).GetMethod("IsProtected", BindingFlags.NonPublic | BindingFlags.Static);
+            Func<string, bool> skip = path => (bool)filter.Invoke(null, new object[] { path });
+            Check(skip("patches/" + oldName) && skip(@"PATCHES\CUSA24769-01.73.XML"), "Update installed obsolete XML");
+            Check(!skip("patches/" + shared) && skip("patches/" + Gt7Update173.IndexName), "Update blocked combined XML or lost the reference index");
             File.Delete(exe);
             Check(!current(), "Missing output");
             Rollback173Checks(root, xml, merged);
@@ -188,36 +202,30 @@ namespace RyGT
         static void Rollback173Checks(string root, string stock, string merged)
         {
             string relative = "patches/CUSA24769.xml";
-            string standalone = "patches/" + Gt7Update173.PatchName;
-            foreach (string scenario in new[] { "replaced", "added", "existing", "invalid" })
+            string obsolete = "patches/CUSA24769-01.73.xml";
+            foreach (string scenario in new[] { "replaced", "added", "existing", "missing", "combined" })
             {
                 string install = Path.Combine(root, "rollback-" + scenario);
                 string backup = Path.Combine(Updater.UpdateFolder(install), "backup-previous");
-                bool added = scenario == "added";
-                string list = "[\"" + relative + "\"]";
+                bool added = scenario == "added", exists = scenario == "existing", missing = scenario == "missing";
+                string list = "[\"" + relative + "\"" + (missing ? ",\"" + obsolete + "\"" : "") + "]";
+                string additions = exists ? "[\"" + obsolete + "\"]" : "[]";
                 Put(backup, "rollback.json", "{\"from\":\"previous\",\"to\":\"next\",\"replaced\":" +
-                    (added ? "[]" : list) + ",\"added\":" + (added ? list : "[]") + "}");
-                if (!added) Put(backup, relative, stock);
-                string current = scenario == "invalid" ? merged.Replace("01.73", "01.71") : merged;
-                Put(install, relative, current);
-                string patches = Path.Combine(install, "patches");
-                if (scenario == "invalid")
-                {
-                    Reject(() => Updater.RollBack(install), "Rollback lost an invalid local group");
-                    Check(File.ReadAllText(Path.Combine(install, relative)) == current &&
-                        File.Exists(Path.Combine(backup, relative)), "Failed preservation left files intact");
-                    continue;
-                }
-                if (scenario == "existing")
-                {
-                    OfflinePatch.Preserve173(patches);
-                    Put(install, relative, merged.Replace("Value=\"02\"", "Value=\"03\""));
-                }
+                    (added ? "[]" : list) + ",\"added\":" + (added ? list : additions) + "}");
+                string restored = scenario == "combined" ? merged : stock;
+                if (!added) Put(backup, relative, restored);
+                if (exists) Put(install, obsolete, "untouched");
+                if (missing) Put(backup, obsolete, "obsolete");
+                Put(install, relative, merged.Replace("Value=\"02\"", "Value=\"03\""));
                 Updater.RollBack(install);
-                Check(OfflinePatch.Load173(patches).Writes.Single().Value[0] == 2 &&
-                    File.Exists(Path.Combine(install, standalone)), "Rollback kept 1.73: " + scenario);
+                string patches = Path.Combine(install, "patches");
+                Check(exists ? File.ReadAllText(Path.Combine(install, obsolete)) == "untouched" :
+                    !File.Exists(Path.Combine(install, obsolete)), "Rollback touched obsolete XML: " + scenario);
                 Check(added ? !File.Exists(Path.Combine(install, relative)) :
-                    File.ReadAllText(Path.Combine(install, relative)) == stock, "Restored shared XML: " + scenario);
+                    File.ReadAllText(Path.Combine(install, relative)) == restored, "Restored shared XML: " + scenario);
+                if (scenario == "combined")
+                    Check(OfflinePatch.Load173(patches).Writes.Single().Value[0] == 2, "Wrong group after rollback");
+                else Reject(() => OfflinePatch.Load173(patches), "Unexpected 1.73 fallback after rollback");
             }
         }
 

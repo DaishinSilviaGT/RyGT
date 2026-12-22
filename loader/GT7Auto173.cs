@@ -88,7 +88,7 @@ namespace RyGT
         internal static void CheckProfile(OfflinePatch patch)
         {
             if (patch == null || patch.Version != "1.73" || patch.Writes.Count != 70 || patch.Identity() != Profile)
-                throw new InvalidDataException("The local GT7 1.73 profile does not match the verified build.");
+                throw new InvalidDataException("The 1.73 group in CUSA24769.xml does not match the verified build.");
         }
 
         static byte[] Compatible173(byte[] bytes, OfflinePatch patch, Action<string> log, string indexPath)

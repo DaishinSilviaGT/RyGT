@@ -22,8 +22,8 @@ license or redistribution terms. RyGT does not assign a license to that XML.
 
 ## Experimental GT7 1.73 setup
 
-The bundled `patches/CUSA24769.xml` covers GT7 1.71 and 1.73. A fresh installation
-needs no separate XML download.
+The launcher uses only `patches/CUSA24769.xml` for GT7 1.71 and 1.73.
+It ignores version-specific XML files. Updates and rollback do not create them.
 
 **KingStrikerz** adapted the 1.71 Offline mode work for GT7 1.73 with AI assistance.
 
