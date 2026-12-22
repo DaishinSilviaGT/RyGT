@@ -789,23 +789,34 @@ namespace RyGT
 
             internal static void Guard(string root, bool newer)
             {
+                if (!newer)
+                {
+                    // A setup stamp can outlive a restored save. Probe both locations
+                    // read-only, including installs reached through a junction.
+                    foreach (string parent in new[] { Slot(root), root })
+                    {
+                        string folder = Path.Combine(parent, "_sd", "gt7offline");
+                        if (Gt7SaveLayout.Confirmed173(Path.Combine(folder, "gt7save.bin")) ||
+                            Gt7SaveLayout.Confirmed173(Path.Combine(folder, "gt7s173.bin")))
+                            throw new InvalidDataException("GT7 1.73 save detected. Use a separate RyGT folder for 1.71.");
+                    }
+                    return;
+                }
+
                 string stamp = File.Exists(Record(root)) ? File.ReadAllText(Record(root)).Trim() : "";
                 bool owned = stamp == Gt7Update173.Stamp + "-names171" ||
                     stamp.StartsWith(Gt7Update173.Stamp + "-names171|", StringComparison.Ordinal) ||
                     stamp == "setup-incomplete-173";
-                if (!newer && owned)
-                    throw new InvalidDataException("This RyGT folder is set up for GT7 1.73. Use a separate folder for 1.71.");
-                if (newer && (Directory.Exists(Path.Combine(root, "_sd")) || Directory.Exists(Path.Combine(root, "download0"))))
+                if (Directory.Exists(Path.Combine(root, "_sd")) || Directory.Exists(Path.Combine(root, "download0")))
                     throw new InvalidDataException("Legacy saves found. Set up 1.73 in a fresh RyGT folder and import a copy.");
 
                 // The setup stamp can disappear or outlive a restored save. Never trust it alone.
                 string slot = Slot(root);
                 if (Directory.Exists(slot)) CheckPath(slot);
-                CheckSaveFolder(Path.Combine(slot, "_sd", "gt7offline"), newer, owned);
-                if (!newer) CheckSaveFolder(Path.Combine(root, "_sd", "gt7offline"), false, false);
+                CheckSaveFolder173(Path.Combine(slot, "_sd", "gt7offline"), owned);
             }
 
-            static void CheckSaveFolder(string offline, bool newer, bool owned)
+            static void CheckSaveFolder173(string offline, bool owned)
             {
                 if (!Directory.Exists(offline)) return;
                 CheckPath(offline);
@@ -813,11 +824,9 @@ namespace RyGT
                     if (File.Exists(Path.Combine(offline, file)))
                         throw new InvalidDataException("Import this older 1.73 save into a separate RyGT folder.");
                 string progress = Path.Combine(offline, "gt7save.bin");
-                if (File.Exists(progress) && Gt7SaveLayout.Is173(progress) != newer)
-                    throw new InvalidDataException(newer
-                        ? "GT7 1.71 save detected. Set up 1.73 in a separate folder and use Import GT7 save."
-                        : "GT7 1.73 save detected. Use a separate RyGT folder for 1.71.");
-                if (newer && !owned && Directory.EnumerateFileSystemEntries(offline).Any())
+                if (File.Exists(progress) && !Gt7SaveLayout.Is173(progress))
+                    throw new InvalidDataException("GT7 1.71 save detected. Set up 1.73 in a separate folder and use Import GT7 save.");
+                if (!owned && Directory.EnumerateFileSystemEntries(offline).Any())
                     throw new InvalidDataException("Existing GT7 save found. Use a fresh RyGT folder for 1.73 and import the save there.");
             }
 
@@ -1668,11 +1677,6 @@ namespace RyGT
                     TrophyStore.ApplyEnvironment(root, start);
                     var customEnv = new Settings(GameInfo.GT7.IniPath(root)).Env;
                     ConfigureDisplayLaunch(start, root, GameInfo.GT7, customEnv);
-                    // FEAT-GT7-313: early CPU image writeback only on a prepared 1.73 launch.
-                    string stamp = Path.Combine(GameInfo.GT7.OwnFolder(root, "convert"), "offline-patch.txt");
-                    if (Gt7Update173.UsesStandardNames(stamp) &&
-                        !start.EnvironmentVariables.ContainsKey("SHADGT_NATIVE_WRITEBACK_EACH"))
-                        start.EnvironmentVariables["SHADGT_NATIVE_WRITEBACK_EACH"] = "P";
                     // FIX-RT-063: each one by name and value, so a bug report's setup.log shows them.
                     string customLine = CustomEnvironment.Describe(customEnv);
                     if (customLine != null) AppendSetupLog(root, GameInfo.GT7.TitleId, customLine);

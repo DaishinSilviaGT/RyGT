@@ -596,7 +596,9 @@
             <Line Type="bytes" Address="0x071cf8c0" Value="1d1fdf6626033bff3378054fd3ee27fcf969d841090928e8f3db7afcfff775e79f00636c61" />
         </PatchList>
     </Metadata>
-  <Metadata Name="Offline mode (1.73)" AppElf="eboot.bin" AppVer="01.73" PatchVer="1.73">
+  <!-- Original work by High-Speed007 and PSVIETHOA,
+with testing by Dr.Yenyen. -->
+  <Metadata Name="Offline mode (1.73)" Author="KingStrikerz (1.73 adaptation, AI-assisted)" AppElf="eboot.bin" AppVer="01.73" PatchVer="1.73">
     <PatchList>
       <Line Type="bytes" Address="0x652BE0" Value="E99BEFFD04909090" />
       <Line Type="bytes" Address="0x652DE0" Value="E9BBF7FD0490909090909090" />

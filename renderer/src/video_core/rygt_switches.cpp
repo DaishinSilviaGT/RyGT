@@ -280,7 +280,7 @@ RYGT_SWITCH_EXPORT const char* const RyGT_SwitchDescriptions[] = {
     "RYGTSW1|SHADGT_NATIVE_WAIT_NO_DRAIN|flag|Native recorder & sync|on|0 = drain the recorder at once|A queue waiting on a label yields until the recorder runs dry instead of draining it at once (PERF-GT7-046); 0 drains at once.",
     "RYGTSW1|SHADGT_NATIVE_WRITEBACK_BATCH|flag|Native recorder & sync|on|0 = off|Batches tiled image downloads into one buffer for write-back. 0 does each separately.",
     "RYGTSW1|SHADGT_NATIVE_WRITEBACK_COPY_EACH|flag|Native recorder & sync|off|1 = on|Copies each written-back picture into guest memory at once, as before PERF-GTS-462, instead of once per batch. Slower; for comparison.",
-    "RYGTSW1|SHADGT_NATIVE_WRITEBACK_EACH|choice|Native recorder & sync|off|0 = off; 1 = on; P = GT7 CPU images|Writes small pictures back after each draw. P limits this to CPU-mapped GT7 images (FEAT-GT7-313). 1 is slower.",
+    "RYGTSW1|SHADGT_NATIVE_WRITEBACK_EACH|flag|Native recorder & sync|off|1 = on|Writes small pictures back to guest memory after each draw instead of once a frame (PERF-GT7-044). 1 is slower.",
     "RYGTSW1|SHADGT_NATIVE_WRITEBACK_REFRESH|flag|Native recorder & sync|on|0 = off|Sends due write-backs at a barrier before a fill/copy reuses the region (FIX for GT7 rain/reflection mips). 0 = as before.",
     "RYGTSW1|SHADGT_PARALLEL_ABSENT_GUEST|flag|Native recorder & sync|off|exactly 1 = on|Experimental: accepts absent (null) storage-buffer slots in parallel-recorded draws.",
     "RYGTSW1|SHADGT_PARALLEL_ABSENT_SAMPLED_IMAGE|flag|Native recorder & sync|off|exactly 1 = on|Experimental: accepts canonical null sampled-image descriptors in parallel-recorded draws.",

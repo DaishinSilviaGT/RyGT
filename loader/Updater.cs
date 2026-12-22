@@ -266,9 +266,6 @@ namespace RyGT
             {
                 // FIX-RT-044: the same RyGT commit with another renderer is another build (a renderer copied
                 // into the folder by hand); with the same renderer, or one not known, it is this build.
-                if (LocalBuild(root) && string.Equals(candidate.Version, installed, StringComparison.OrdinalIgnoreCase)
-                    && !string.IsNullOrEmpty(candidate.RendererCommit) && SameCommit(candidate.RendererCommit, commit))
-                    return false;
                 string renderer = BuildRendererCommit(root);
                 return renderer != null && !string.IsNullOrEmpty(candidate.RendererCommit) && !SameCommit(candidate.RendererCommit, renderer);
             }
@@ -510,14 +507,6 @@ namespace RyGT
                 return BitConverter.ToString(sha.ComputeHash(stream)).Replace("-", "").ToLowerInvariant();
         }
 
-        // FEAT-GT7-313: opt in per installation, leaving official packages unchanged.
-        internal static bool LocalBuild(string root)
-        {
-            return !string.IsNullOrEmpty(root) && File.Exists(Path.Combine(root, "launcher", "local-build.txt"));
-        }
-
-        static readonly string[] LocalFiles = { LauncherExe, @"libs\libSceVideoOut.prx", @"libs\libMozaSDK-PS4.prx" };
-
         static bool IsProtected(string relative)
         {
             string path = relative.Replace('/', '\\').TrimStart('\\');
@@ -612,21 +601,12 @@ namespace RyGT
         /// Downloads the build, checks it and installs its program files over root, the folder of the
         /// game with the title ID titleId. progress gets a line of text and a fraction (or -1). The
         /// replaced files go to update\backup-<old version>.
-        public static void Install(string root, string titleId, ReleaseInfo release, Action<string, double> progress, bool keepLocal = false)
+        public static void Install(string root, string titleId, ReleaseInfo release, Action<string, double> progress)
         {
             if (ManagedElsewhere) throw new InvalidOperationException(ManagedElsewhereText); // FIX-RT-071
             if (!release.Artifact && string.IsNullOrEmpty(release.Sha256))
                 throw new InvalidDataException("The release gives no SHA-256 for its package, so it can't be checked.");
             CheckGameClosed(root);
-            if (keepLocal)
-            {
-                if (!LocalBuild(root)) throw new InvalidDataException("Select a local build folder.");
-                foreach (string file in LocalFiles)
-                    if (!File.Exists(Path.Combine(root, file)))
-                        throw new InvalidDataException("Restore the complete installation first. Missing " + file);
-                MozaModule.Check(root);
-                Gt7Update173.CheckProfile(OfflinePatch.Load173(Path.Combine(root, "patches")));
-            }
             CleanUp(root);
             string folder = UpdateFolder(root), download = Path.Combine(folder, "download"), staging = Path.Combine(folder, "staging");
             Directory.CreateDirectory(download);
@@ -673,7 +653,6 @@ namespace RyGT
             if (!PackageIsFor(listed.Select(f => f.Key), titleId))
                 throw new InvalidDataException("This package has no files for " + titleId + ", so it can't update this folder. " +
                                                "Nothing was changed.");
-            string mergeSource = null;
             var files = new List<string>();
             foreach (var file in listed)
             {
@@ -682,23 +661,12 @@ namespace RyGT
                 string source = Path.Combine(packageRoot, relative);
                 if (!File.Exists(source) || (file.Value != null && Sha256Of(source) != file.Value))
                     throw new InvalidDataException("The package's " + relative + " doesn't match its checksum list.");
-                if (keepLocal)
-                {
-                    if (LocalFiles.Any(p => string.Equals(Path.GetFullPath(Path.Combine(root, p)),
-                        Path.GetFullPath(Path.Combine(root, relative)), StringComparison.OrdinalIgnoreCase))) continue;
-                    if (relative.Equals(@"patches\CUSA24769.xml", StringComparison.OrdinalIgnoreCase))
-                    {
-                        if (mergeSource != null) throw new InvalidDataException("Duplicate CUSA24769.xml in package.");
-                        mergeSource = source;
-                    }
-                }
                 files.Add(relative);
             }
-            if (mergeSource != null) OfflinePatch.MergeUpdate(Path.Combine(root, "patches"), mergeSource);
             files = files.Where(f => !VersionFiles.Contains(f, StringComparer.OrdinalIgnoreCase))
                          .Concat(files.Where(f => VersionFiles.Contains(f, StringComparer.OrdinalIgnoreCase))).ToList();
 
-            if (!keepLocal) PreserveLocalProfile(root, files);
+            PreserveLocalProfile(root, files);
 
             string installed = InstalledVersion(root) ?? "unknown";
             string backup = Path.Combine(folder, "backup-" + installed);

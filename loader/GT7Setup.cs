@@ -539,6 +539,21 @@ namespace RyGT
             throw new InvalidDataException("Unknown GT7 record names or IDs. Keep a backup and check the save version.");
         }
 
+        // A 1.71 launch only needs positive evidence of a 1.73 save. The strict
+        // reader below remains mandatory for import and 1.73 setup.
+        internal static bool Confirmed173(string path)
+        {
+            if (!File.Exists(path)) return false;
+            try
+            {
+                using (var stream = File.OpenRead(path)) return Matches(Records(stream), true);
+            }
+            catch (InvalidDataException) { return false; }
+            catch (IOException) { return false; }
+            catch (UnauthorizedAccessException) { return false; }
+            catch (System.Security.SecurityException) { return false; }
+        }
+
         internal static bool Is173(string path)
         {
             if ((File.GetAttributes(path) & FileAttributes.ReparsePoint) != 0)
@@ -622,36 +637,14 @@ namespace RyGT
             string local = Path.Combine(folder, Gt7Update173.PatchName);
             string shared = Path.Combine(folder, GameLayout.TitleId + ".xml");
             if (File.Exists(local)) return Parse(ReadXml(local), GroupName, true);
-            if (!File.Exists(shared) || new FileInfo(shared).Length > 1024 * 1024)
-                throw new InvalidDataException("GT7 1.73 needs a local profile in " + local + " or " + shared + ".");
-            return Parse(ReadXml(shared), Group173, true);
-        }
-
-        // FEAT-GT7-313: merge only the staged copy after package verification.
-        internal static void MergeUpdate(string folder, string staged)
-        {
-            var profile = Load173(folder);
-            Gt7Update173.CheckProfile(profile);
-            var incoming = ReadXml(staged);
-            string before = Parse(incoming, GroupName, false).Identity();
-            var local = Path.Combine(folder, Gt7Update173.PatchName);
-            bool separate = File.Exists(local);
-            var current = ReadXml(separate ? local : Path.Combine(folder, GameLayout.TitleId + ".xml"));
-            string name = separate ? GroupName : Group173;
-            var existing = incoming.SelectNodes("/Patch/Metadata[@Name='" + Group173 + "']");
-            if (existing.Count == 0)
+            if (File.Exists(shared) && new FileInfo(shared).Length <= 1024 * 1024)
             {
-                var source = current.SelectSingleNode("/Patch/Metadata[@Name='" + name + "']");
-                var copy = (XmlElement)incoming.ImportNode(source, true);
-                copy.SetAttribute("Name", Group173);
-                incoming.DocumentElement.AppendChild(copy);
-                incoming.Save(staged);
+                var doc = ReadXml(shared);
+                if (doc.SelectSingleNode("/Patch/Metadata[@Name='" + Group173 + "']") != null)
+                    return Parse(doc, Group173, true);
             }
-            var result = ReadXml(staged);
-            if (new FileInfo(staged).Length > 1024 * 1024 ||
-                Parse(result, GroupName, false).Identity() != before ||
-                Parse(result, Group173, true).Identity() != profile.Identity())
-                throw new InvalidDataException("Incompatible GT7 profile update.");
+            throw new InvalidDataException("GT7 1.73 requires a matching profile. Restore the combined " +
+                shared + " or supply " + local + ".");
         }
 
         // FEAT-GT7-312: keep the local group when an update replaces the bundled XML.

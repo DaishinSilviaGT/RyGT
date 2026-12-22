@@ -36,9 +36,9 @@ static bool GtsCpuWritebackNow(const Native::ImageEntry* entry) {
 // copy, a tiling dispatch and their barriers each) took 17% of the GPU's time in a GPU Trace.
 // SHADGT_NATIVE_WRITEBACK_EACH=1: after each draw, as before.
 void NativeRenderer::QueueWriteback(const Native::ImageEntry* entry) {
-    static const char mode = [] {
+    static const bool each = [] {
         const char* env = std::getenv("SHADGT_NATIVE_WRITEBACK_EACH");
-        return env ? env[0] : '0';
+        return env && env[0] == '1';
     }();
     // PERF-GT7-205: GT7's CPU reads back only its R16G16B16A16 float and R32 float small pictures
     // (exposure-like: 16x16, 64x32). The rest (~7k a second at Tokyo, 64 KB tiles each, most of
@@ -56,10 +56,7 @@ void NativeRenderer::QueueWriteback(const Native::ImageEntry* entry) {
         entry->info.pixel_format != vk::Format::eR32Sfloat) {
         return;
     }
-    // FEAT-GT7-313
-    static const bool preview = mode == 'P' && Common::IsGt7();
-    const bool cpu_image = preview && entry->info.guest_address >= 0xe000000000ULL;
-    if (mode == '1' || cpu_image || entry->info.guest_size > 64_KB || GtsCpuWritebackNow(entry)) {
+    if (each || entry->info.guest_size > 64_KB || GtsCpuWritebackNow(entry)) {
         if (std::ranges::find(writebacks, entry) == writebacks.end()) {
             writebacks.push_back(const_cast<Native::ImageEntry*>(entry));
         }

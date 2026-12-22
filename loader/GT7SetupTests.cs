@@ -68,9 +68,6 @@ namespace RyGT
             Reject(() => Gt7Update173.ReadReference(indexPath), "Truncated index accepted");
             File.WriteAllBytes(indexPath, new byte[186784]);
             Reject(() => Gt7Update173.ReadReference(indexPath), "Damaged index accepted");
-            Check(!Updater.LocalBuild(root), "Local update policy enabled without a marker");
-            Put(root, "launcher/local-build.txt", "");
-            Check(Updater.LocalBuild(root), "Local update policy unavailable");
             var values = new System.Collections.Generic.Dictionary<string, string>();
             Check(GameLayout.UpdateLevel(values) == null, "Missing version");
             values["VERSION"] = "01.71";
@@ -128,7 +125,20 @@ namespace RyGT
             Put(folder, shared, xml);
             OfflinePatch.Preserve173(folder);
             Check(!File.Exists(local), "No local profile created for stock 1.71");
-            Reject(() => OfflinePatch.Load173(folder), "1.73 fell back to the 1.71 group");
+            try
+            {
+                OfflinePatch.Load173(folder);
+                throw new Exception("1.73 fell back to the 1.71 group");
+            }
+            catch (InvalidDataException e)
+            {
+                Check(e.Message.Contains(local) && e.Message.Contains(shared), "Missing 1.73 profile did not identify both files");
+            }
+            Put(folder, Gt7Update173.PatchName, xml);
+            Reject(() => OfflinePatch.Load173(folder), "Renamed stock XML accepted as 1.73");
+            Put(folder, shared, merged);
+            Reject(() => OfflinePatch.Load173(folder), "Invalid standalone profile silently ignored");
+            File.Delete(local);
             Put(folder, shared, merged.Replace("01.73", "01.71"));
             Reject(() => OfflinePatch.Load173(folder), "Group with wrong game version accepted");
             Put(folder, shared, merged.Replace("</Patch>", newer + "</Patch>"));
@@ -244,6 +254,62 @@ namespace RyGT
                 }
                 return data.ToArray();
             }
+        }
+
+        static void SaveGuard171Checks(string root)
+        {
+            string install = Path.Combine(root, "target171");
+            string folder = Path.Combine(install, "user", "savedata", GameLayout.TitleId, "_sd", "gt7offline");
+            Directory.CreateDirectory(folder);
+            string file = Path.Combine(folder, "gt7save.bin");
+            string stamp = Path.Combine("convert", GameLayout.TitleId, "offline-patch.txt");
+            Put(install, stamp, Gt7Update173.Stamp + "-names171|stale");
+            LoaderForm.SaveImport173.Guard(install, false);
+            Check(!File.Exists(file), "A 1.73 stamp alone created a save");
+            byte[] older = SaveFixture(false), newer = SaveFixture(true);
+            var unknown = (byte[])older.Clone();
+            unknown[24] = (byte)'X';
+            foreach (var sample in new[] { unknown, new byte[5], newer.Take(newer.Length - 1).ToArray() })
+            {
+                File.WriteAllBytes(file, sample);
+                LoaderForm.SaveImport173.Guard(install, false);
+                Check(File.ReadAllBytes(file).SequenceEqual(sample), "1.71 changed an unknown save");
+                Reject(() => LoaderForm.SaveImport173.Guard(install, true), "1.73 allowed an unknown layout");
+                Reject(() => LoaderForm.SaveImport173.NeedsTemplate(install), "Import allowed an unknown layout");
+            }
+            File.WriteAllBytes(file, older);
+            LoaderForm.SaveImport173.Guard(install, false);
+            using (File.Open(file, FileMode.Open, FileAccess.ReadWrite, FileShare.None))
+                LoaderForm.SaveImport173.Guard(install, false);
+            string legacy = Path.Combine(folder, "gt7s173.bin");
+            File.WriteAllBytes(legacy, newer);
+            Reject(() => LoaderForm.SaveImport173.Guard(install, false), "1.71 accepted a legacy 1.73 save");
+            File.Delete(legacy);
+
+            // A real junction on Windows. Exercise the same parent traversal via a symlink on Mono.
+            bool windows = Environment.OSVersion.Platform == PlatformID.Win32NT;
+            string link = Path.Combine(root, "linked171");
+            var start = new System.Diagnostics.ProcessStartInfo {
+                FileName = windows ? Path.Combine(Environment.SystemDirectory, "cmd.exe") : "/bin/ln",
+                Arguments = windows ? "/d /c mklink /J linked171 target171" : "-s target171 linked171",
+                WorkingDirectory = root, UseShellExecute = false, CreateNoWindow = true
+            };
+            using (var process = System.Diagnostics.Process.Start(start))
+            {
+                process.WaitForExit();
+                Check(process.ExitCode == 0, "Could not create the test junction");
+            }
+            try
+            {
+                Check((File.GetAttributes(link) & FileAttributes.ReparsePoint) != 0, "Expected a linked parent");
+                LoaderForm.SaveImport173.Guard(link, false);
+                Check(File.ReadAllBytes(file).SequenceEqual(older), "1.71 changed a linked save");
+                File.WriteAllBytes(file, newer);
+                Reject(() => LoaderForm.SaveImport173.Guard(link, false), "Junction hid a confirmed 1.73 save");
+                Reject(() => LoaderForm.SaveImport173.Guard(link, true), "1.73 stopped checking junctions");
+                Reject(() => LoaderForm.SaveImport173.NeedsTemplate(link), "Import stopped checking junctions");
+            }
+            finally { Directory.Delete(link); }
         }
 
         static void SaveImportChecks(string root)
@@ -472,6 +538,7 @@ namespace RyGT
             {
                 Update173Checks(root);
                 Nightly173Checks(root);
+                SaveGuard171Checks(root);
                 SaveImportChecks(root);
                 Dump(baseDir);
                 var merged = new GameLayout(baseDir, null, runtime);

@@ -25,8 +25,9 @@ executable if conversion fails. When replacing `app0`, the previous tree is reta
 
 For experimental 1.73 setup, use a separate RyGT folder. Both game versions use the same
 title ID and save filenames. Keep your 1.71 installation and backups intact. Setup checks the
-executable against known builds, including one already prepared variant. An unknown executable
-is rejected even when its size matches.
+executable and offline profile. For compatible edits to an unrecognized 1.73 executable,
+first run **Set up** with the original 1.73 executable to create a local reference index.
+Use files you trust. A matching layout alone cannot establish who made a file.
 
 The release must include the open-source converter, GT7 runtime libraries, renderer, and their
 redistributable dependencies. Players provide all game files, firmware modules, and fonts.
@@ -36,10 +37,18 @@ the player's game files after setup.
 
 ## GT7 1.73 and Nightly updates
 
-FEAT-GT7-312. Supply a matching local `patches/CUSA24769-01.73.xml` with one `Offline mode`
-group, or add a separate `Offline mode (1.73)` group to `patches/CUSA24769.xml`. The standalone
-file takes priority. The 1.73 group uses PatchVer 1.73 and targets eboot.bin. The project does
-not supply this profile. Normal setup still verifies the prepared executable and converted ranges.
+This branch bundles both versions in `patches/CUSA24769.xml`. Set up reads
+`Offline mode` for 1.71 and `Offline mode (1.73)` for 1.73. The 1.73 profile
+is required even with a pre-patched executable. The combined file is sufficient.
+If a local `patches/CUSA24769-01.73.xml` exists, it takes precedence for 1.73
+and must contain a valid `Offline mode` group. See the
+[1.73 profile notes](../patches/README.md#experimental-gt7-173-setup) for credits,
+a comparison with 1.71 and the pending distribution decision.
+
+On 1.71, Set up and Play block a save only when its records match the 1.73 layout.
+An unknown or unreadable save, a stale setup marker or a linked parent folder alone
+does not block 1.71. This check cannot repair a damaged save. Keep separate backups.
+The stricter layout and path checks still apply to 1.73 and save import.
 
 Play checks the source, the selected profile and the converted executable. A setup from an older
 build needs one refresh. When the updater replaces a combined XML, it keeps a local copy of
