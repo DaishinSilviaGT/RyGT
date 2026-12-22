@@ -40,6 +40,17 @@ public:
         return semaphore.get();
     }
 
+    /// FIX-SGT-481: the work signaling `tick` goes to the driver now. CurrentTick is ahead of
+    /// this: the recorder takes a tick before a command thread submits its work. Wait needs it
+    /// from whoever submits, to tell late work from lost work.
+    void NoteSubmitted(u64 tick) noexcept {
+        submitted_tick.store(tick, std::memory_order_release);
+    }
+
+    [[nodiscard]] bool IsSubmitted(u64 tick) const noexcept {
+        return submitted_tick.load(std::memory_order_acquire) >= tick;
+    }
+
     /// Refresh the known GPU tick
     void Refresh();
 
@@ -51,6 +62,8 @@ protected:
     vk::UniqueSemaphore semaphore;    ///< Timeline semaphore.
     std::atomic<u64> gpu_tick{0};     ///< Current known GPU tick.
     std::atomic<u64> current_tick{1}; ///< Current logical tick.
+    /// FIX-SGT-481: last tick whose work the driver was given.
+    std::atomic<u64> submitted_tick{0};
 };
 
 } // namespace Vulkan

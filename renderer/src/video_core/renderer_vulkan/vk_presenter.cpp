@@ -1039,7 +1039,8 @@ Frame* Presenter::PrepareLastFrame() {
     while (true) {
         vk::Result result;
         {
-            const DeviceWaitWatch watched{"wait for the last frame", true}; // FIX-SGT-292
+            const DeviceWaitWatch watched{"wait for the last frame",
+                                          WatchedWork::Submitted}; // FIX-SGT-292
             result = instance.GetDevice().waitForFences(frame->present_done, false,
                                                         std::numeric_limits<u64>::max());
         }
@@ -2730,7 +2731,8 @@ Frame* Presenter::GetRenderFrame() {
     vk::Result result{};
 
     const auto wait = [&]() {
-        const DeviceWaitWatch watched{"wait for a free frame", true}; // FIX-SGT-292
+        const DeviceWaitWatch watched{"wait for a free frame",
+                                      WatchedWork::Submitted}; // FIX-SGT-292
         result = device.waitForFences(frame->present_done, false, std::numeric_limits<u64>::max());
         return result;
     };
