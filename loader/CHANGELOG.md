@@ -10,8 +10,11 @@ release here and `Version.cs` disagree.
 ## Unreleased
 
 * FEAT-GT7-312: GT7 1.73 checks the selected executable, offline profile and converted game on Play.
-  Updates preserve the local profile and Play refreshes a changed MOZA placeholder. Use a separate
-  RyGT installation to try importing a 1.71 save with your own 1.73 reference save.
+  Updates preserve the local profile and Play refreshes a changed MOZA placeholder.
+  GT7 saves can archive progress, migrate older 1.73 names, convert 1.71 with a fresh
+  1.73 reference, inspect media indicators, select local storage and restore verified backups.
+* Defer online ping until the GT7 window is ready and ignore late callbacks on shutdown.
+  A launcher startup failure now reports the diagnostic file location.
 * FEAT-GT7-275, FIX-GT7-276: experimental setup for verified GT7 CUSA24769 1.73 dumps. Set up
   applies a local Offline mode profile to the converted executable and requires the MOZA placeholder.
   The Online play switch still controls how RyGT launches the game. The bundled profile remains for 1.71.

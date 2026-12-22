@@ -1,7 +1,6 @@
 ﻿// FEAT-GTS-290: what only Gran Turismo 7 has in the unified launcher: its Display, Graphics and
 // Controls pages (ControlsPage.cs), Online and Account (Online.cs), its Set up (GT7Setup.cs, the Offline
-// mode patch) and how it starts GT7.exe, all as
-// ryGT7's own launcher (rygt7 6178d0b, 0.1.6) had them.
+// mode patch) and how it starts GT7.exe.
 // SPDX-License-Identifier: GPL-2.0-only
 
 using System;
@@ -775,13 +774,8 @@ namespace RyGT
 
 
         // FEAT-GT7-312: import a snapshot into a separate RyGT installation.
-        internal static class SaveImport173
+        internal static partial class SaveImport173
         {
-            static string Slot(string root)
-            {
-                return Path.GetFullPath(Path.Combine(root, "user", "savedata", GameLayout.TitleId));
-            }
-
             static string Record(string root)
             {
                 return Path.Combine(GameInfo.GT7.OwnFolder(root, "convert"), "offline-patch.txt");
@@ -796,9 +790,8 @@ namespace RyGT
                     foreach (string parent in new[] { Slot(root), root })
                     {
                         string folder = Path.Combine(parent, "_sd", "gt7offline");
-                        if (Gt7SaveLayout.Confirmed173(Path.Combine(folder, "gt7save.bin")) ||
-                            Gt7SaveLayout.Confirmed173(Path.Combine(folder, "gt7s173.bin")))
-                            throw new InvalidDataException("GT7 1.73 save detected. Use a separate RyGT folder for 1.71.");
+                        if (Gt7SaveLayout.Confirmed173(Path.Combine(folder, "gt7save.bin")))
+                            throw new InvalidDataException("GT7 1.73 save detected. Use GT7 saves > Roll back save before opening 1.71.");
                     }
                     return;
                 }
@@ -822,11 +815,11 @@ namespace RyGT
                 CheckPath(offline);
                 foreach (string file in new[] { "gt7s173.bin", "milest_173.bin", "gt7s173.tmp", "milest_173.tmp" })
                     if (File.Exists(Path.Combine(offline, file)))
-                        throw new InvalidDataException("Import this older 1.73 save into a separate RyGT folder.");
+                        throw new InvalidDataException("Use the latest launcher to migrate this older 1.73 save.");
                 string progress = Path.Combine(offline, "gt7save.bin");
                 if (File.Exists(progress) && !Gt7SaveLayout.Is173(progress))
-                    throw new InvalidDataException("GT7 1.71 save detected. Set up 1.73 in a separate folder and use Import GT7 save.");
-                if (!owned && Directory.EnumerateFileSystemEntries(offline).Any())
+                    throw new InvalidDataException("GT7 1.71 save detected. Use GT7 saves to convert it before starting 1.73.");
+                if (!owned && !File.Exists(progress) && Directory.EnumerateFileSystemEntries(offline).Any())
                     throw new InvalidDataException("Existing GT7 save found. Use a fresh RyGT folder for 1.73 and import the save there.");
             }
 
@@ -851,6 +844,7 @@ namespace RyGT
                     throw new InvalidDataException("Run Set up for GT7 1.73 first.");
                 if (IsGameRunning()) throw new InvalidDataException("Close GT7 before importing.");
                 Guard(root, true);
+                SafeCreate(target);
                 CheckEmpty(target);
             }
 
@@ -934,12 +928,22 @@ namespace RyGT
                 long size;
                 if (!files.TryGetValue(key(legacy ? "gt7s173.bin" : "gt7save.bin"), out size) || size <= 0)
                     throw new InvalidDataException("Missing or empty GT7 progress file.");
+                SaveKind kind = Inspect(source);
+                if (kind == SaveKind.Old171)
+                {
+                    if (String.IsNullOrEmpty(template)) throw new InvalidDataException("Choose a fresh 1.73 save.");
+                    CheckPath(Path.GetDirectoryName(Path.GetFullPath(template)));
+                    if (!Gt7SaveLayout.Is173(template)) throw new InvalidDataException("Choose a valid 1.73 template.");
+                }
                 string id = Guid.NewGuid().ToString("N");
                 string stage = Path.Combine(parent, "import-" + id), empty = Path.Combine(parent, "empty-" + id);
                 Directory.CreateDirectory(stage);
                 try
                 {
                     CopyVerified(source, stage, files);
+                    // Source stays untouched. Also make a local rollback point before conversion.
+                    if (kind == SaveKind.Old171 || kind == SaveKind.Legacy173)
+                        CopyBackup(stage, target, kind);
                     if (legacy)
                     {
                         string offline = Path.Combine(stage, sub);
@@ -1008,16 +1012,24 @@ namespace RyGT
                             template = file.FileName;
                         }
                     }
+                    string selected = picker.SelectedPath, dest = root;
+                    string media;
+                    busy = true;
+                    try
+                    {
+                        RefreshState();
+                        media = await System.Threading.Tasks.Task.Run(() => SaveImport173.Media(SaveImport173.Slot(selected), selected));
+                    }
+                    finally { busy = false; RefreshState(); }
                     string detail = template == null ? "Copy the existing 1.73 save using standard filenames." :
                         "Use the record IDs and four new records from:\n" + template +
                         "\nExisting record contents stay unchanged. The game may need to upgrade them.";
                     if (MessageBox.Show(this, "Copy user/savedata/CUSA24769 from\n" + picker.SelectedPath +
-                        "\ninto this 1.73 installation?\n\n" + detail +
+                        "\ninto this 1.73 installation?\n\n" + detail + "\n\n" + media +
                         "\n\nExperimental. Keep both originals and test Offline first.",
                         "Import GT7 save", MessageBoxButtons.YesNo, MessageBoxIcon.Question,
                         MessageBoxDefaultButton.Button2) != DialogResult.Yes) return;
                     if (busy || IsGameRunning()) throw new IOException("Close GT7 first.");
-                    string selected = picker.SelectedPath, dest = root;
                     int count;
                     busy = true;
                     try
@@ -1043,9 +1055,7 @@ namespace RyGT
             if (setup != null) setup.Enabled = !busy && !running;
             if (importGt7Save != null)
             {
-                try { importGt7Save.Visible = ready && !busy && Gt7Update173.UsesStandardNames(OfflineStampPath); }
-                catch (IOException) { importGt7Save.Visible = false; }
-                catch (UnauthorizedAccessException) { importGt7Save.Visible = false; }
+                importGt7Save.Visible = RootReady(GameKind.GT7);
                 importGt7Save.Enabled = !busy && !running;
             }
             if (addDlss != null) addDlss.Enabled = !busy && !running;
@@ -1087,7 +1097,7 @@ namespace RyGT
             Log("Gran Turismo 7 (CUSA24769), update " + (layout.Update ?? "unknown") + " (APP_VER " + layout.Version + ")");
             // FEAT-GT7-275, FIX-GT7-276: select the eboot profile by update. Online play is a launch setting.
             bool update173 = Gt7Update173.Candidate(layout.Update);
-            SaveImport173.Guard(root, update173);
+            if (!update173) SaveImport173.Guard(root, false);
             if (update173)
                 MozaModule.Check(root);
             else if (layout.Update == null)
@@ -1196,6 +1206,8 @@ namespace RyGT
                     profile173.Identity() != OfflinePatch.Load173(Path.Combine(root, "patches")).Identity())
                     throw new InvalidDataException("GT7 1.73 input or profile changed during Set up. Try again.");
                 stamp173 = Gt7Update173.State(sourceHash, profile173, convertedExe);
+                PrepareSave173(root, false);
+                SaveImport173.Guard(root, true);
             }
 
             // 3. app0: only the converted modules. The game reads its own files from the update, then the
@@ -1265,13 +1277,19 @@ namespace RyGT
         bool OfflinePatchChanged()
         {
             bool newer = Gt7Update173.Selected(settings.Game, settings.Update);
-            SaveImport173.Guard(root, newer);
+            if (!newer) SaveImport173.Guard(root, false);
             if (newer)
             {
                 SetStatus("Checking GT7 1.73 files...");
-                return !File.Exists(OfflineStampPath) ||
+                bool stale = !File.Exists(OfflineStampPath) ||
                     !Gt7Update173.Current(File.ReadAllText(OfflineStampPath).Trim(), settings.Game,
                         settings.Update, Path.Combine(root, "patches"), Exe);
+                if (!stale)
+                {
+                    PrepareSave173(root, false);
+                    SaveImport173.Guard(root, true);
+                }
+                return stale;
             }
             string state = OfflinePatchState();
             if (File.Exists(OfflineStampPath)) return File.ReadAllText(OfflineStampPath).Trim() != state;
@@ -1550,6 +1568,8 @@ namespace RyGT
             {
                 bool prepared = false;
                 DumpFileException playDumpProblem = null;
+                string saveProblem = null;
+                bool cancelled = false;
                 try
                 {
                     if (OfflinePatchChanged())
@@ -1569,12 +1589,16 @@ namespace RyGT
                     settings.Save();
                     prepared = true;
                 }
+                catch (OperationCanceledException e) { cancelled = true; Log(e.Message); }
+                catch (InvalidDataException e) { saveProblem = e.Message; Log("ERROR: " + e.Message); }
                 catch (DumpFileException e) { Log("ERROR: " + e.Message); playDumpProblem = e; }
                 catch (Exception e) { Log("ERROR: " + e.Message); }
                 BeginInvoke(new Action(delegate
                 {
                     busy = false;
                     RefreshState();
+                    if (cancelled) { status.Text = "Cancelled. Save unchanged."; return; }
+                    if (saveProblem != null) MessageBox.Show(this, saveProblem, "GT7 preparation stopped");
                     if (playDumpProblem != null) ShowRedumpHint(playDumpProblem);
                     if (prepared)
                     {
@@ -1594,7 +1618,7 @@ namespace RyGT
         static void StartGameGt7(string root, Action<string> failed)
         {
             string exe = GameInfo.GT7.ExePath(root); // FEAT-RT-082
-            // Folders set up by an earlier launcher (RyGT7.exe) get the icon and the Windows subsystem now.
+            // Folders set up by an earlier launcher get the icon and the Windows subsystem now.
             try { if (!GameExe.IsPrepared(exe)) GameExe.PrepareGt7(exe); } catch { }
             ThreadPool.QueueUserWorkItem(delegate
             {

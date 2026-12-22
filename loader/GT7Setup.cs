@@ -518,6 +518,17 @@ namespace RyGT
             return entries;
         }
 
+        internal static string[] MediaHeaders(string path)
+        {
+            using (var stream = File.OpenRead(path))
+            {
+                var records = Records(stream);
+                Is173(records);
+                return records.Where(r => r.Size > Header && (r.Name == "LIVERYIV" || r.Name == "STYLEIV" ||
+                    r.Name == "SCAPES" || r.Name == "BRCRPLY")).Select(r => r.Name).ToArray();
+            }
+        }
+
         static bool Matches(List<Record> rows, bool newer)
         {
             int index = 0;

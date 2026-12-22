@@ -5,6 +5,8 @@ using System.IO;
 using System.Linq;
 using System.Reflection;
 using System.Text;
+using Saves = RyGT.LoaderForm.SaveImport173;
+using Kind = RyGT.LoaderForm.SaveImport173.SaveKind;
 
 namespace RyGT
 {
@@ -283,7 +285,8 @@ namespace RyGT
                 LoaderForm.SaveImport173.Guard(install, false);
             string legacy = Path.Combine(folder, "gt7s173.bin");
             File.WriteAllBytes(legacy, newer);
-            Reject(() => LoaderForm.SaveImport173.Guard(install, false), "1.71 accepted a legacy 1.73 save");
+            LoaderForm.SaveImport173.Guard(install, false);
+            Check(File.ReadAllBytes(legacy).SequenceEqual(newer), "1.71 modified an unrelated older 1.73 save");
             File.Delete(legacy);
 
             // A real junction on Windows. Exercise the same parent traversal via a symlink on Mono.
@@ -370,6 +373,8 @@ namespace RyGT
             Reject(() => LoaderForm.SaveImport173.Guard(from, true), "Stale stamp accepted a restored 1.71 save");
             File.Delete(Path.Combine(from, stamp));
             Check(LoaderForm.SaveImport173.Import(from, to, template) == 3, "All save files copied");
+            string importedBackup = Directory.GetDirectories(Saves.Archive(Saves.Slot(to))).Single();
+            Check(Saves.Inspect(Saves.Snapshot(importedBackup)) == Kind.Old171, "Import did not keep a local 1.71 backup");
             Check(File.ReadAllBytes(Path.Combine(target, "gt7save.bin")).SequenceEqual(upgraded) &&
                 File.ReadAllText(Path.Combine(target, "milestones.bin")) == "milestones", "Same save names as 1.71");
             Check(File.ReadAllText(Path.Combine(to, slot, "download0", "photo.jpg")) == "photo", "Nested save data");
@@ -400,6 +405,119 @@ namespace RyGT
                 File.ReadAllText(Path.Combine(fresh, sub, "milestones.bin")) == "records" &&
                 File.ReadAllText(Path.Combine(fresh, sub, "workout_history.bin")) == "history" &&
                 File.Exists(Path.Combine(old, sub, "gt7s173.bin")), "Only the legacy copy is renamed");
+        }
+
+        static void ManagedSaveChecks(string root)
+        {
+            string install = Path.Combine(root, "managed");
+            string slot = Saves.Slot(install), offline = Saves.Offline(slot);
+            string progress = Path.Combine(offline, "gt7save.bin"), old = Path.Combine(offline, "gt7s173.bin");
+            string template = Path.Combine(root, "new-records.bin");
+            var a = SaveFixture(false);
+            var b = SaveFixture(true);
+            File.WriteAllBytes(template, b);
+            Check(Saves.Inspect(slot) == Kind.Empty, "Expected blank storage");
+            Directory.CreateDirectory(offline);
+            File.WriteAllBytes(progress, a);
+            Put(offline, "milestones.bin", "old-miles");
+            Put(offline, "workout_history.bin", "history");
+            Put(slot, "download0/APP_DATA/my-photo.jpg", "image");
+            Put(slot, "_sd/my-livery/car.dat", "car");
+            Put(slot, "download0/APP_DATA/replay/a.rpy", "race");
+            Put(install, "Photos/out.jpg", "export");
+            string media = Saves.Media(slot, install);
+            foreach (string term in new[] { "Liveries 1", "Photos 1", "Replays 1", "SCAPES", "LIVERYIV", "BRCRPLY", "Exported Photos 1" })
+                Check(media.Contains(term), "Missing media indicator " + term);
+            Check(Saves.Inspect(slot) == Kind.Old171, "Missing 1.71");
+            Reject(() => Saves.Change(install, Kind.Old171, null), "Missing template");
+            Reject(() => Saves.Change(install, Kind.Old171, progress), "1.71 template accepted");
+            Reject(() => Saves.Change(install, Kind.Legacy173, null), "Accepted stale prompt");
+            Put(offline, "busy.tmp", "unfinished");
+            Reject(() => Saves.Change(install, Kind.Old171, template), "Incomplete save converted");
+            File.Delete(Path.Combine(offline, "busy.tmp"));
+            string manual = Saves.Backup(install);
+            Check(Saves.Inspect(Saves.Snapshot(manual)) == Kind.Old171, "Invalid manual backup");
+            string backup = Saves.Change(install, Kind.Old171, template);
+            Check(File.ReadAllBytes(progress).SequenceEqual(Gt7SaveLayout.Upgrade(a, b)), "In-place 1.73 payload");
+            Check(File.ReadAllBytes(Path.Combine(Saves.Offline(Saves.Snapshot(backup)), "gt7save.bin")).SequenceEqual(a), "Backup changed");
+            Check(Saves.Media(slot, install) == media, "Media changed");
+            Check(File.ReadAllText(Path.Combine(slot, "download0/APP_DATA/replay/a.rpy")) == "race", "Replay lost");
+            Check(File.ReadAllText(Path.Combine(slot, "_sd/my-livery/car.dat")) == "car", "Livery lost");
+            Check(File.ReadAllText(Path.Combine(slot, "download0/APP_DATA/my-photo.jpg")) == "image", "Photo lost");
+            Saves.Guard(install, true);
+            Reject(() => Saves.Guard(install, false), "1.71 used active 1.73 save");
+            Reject(() => Saves.Change(install, Kind.Current173, null), "Repeated migration");
+            Put(slot, "download0/after.bin", "new");
+            string reverse = Saves.Change(install, Kind.Current173, null, backup);
+            Check(File.ReadAllBytes(progress).SequenceEqual(a) && !File.Exists(Path.Combine(slot, "download0/after.bin")), "Rollback failed");
+            Check(File.ReadAllText(Path.Combine(Saves.Snapshot(reverse), "download0/after.bin")) == "new", "Newer progress lost");
+            Check(File.ReadAllText(Path.Combine(install, "Photos/out.jpg")) == "export", "Export changed");
+            Put(Saves.Snapshot(reverse), "download0/after.bin", "bad");
+            Reject(() => Saves.Change(install, Kind.Old171, null, reverse), "Damaged backup accepted");
+            Check(File.ReadAllBytes(progress).SequenceEqual(a), "Tampering changed the live save");
+
+            // Failure after the directory move must restore the original and release the marker.
+            var incompatible = (byte[])b.Clone();
+            incompatible[4] = 1;
+            File.WriteAllBytes(template, incompatible);
+            Reject(() => Saves.Change(install, Kind.Old171, template), "Incompatible metadata");
+            Check(Saves.Slot(install) == slot && File.ReadAllBytes(progress).SequenceEqual(a), "Failed conversion lost source");
+            File.WriteAllBytes(template, b);
+            File.WriteAllBytes(old, b);
+            Put(offline, "milest_173.bin", "new-miles");
+            Saves.Guard(install, false);
+            Check(Saves.Inspect(slot) == Kind.Mixed, "Two saves were not detected");
+            string mixed = Saves.Change(install, Kind.Mixed, null);
+            Check(File.ReadAllBytes(progress).SequenceEqual(b) && !File.Exists(old) &&
+                File.ReadAllText(Path.Combine(offline, "milestones.bin")) == "new-miles", "Older 1.73 not selected");
+            Saves.Change(install, Kind.Current173, null, mixed);
+            Check(Saves.Inspect(slot) == Kind.Mixed, "Mixed rollback lost one save");
+            Saves.Change(install, Kind.Mixed, template, null, true);
+            Check(!File.Exists(old) && File.ReadAllText(Path.Combine(offline, "milestones.bin")) == "old-miles" &&
+                File.ReadAllBytes(progress).SequenceEqual(Gt7SaveLayout.Upgrade(a, b)), "Wrong 1.71 garage chosen");
+            File.Move(progress, old);
+            File.Move(Path.Combine(offline, "milestones.bin"), Path.Combine(offline, "milest_173.bin"));
+            Saves.Guard(install, false);
+            Check(Saves.Inspect(slot) == Kind.Legacy173, "Legacy detection failed");
+            string legacy = Saves.Change(install, Kind.Legacy173, null);
+            Check(File.Exists(Path.Combine(Saves.Offline(Saves.Snapshot(legacy)), "gt7s173.bin")), "Legacy backup absent");
+            Check(Saves.Inspect(slot) == Kind.Current173 && !File.Exists(old), "Legacy rename failed");
+            Check(File.ReadAllText(Path.Combine(offline, "workout_history.bin")) == "history", "Ancillary file lost");
+            File.WriteAllBytes(old, b);
+            Check(Saves.Inspect(slot) == Kind.Both173, "Conflict with 1.73");
+            Saves.Change(install, Kind.Both173, null, null, true);
+            Check(!File.Exists(old) && File.ReadAllBytes(progress).SequenceEqual(Gt7SaveLayout.Upgrade(a, b)), "Wrong 1.73 selected");
+            File.WriteAllBytes(old, a);
+            Reject(() => Saves.Inspect(slot), "Misnamed 1.71 accepted");
+            File.Delete(old);
+            File.WriteAllText(slot + ".switching", "interrupted");
+            Reject(() => Saves.Guard(install, true), "Started during incomplete swap");
+            Reject(() => Saves.Guard(install, false), "1.71 started during incomplete swap");
+            File.Delete(slot + ".switching");
+            File.WriteAllText(progress, "unrecognized");
+            Check(Saves.ArchiveKind(slot) == Kind.Unknown, "Unknown active data prevents rollback");
+            Reject(() => Saves.Change(install, Kind.Unknown, template), "Converted an unknown save");
+            string unknown = Saves.Change(install, Kind.Unknown, null, backup);
+            Check(File.ReadAllBytes(progress).SequenceEqual(a), "Failed to recover from an unknown active save");
+            Check(File.ReadAllText(Path.Combine(Saves.Offline(Path.Combine(unknown, GameLayout.TitleId)), "gt7save.bin")) == "unrecognized",
+                "Unknown active data was lost");
+            Reject(() => Saves.Snapshot(unknown), "Unrecognized data offered for automatic restore");
+            Saves.Change(install, Kind.Old171, template);
+            if (Environment.OSVersion.Platform == PlatformID.Win32NT &&
+                new DriveInfo(Path.GetPathRoot(slot)).DriveFormat == "NTFS")
+            {
+                string custom = Path.Combine(root, "custom saves");
+                Directory.CreateDirectory(custom);
+                Reject(() => Saves.Relocate(install, Path.Combine(install, "temp")), "Custom save under the runtime");
+                Saves.Relocate(install, custom);
+                Check(Saves.Slot(install) == Path.Combine(custom, GameLayout.TitleId) && File.Exists(progress), "Custom save directory");
+                Saves.Guard(install, true);
+                Saves.Change(install, Kind.Current173, null, backup);
+                Saves.Guard(install, false);
+                Check(File.ReadAllBytes(progress).SequenceEqual(a), "Rollback on custom storage");
+                Saves.Relocate(install, null);
+                Check(Saves.Slot(install) == slot && File.ReadAllBytes(progress).SequenceEqual(a), "Default storage not restored");
+            }
         }
 
         static void OfflineChecks(string root)
@@ -540,6 +658,7 @@ namespace RyGT
                 Nightly173Checks(root);
                 SaveGuard171Checks(root);
                 SaveImportChecks(root);
+                ManagedSaveChecks(root);
                 Dump(baseDir);
                 var merged = new GameLayout(baseDir, null, runtime);
                 Check(merged.Version == "01.00", "Merged version");

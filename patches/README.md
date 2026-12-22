@@ -22,10 +22,21 @@ license or redistribution terms. RyGT does not assign a license to that XML.
 
 ## Experimental GT7 1.73 setup
 
-This branch includes the 1.73 profile in `CUSA24769.xml`. **KingStrikerz**
-adapted the earlier offline work for 1.73 with AI assistance. The 1.73 group
-comes from a local implementation that also
-handles save filenames, the local player profile and liveries.
+The combined XML includes the 1.73 group. **KingStrikerz** adapted the 1.71
+Offline mode work for GT7 1.73 with AI assistance.
+
+Original work by High-Speed007 and PSVIETHOA,
+with testing by Dr.Yenyen.
+
+The earlier conversion tools used the RyGT 1.71 Offline mode XML as input and
+mapped corresponding game functions, calls and data references in 1.73.
+The later 1.73 implementation in `loader/GT7Setup.cs` of the local test build
+also handled save names, local player profiles and liveries. Replaying the
+writes in source order reproduces all 27,445 final bytes in the 70 XML entries.
+Of those bytes, 23,120 come from the original port data, 26 from name changes,
+1,943 from the profile routine and 2,356 from the livery routine. This establishes
+which source reproduces the group. It does not establish who authored every byte
+of the earlier port or whether an intermediate executable was used to derive it.
 
 | XML field | GT7 1.71 | GT7 1.73 |
 | --- | --- | --- |
@@ -44,10 +55,10 @@ All 70 entries match the final bytes of the earlier local implementation.
 None matches both the address and the value of an optional 1.71 DLC, store
 rotation or debug entry. Equivalent effects on 1.73 remain unverified.
 No separate public source or explicit redistribution terms for the 1.73
-adaptation have been verified. Maintainers will decide whether to ship it.
+adaptation have been verified.
 
 Setup requires the matching 1.73 profile even for a pre-patched executable.
-With this branch, the combined XML supplies it automatically. An existing local
+The combined XML supplies it automatically. An existing local
 `patches/CUSA24769-01.73.xml` with one `Offline mode` group takes priority.
 Both forms must target CUSA24769 and `eboot.bin` and match the expected profile.
 An invalid standalone file stops setup. A version field of 13.37 only selects
@@ -58,7 +69,7 @@ the working copy of `eboot.bin`. It leaves RyGT's [Online play](../loader/GT7-LA
 setting alone. Switch Online play on or off before **Play** without running setup
 again. Hosting and joining on 1.73 still need live testing.
 
-Use a separate RyGT folder for each version. They share the same title ID and
-progress filenames. Back up your saves before trying the
-[experimental import](../loader/GT7-LAUNCHER.md#import-an-offline-save).
+Both versions use the same active save filenames. Use the
+[GT7 save manager](../loader/GT7-LAUNCHER.md#import-an-offline-save) to back up,
+convert or restore a complete snapshot before switching versions.
 The Windows MOZA placeholder permits startup without a wheel and does not drive hardware.
