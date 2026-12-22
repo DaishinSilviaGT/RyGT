@@ -2251,7 +2251,8 @@ void NativeRenderer::RecordDraw(bool is_indexed, u32 index_offset, const Indirec
             }
             const u32 w = sampled->info.size.width;
             const u32 h = sampled->info.size.height;
-            if ((w == 1520 && h == 559) || (w == 1225 && h == 450)) {
+            if ((w == 1520 && h == 559) || (w == 1225 && h == 450) ||
+                (w == 1285 && h == 1080)) { // FEAT-GT7-316: 1.73's title art (on a 1440-row display)
                 g_gt7_title_frame = frame;
                 break;
             }
