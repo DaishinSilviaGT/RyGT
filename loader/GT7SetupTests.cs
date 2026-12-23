@@ -60,16 +60,34 @@ namespace RyGT
         }
         static long Field(byte[] elf, int index, int field) { return BitConverter.ToInt64(elf, 64 + index * 56 + field); }
         // FEAT-GT7-275: use synthetic metadata and headers, never a player's files.
+        // FEAT-GT7-312: run against the exact combined file used by ci/package.py.
+        static void BundledProfiles(string folder)
+        {
+            string path = Path.Combine(folder, "CUSA24769.xml");
+            var old = OfflinePatch.Load(path);
+            Check(old.Writes.Count == 589 && old.Identity() == OfflinePatch.Stock171, "Bundled 1.71 profile changed");
+            Check(OfflinePatch.Current171("35D20E521BC5447298ED12D073AA2BFD8E7E30F8DCBD9D838D2AF62BECFE0C92", path),
+                  "The 5024430d 1.71 install would be rebuilt");
+            var newer = OfflinePatch.Load173(folder);
+            Gt7Update173.CheckProfile(newer);
+            Check(newer.Writes.Count == 70, "Missing verified 1.73 writes");
+            Check(!OfflinePatch.Current171(Gt7Update173.Stamp, path), "A 1.73 stamp matched 1.71");
+        }
+
         static void Update173Checks(string root)
         {
             // FEAT-GT7-313: a modified input requires a validated local reference.
             string indexPath = Path.Combine(root, Gt7Update173.IndexName);
             Directory.CreateDirectory(root);
             Reject(() => Gt7Update173.ReadReference(indexPath), "Missing index accepted");
+            Check(Gt7Update173.NeedsReference(indexPath, delegate {}), "Missing reference not rebuilt");
             File.WriteAllBytes(indexPath, new byte[12]);
             Reject(() => Gt7Update173.ReadReference(indexPath), "Truncated index accepted");
+            Check(Gt7Update173.NeedsReference(indexPath, delegate {}), "Truncated reference not rebuilt");
             File.WriteAllBytes(indexPath, new byte[186784]);
             Reject(() => Gt7Update173.ReadReference(indexPath), "Damaged index accepted");
+            Check(Gt7Update173.NeedsReference(indexPath, delegate {}), "Corrupt reference not rebuilt");
+            Check(new FileInfo(indexPath).Length == 186784, "Checking the index wrote to it");
             var values = new System.Collections.Generic.Dictionary<string, string>();
             Check(GameLayout.UpdateLevel(values) == null, "Missing version");
             values["VERSION"] = "01.71";
@@ -156,6 +174,15 @@ namespace RyGT
             Reject(() => OfflinePatch.Load173(folder), "Duplicate 1.73 profile accepted");
             Check(OfflinePatch.Load(Path.Combine(folder, shared)).Writes.Single().Value[0] == 1, "1.71 group isolated");
             Put(folder, shared, merged);
+            string file171 = Path.Combine(folder, shared);
+            string groupStamp = "GT7-01.71|" + OfflinePatch.Load(file171).Identity();
+            Check(OfflinePatch.Current171(Gt7Update173.FileHash(file171), file171), "Legacy full XML stamp lost");
+            Check(!OfflinePatch.Current171("35D20E521BC5447298ED12D073AA2BFD8E7E30F8DCBD9D838D2AF62BECFE0C92", file171),
+                  "Stock setup accepted changed 1.71 writes");
+            Check(!OfflinePatch.Current171("none", file171), "Added offline profile ignored");
+            Put(folder, shared, "<Patch>");
+            Reject(() => OfflinePatch.Load173(folder), "Broken XML accepted");
+            Put(folder, shared, merged);
             var profile = OfflinePatch.Load173(folder);
             Check(profile.Writes.Single().Value[0] == 2, "Selected 1.73 group");
             string game = Path.Combine(root, "merged"), update = Path.Combine(root, "separate");
@@ -179,8 +206,10 @@ namespace RyGT
             File.WriteAllText(exe, "output");
             Put(folder, shared, merged.Replace("Value=\"02\"", "Value=\"03\""));
             Check(!current(), "Changed 1.73 profile");
+            Check(OfflinePatch.Current171(groupStamp, file171), "A 1.73-only change rebuilt 1.71");
             Put(folder, shared, merged.Replace("Value=\"01\"", "Value=\"04\""));
             Check(current(), "Unrelated 1.71 change ignored");
+            Check(!OfflinePatch.Current171(groupStamp, file171), "Changed 1.71 profile ignored");
             Put(folder, oldName, legacy);
             Check(current(), "An obsolete file changed the Play check");
             Put(folder, shared, xml);
@@ -443,7 +472,12 @@ namespace RyGT
             Put(offline, "busy.tmp", "unfinished");
             Reject(() => Saves.Change(install, Kind.Old171, template), "Incomplete save converted");
             File.Delete(Path.Combine(offline, "busy.tmp"));
+            string other = Path.Combine(root, "other", GameLayout.TitleId);
+            Reject(() => Saves.Change(install, Kind.Old171, template, expectedSlot: other), "Stale folder accepted for conversion");
+            Check(!Directory.Exists(Saves.Archive(slot)), "Stale prompt changed storage");
             string manual = Saves.Backup(install);
+            Reject(() => Saves.Change(install, Kind.Old171, null, manual, expectedSlot: other), "Stale folder accepted for restore");
+            Check(File.ReadAllBytes(progress).SequenceEqual(a), "Stale restore changed progress");
             Check(Saves.Inspect(Saves.Snapshot(manual)) == Kind.Old171, "Invalid manual backup");
             string backup = Saves.Change(install, Kind.Old171, template);
             Check(File.ReadAllBytes(progress).SequenceEqual(Gt7SaveLayout.Upgrade(a, b)), "In-place 1.73 payload");
@@ -480,6 +514,11 @@ namespace RyGT
                 File.ReadAllText(Path.Combine(offline, "milestones.bin")) == "new-miles", "Older 1.73 not selected");
             Saves.Change(install, Kind.Current173, null, mixed);
             Check(Saves.Inspect(slot) == Kind.Mixed, "Mixed rollback lost one save");
+            Saves.Guard(install, false);
+            Check(File.ReadAllBytes(progress).SequenceEqual(a) && File.ReadAllBytes(old).SequenceEqual(b) &&
+                  File.ReadAllText(Path.Combine(offline, "milestones.bin")) == "old-miles" &&
+                  File.ReadAllText(Path.Combine(offline, "milest_173.bin")) == "new-miles",
+                  "Restoring a #380 folder must recover both progress and milestone pairs");
             Saves.Change(install, Kind.Mixed, template, null, true);
             Check(!File.Exists(old) && File.ReadAllText(Path.Combine(offline, "milestones.bin")) == "old-miles" &&
                 File.ReadAllBytes(progress).SequenceEqual(Gt7SaveLayout.Upgrade(a, b)), "Wrong 1.71 garage chosen");
@@ -517,7 +556,8 @@ namespace RyGT
                 string custom = Path.Combine(root, "custom saves");
                 Directory.CreateDirectory(custom);
                 Reject(() => Saves.Relocate(install, Path.Combine(install, "temp")), "Custom save under the runtime");
-                Saves.Relocate(install, custom);
+                Reject(() => Saves.Relocate(install, custom, other), "Stale source accepted for relocation");
+                Saves.Relocate(install, custom, slot);
                 Check(Saves.Slot(install) == Path.Combine(custom, GameLayout.TitleId) && File.Exists(progress), "Custom save directory");
                 Saves.Guard(install, true);
                 Saves.Change(install, Kind.Current173, null, backup);
@@ -662,6 +702,12 @@ namespace RyGT
             string baseDir = Path.Combine(root, "base"), update = Path.Combine(root, "update");
             try
             {
+                if (args.Length == 2 && args[0] == "--check-profiles")
+                {
+                    BundledProfiles(args[1]);
+                    Console.WriteLine("PASS: " + checks + " bundled GT7 profile checks");
+                    return 0;
+                }
                 Update173Checks(root);
                 Nightly173Checks(root);
                 SaveGuard171Checks(root);

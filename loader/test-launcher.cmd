@@ -31,6 +31,8 @@ if errorlevel 1 exit /b 1
 
 "%CSC%" /nologo /target:exe /main:RyGT.GT7SetupTests /resource:"%~dp0ryGT.ico",ryGT.ico /resource:"%~dp0trophy_assets\bronze.png",trophy.bronze.png /resource:"%~dp0trophy_assets\silver.png",trophy.silver.png /resource:"%~dp0trophy_assets\gold.png",trophy.gold.png /resource:"%~dp0trophy_assets\platinum.png",trophy.platinum.png /resource:"%~dp0trophy_assets\trophy.wav",trophy.trophy.wav /resource:"%~dp0trophy_assets\platinum.wav",trophy.platinum.wav /resource:"%~dp0trophy_assets\font.ttf",trophy.font.ttf /resource:"%~dp0trophy_assets\font-LICENSE.txt",trophy.font-LICENSE.txt /out:"%OUT%\GT7SetupTests.exe" %REFS% %SOURCES% "%~dp0GT7SetupTests.cs"
 if errorlevel 1 exit /b 1
+"%OUT%\GT7SetupTests.exe" --check-profiles "%~dp0..\patches"
+if errorlevel 1 exit /b 1
 "%OUT%\GT7SetupTests.exe" %2 %3 %4 %5 %6 %7
 if errorlevel 1 exit /b 1
 

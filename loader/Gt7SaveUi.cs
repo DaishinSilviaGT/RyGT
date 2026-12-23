@@ -19,7 +19,7 @@ namespace RyGT
             menu.Items.Add("Roll back save...", null, async delegate { await ManageSave("restore"); });
             menu.Items.Add("Choose live save location...", null, async delegate { await ManageSave("move"); });
             menu.Items.Add("Use default save location", null, async delegate { await ManageSave("reset"); });
-            menu.Closed += delegate { if (!PostOnline(this, menu.Dispose)) menu.Dispose(); };
+            menu.Closed += delegate { if (!PostIfAlive(this, menu.Dispose)) menu.Dispose(); };
             menu.Show(owner, 0, owner.Height);
         }
 
@@ -78,7 +78,7 @@ namespace RyGT
                     });
                     if (!ConfirmSave(summary + "Restore the following snapshot?\n" + folder + "\n" + detail +
                         "\n\nYour current folder is archived first. Select the matching game version and run Set up after restoring.")) return;
-                    string kept = await Task.Run(() => SaveImport173.Change(install, kind, null, folder));
+                    string kept = await Task.Run(() => SaveImport173.Change(install, kind, null, folder, expectedSlot: slot));
                     result = "Snapshot restored. Run Set up for the matching game version.\nPrevious folder\n" + kept;
                 }
                 else if (action == "backup")
@@ -91,7 +91,7 @@ namespace RyGT
                     if (!ConfirmSave(summary + "Copy this save and use " + (parent == null ? "default storage" :
                         Path.Combine(parent, GameLayout.TitleId) + " through a Windows junction") +
                         "?\nThe original files and earlier backups stay in their current storage. Keep the drive connected.")) return;
-                    string kept = await Task.Run(() => SaveImport173.Relocate(install, parent));
+                    string kept = await Task.Run(() => SaveImport173.Relocate(install, parent, slot));
                     result = "Active save\n" + SaveImport173.Slot(install) + "\nOriginal retained at\n" + kept;
                 }
                 MessageBox.Show(this, result, "GT7 saves");
@@ -145,7 +145,7 @@ namespace RyGT
             }));
             if (!proceed) throw new OperationCanceledException("Save migration cancelled. Your files were left unchanged.");
             SetStatus("Verifying and archiving the complete GT7 save...");
-            string backup = SaveImport173.Change(install, kind, template, null, standard);
+            string backup = SaveImport173.Change(install, kind, template, null, standard, slot);
             Invoke(new Action(() => MessageBox.Show(this, "GT7 1.73 save ready. Verify your garage, progress and media offline.\n" +
                 "Use GT7 saves > Roll back save to restore the original.\n\n" + backup, "GT7 saves")));
         }

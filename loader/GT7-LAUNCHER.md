@@ -21,7 +21,8 @@ its files from them (nothing is copied or linked). Source game files are never p
 Setup rejects other title IDs, malformed metadata, incomplete folders, and updates older than
 the selected base/merged game. It converts into a staging folder first, preserving an existing
 executable if conversion fails. When replacing `app0`, the previous tree is retained as
-`app0.previous-<timestamp>`; source dumps and saves are left intact.
+`app0.previous-<timestamp>`. Source dumps stay intact. Save conversion and migration
+keep the original title folder in a verified backup.
 
 For experimental 1.73 setup, keep an independent copy of your 1.71 data.
 Both game versions use the same title ID and active save filenames. Setup checks the
@@ -34,6 +35,18 @@ redistributable dependencies. Players provide all game files, firmware modules, 
 No game, firmware, saves, GT Sport scripts, or game shader packs belong in a release archive.
 The generic project icon is original artwork; GT7's own window icon and background are read from
 the player's game files after setup.
+
+## Upgrading GT7 from the 5024430d prerelease
+
+- Keep a separate copy of `user/savedata/CUSA24769` before testing. Close GT7 before switching builds.
+- A standard 1.71 setup stays current when only the 1.73 XML group changes.
+- The first 1.73 Play refreshes the conversion made by #380. Keep your source folders available.
+  When both progress files exist, choose which one to use or cancel to keep both unchanged.
+  A rollback to a mixed #380 backup restores both original names and milestone files.
+- If setup reports a damaged reference index, select the original 1.73 executable and run
+  **Set up** again. Restore your edited executable only after the reference is rebuilt.
+- Before going back to an older launcher, restore the matching save with **GT7 saves**
+  and run **Set up** with the matching game. Rolling back the launcher alone does not restore saves.
 
 ## GT7 1.73 and Nightly updates
 

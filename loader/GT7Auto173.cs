@@ -168,6 +168,27 @@ namespace RyGT
         internal const string IndexName = "CUSA24769-01.73.index";
         const int IndexSize = 32 * ((Metadata - Code + Page - 1) / Page);
 
+        // FEAT-GT7-313: a truncated local index must be recoverable by running
+        // Set up with the original again. Never replace a link or trust a partial file.
+        internal static bool NeedsReference(string path, Action<string> log)
+        {
+            if (!File.Exists(path)) return true;
+            try
+            {
+                if ((File.GetAttributes(path) & FileAttributes.ReparsePoint) != 0)
+                {
+                    log("Skipping linked GT7 reference index.");
+                    return false;
+                }
+                ReadReference(path);
+                return false;
+            }
+            catch (InvalidDataException) { return true; }
+            catch (IOException e) { log("Cannot read GT7 reference index: " + e.Message); }
+            catch (UnauthorizedAccessException e) { log("Cannot read GT7 reference index: " + e.Message); }
+            return false;
+        }
+
         static void SaveReference(byte[] image, string path, Action<string> log)
         {
             // Cache only page digests from the exact prepared reference, before save name edits.
@@ -181,7 +202,13 @@ namespace RyGT
             {
                 using (var stream = new FileStream(temp, FileMode.CreateNew, FileAccess.Write))
                     stream.Write(index, 0, index.Length);
-                File.Move(temp, path);
+                ReadReference(temp);
+                if (File.Exists(path))
+                {
+                    if (!NeedsReference(path, log)) return;
+                    File.Replace(temp, path, null);
+                }
+                else File.Move(temp, path);
                 log("Saved GT7 1.73 reference checksums.");
             }
             catch (IOException e) { log("Could not cache GT7 reference checksums: " + e.Message); }
@@ -198,12 +225,17 @@ namespace RyGT
         {
             if (!File.Exists(path))
                 throw new InvalidDataException("Run Set up with your original GT7 1.73 executable first to generate " + IndexName + ".");
+            if ((File.GetAttributes(path) & FileAttributes.ReparsePoint) != 0)
+                throw new InvalidDataException("Use a local GT7 reference index without links.");
             using (var reader = new BinaryReader(File.OpenRead(path)))
             {
-                if (reader.BaseStream.Length != IndexSize) throw Conflict("invalid reference length");
-                var index = reader.ReadBytes(IndexSize);
-                if (GameLayout.Sha256(index) != IndexHash) throw Conflict("damaged reference index");
-                return index;
+                if (reader.BaseStream.Length == IndexSize)
+                {
+                    var index = reader.ReadBytes(IndexSize);
+                    if (GameLayout.Sha256(index) == IndexHash) return index;
+                }
+                throw new InvalidDataException("Damaged " + IndexName +
+                    ". Run Set up with the original GT7 1.73 executable to rebuild it.");
             }
         }
 

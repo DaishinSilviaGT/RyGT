@@ -3411,7 +3411,7 @@ namespace RyGT
                 Exception failure = null;
                 try { RunSetup(); ok = true; }
                 catch (Exception e) { failure = e; Log("ERROR: " + e.Message); }
-                BeginInvoke(new Action(delegate
+                PostIfAlive(this, new Action(delegate
                 {
                     busy = false;
                     RefreshState();
@@ -5305,10 +5305,25 @@ namespace RyGT
             var echo = logEcho; // FEAT-RT-079: --recomp-setup prints what Set up does
             if (echo != null) echo(line);
             if (!IsHandleCreated || IsDisposed) return;
-            if (InvokeRequired) { BeginInvoke(new Action<string>(AppendLogText), line); return; }
+            if (InvokeRequired) { PostIfAlive(this, () => AppendLogText(line)); return; }
             AppendLogText(line);
         }
 
+
+        // #357: a worker can complete before Show or while the user closes the window.
+        internal static bool PostIfAlive(Control owner, Action update)
+        {
+            if (!owner.IsHandleCreated || owner.IsDisposed || owner.Disposing) return false;
+            try
+            {
+                owner.BeginInvoke(new Action(delegate
+                {
+                    if (!owner.IsDisposed && !owner.Disposing && owner.IsHandleCreated) update();
+                }));
+                return true;
+            }
+            catch (InvalidOperationException) { return false; } // Handle disappeared during dispatch.
+        }
 
         void AppendLogText(string line)
         {
@@ -5319,7 +5334,7 @@ namespace RyGT
         {
             Log("== " + text);
             if (!IsHandleCreated) return;
-            if (InvokeRequired) { BeginInvoke(new Action<string>(SetStatusText), text); return; }
+            if (InvokeRequired) { PostIfAlive(this, () => SetStatusText(text)); return; }
             SetStatusText(text);
         }
 

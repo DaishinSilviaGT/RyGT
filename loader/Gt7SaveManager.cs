@@ -182,10 +182,10 @@ namespace RyGT
                 using (var writer = new StreamWriter(f)) { writer.WriteLine(message); writer.Flush(); f.Flush(true); }
             }
             internal static string Change(string root, SaveKind expected, string template, string restore = null,
-                                          bool useStandard = false)
+                                          bool useStandard = false, string expectedSlot = null)
             {
                 Stopped();
-                string slot = Slot(root);
+                string slot = CheckedSlot(root, expectedSlot);
                 if (Directory.Exists(Path.Combine(root, "_sd")) || Directory.Exists(Path.Combine(root, "download0")))
                     throw new InvalidDataException("Resolve the old root-level save folders before changing saves.");
                 if ((restore == null ? Inspect(slot) : ArchiveKind(slot)) != expected) throw new InvalidDataException("The save changed. Check it again.");

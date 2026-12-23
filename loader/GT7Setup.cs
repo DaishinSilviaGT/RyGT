@@ -347,7 +347,7 @@ namespace RyGT
             var image = Compatible173(bytes, patch, log, indexPath);
             if (Self.HeaderProblem(image) != null || !Embedded(image, patch))
                 throw new InvalidDataException("The prepared GT7 1.73 image does not match the selected profile.");
-            if (!File.Exists(indexPath) && GameLayout.Sha256(image) == Prepared)
+            if (GameLayout.Sha256(image) == Prepared && NeedsReference(indexPath, log))
                 SaveReference(image, indexPath, log);
             return WithStandardNames(image);
         }
@@ -635,7 +635,12 @@ namespace RyGT
             var doc = new XmlDocument { XmlResolver = null };
             var settings = new XmlReaderSettings { DtdProcessing = DtdProcessing.Prohibit,
                 XmlResolver = null, MaxCharactersInDocument = 1024 * 1024 };
-            using (var reader = XmlReader.Create(path, settings)) doc.Load(reader);
+            try { using (var reader = XmlReader.Create(path, settings)) doc.Load(reader); }
+            catch (XmlException e)
+            {
+                throw new InvalidDataException("Invalid GT7 XML in " + path + " at line " + e.LineNumber +
+                    ". Restore the combined CUSA24769.xml from this launcher package.", e);
+            }
             var ids = doc.SelectNodes("/Patch/TitleID/ID");
             if (ids.Count != 1 || ids[0].InnerText.Trim() != GameLayout.TitleId)
                 throw new InvalidDataException(path + " must target " + GameLayout.TitleId + " only.");
@@ -647,7 +652,24 @@ namespace RyGT
             string path = Path.Combine(folder, GameLayout.TitleId + ".xml");
             if (!File.Exists(path) || new FileInfo(path).Length > 1024 * 1024)
                 throw new InvalidDataException("Restore the bundled GT7 patch file " + path + ".");
-            return Parse(ReadXml(path), Group173, true);
+            var document = ReadXml(path);
+            if (document.SelectSingleNode("/Patch/Metadata[@Name='" + Group173 + "']") == null)
+                throw new InvalidDataException("This CUSA24769.xml lacks the 1.73 group. Restore the combined " +
+                    "patches/CUSA24769.xml from the same package as this launcher and run Set up again.");
+            return Parse(document, Group173, true);
+        }
+
+        // FEAT-GT7-312: #380 recorded the hash of its entire 1.71-only file.
+        // A new group for another version must not invalidate a working 1.71 setup.
+        internal const string Stock171 = "56DCC53005DB8B9ED7C389251FAB95E13E1C771E3E9A0573E7A5218A85BDD836";
+        internal static bool Current171(string stamp, string path)
+        {
+            if (!File.Exists(path)) return stamp == "none";
+            if (stamp == Gt7Update173.FileHash(path)) return true;
+            bool stock = stamp == "35D20E521BC5447298ED12D073AA2BFD8E7E30F8DCBD9D838D2AF62BECFE0C92";
+            if (!stock && !stamp.StartsWith("GT7-01.71|", StringComparison.Ordinal)) return false;
+            string identity = Load(path).Identity();
+            return stock ? identity == Stock171 : stamp == "GT7-01.71|" + identity;
         }
 
         internal string Identity()

@@ -80,6 +80,12 @@ target_compile_features(shadps4_recent_fills_test PRIVATE cxx_std_23)
 target_link_libraries(shadps4_recent_fills_test PRIVATE GTest::gtest_main)
 gtest_discover_tests(shadps4_recent_fills_test)
 
+add_executable(shadgt_picture_ids_test test_picture_ids.cpp)
+target_include_directories(shadgt_picture_ids_test PRIVATE ${CMAKE_SOURCE_DIR} ${CMAKE_SOURCE_DIR}/src)
+target_compile_features(shadgt_picture_ids_test PRIVATE cxx_std_23)
+target_link_libraries(shadgt_picture_ids_test PRIVATE GTest::gtest_main)
+gtest_discover_tests(shadgt_picture_ids_test)
+
 add_executable(shadps4_packed_float_test test_packed_float.cpp)
 target_include_directories(shadps4_packed_float_test PRIVATE ${CMAKE_SOURCE_DIR}/src)
 target_compile_features(shadps4_packed_float_test PRIVATE cxx_std_23)
@@ -529,6 +535,13 @@ target_compile_features(shadps4_stale_pipeline_builds_test PRIVATE cxx_std_23)
 target_link_libraries(shadps4_stale_pipeline_builds_test PRIVATE GTest::gtest_main)
 gtest_discover_tests(shadps4_stale_pipeline_builds_test)
 
+# FIX-SGT-481: when a wait for GPU work counts as lost work.
+add_executable(shadgt_present_watchdog_test test_present_watchdog.cpp)
+target_include_directories(shadgt_present_watchdog_test PRIVATE ${CMAKE_SOURCE_DIR}/src)
+target_compile_features(shadgt_present_watchdog_test PRIVATE cxx_std_23)
+target_link_libraries(shadgt_present_watchdog_test PRIVATE GTest::gtest_main)
+gtest_discover_tests(shadgt_present_watchdog_test)
+
 add_executable(shadps4_skipped_picture_read_test test_skipped_picture_read.cpp)
 target_include_directories(shadps4_skipped_picture_read_test PRIVATE ${CMAKE_SOURCE_DIR}/src)
 target_compile_features(shadps4_skipped_picture_read_test PRIVATE cxx_std_23)
@@ -834,6 +847,7 @@ set(GCN_TEST_SOURCES
     ${CMAKE_SOURCE_DIR}/src/shader_recompiler/ir/passes/shader_info_collection_pass.cpp
     ${CMAKE_SOURCE_DIR}/src/shader_recompiler/ir/passes/resource_discover_pass.cpp
     ${CMAKE_SOURCE_DIR}/src/shader_recompiler/ir/passes/flatten_extended_userdata_pass.cpp
+    ${CMAKE_SOURCE_DIR}/src/shader_recompiler/ir/passes/srt_walk.cpp
     ${CMAKE_SOURCE_DIR}/src/shader_recompiler/ir/passes/lower_buffer_format_to_raw.cpp
     ${CMAKE_SOURCE_DIR}/src/shader_recompiler/ir/passes/resource_patching_pass.cpp
     ${CMAKE_SOURCE_DIR}/src/shader_recompiler/ir/passes/ssa_rewrite_pass.cpp
@@ -883,7 +897,9 @@ set(GCN_TEST_SOURCES
     test_resource_patching.cpp
     test_color_export.cpp
     test_tess_lds_shader.cpp
+    test_bindless_reads.cpp
     test_srt_walker_registry.cpp
+    test_seen_plan.cpp
     test_descriptor_guards.cpp
     test_number_conversion.cpp
 )
@@ -891,6 +907,10 @@ set(GCN_TEST_SOURCES
 add_executable(shadps4_settings_test ${SETTINGS_TEST_SOURCES})
 add_executable(shadps4_ngs2_test ${NGS2_TEST_SOURCES})
 add_executable(shadps4_gcn_test ${GCN_TEST_SOURCES})
+# PERF-SGT-477, 479: the forms behind switches that are read once.
+add_test(NAME bindless_reads_switched COMMAND shadps4_gcn_test --gtest_filter=BindlessReads.*)
+set_tests_properties(bindless_reads_switched PROPERTIES ENVIRONMENT
+    "SHADGT_BINDLESS=1;SHADGT_JOINED_MAD=1")
 
 foreach(t ${TEST_TARGETS})
     target_include_directories(${t} PRIVATE

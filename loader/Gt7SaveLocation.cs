@@ -82,10 +82,19 @@ namespace RyGT
                 VerifyLink(link, target);
             }
 
-            internal static string Relocate(string root, string parent)
+            // FEAT-GT7-312: a prompt applies only to the folder the player saw.
+            static string CheckedSlot(string root, string expectedSlot)
+            {
+                string active = Slot(root);
+                if (expectedSlot != null && !String.Equals(active, expectedSlot, StringComparison.OrdinalIgnoreCase))
+                    throw new InvalidDataException("The active GT7 save folder changed. Check the folder and try again.");
+                return active;
+            }
+
+            internal static string Relocate(string root, string parent, string expectedSlot = null)
             {
                 Stopped();
-                string path = DefaultSlot(root), current = Slot(root), record = path + ".location";
+                string path = DefaultSlot(root), current = CheckedSlot(root, expectedSlot), record = path + ".location";
                 bool reset = parent == null;
                 if (reset == (current == path))
                     throw new InvalidDataException("Return to default storage before choosing another drive.");

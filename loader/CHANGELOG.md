@@ -11,7 +11,11 @@ release here and `Version.cs` disagree.
 
 * FEAT-GT7-312: GT7 1.73 checks the selected executable, offline profile and converted game on Play.
   Both versions use only patches/CUSA24769.xml. Play refreshes a changed MOZA placeholder.
-  GT7 saves can archive progress, migrate older 1.73 names, convert 1.71 with a fresh
+  Updating from 5024430d preserves an unchanged stock 1.71 setup. Save conversion,
+  restore and relocation stop if the selected storage changes during confirmation.
+* FEAT-GT7-313: Set up can rebuild a damaged local 1.73 reference index from the verified
+  original. Compatible edited executables still require the same profile and input checks.
+* FEAT-GT7-312: GT7 saves can archive progress, migrate older 1.73 names, convert 1.71 with a fresh
   1.73 reference, inspect media indicators, select local storage and restore verified backups.
 * Defer online ping until the GT7 window is ready and ignore late callbacks on shutdown.
   A launcher startup failure now reports the diagnostic file location.

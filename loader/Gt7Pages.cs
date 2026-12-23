@@ -844,6 +844,7 @@ namespace RyGT
                     throw new InvalidDataException("Run Set up for GT7 1.73 first.");
                 if (IsGameRunning()) throw new InvalidDataException("Close GT7 before importing.");
                 Guard(root, true);
+                if (Slot(root) != target) throw new InvalidDataException("The active save folder changed. Select it again.");
                 SafeCreate(target);
                 CheckEmpty(target);
             }
@@ -962,6 +963,8 @@ namespace RyGT
                         if (!Gt7SaveLayout.Read(progress).SequenceEqual(result))
                             throw new IOException("Converted save verification failed.");
                     }
+                    if (Inspect(stage) != SaveKind.Current173)
+                        throw new InvalidDataException("Could not verify the imported 1.73 save.");
                     CheckDestination(root, target);
                     Directory.Move(target, empty);
                     try
@@ -1246,7 +1249,8 @@ namespace RyGT
             UsePortableShaderCache();
             // Which Offline mode patch file GT7.exe was built with, so that Play notices a file added,
             // changed or removed later (adding it alone changes nothing until GT7.exe is rebuilt).
-            File.WriteAllText(OfflineStampPath, stamp173 ?? OfflinePatchState());
+            // Record the group used for conversion, even if the XML changes during Set up.
+            File.WriteAllText(OfflineStampPath, stamp173 ?? (offline == null ? "none" : "GT7-01.71|" + offline.Identity()));
 
             Log("Set up finished.");
         }
@@ -1262,13 +1266,6 @@ namespace RyGT
         string OfflinePatchPath { get { return Path.Combine(root, "patches", GameLayout.TitleId + ".xml"); } }
 
         string OfflineStampPath { get { return Path.Combine(GameInfo.GT7.OwnFolder(root, "convert"), "offline-patch.txt"); } }
-
-
-        // The SHA-256 of patches\CUSA24769.xml, or "none" without one.
-        string OfflinePatchState()
-        {
-            return File.Exists(OfflinePatchPath) ? GameLayout.Sha256(File.ReadAllBytes(OfflinePatchPath)) : "none";
-        }
 
 
         // Set up must run again when the Offline mode patch file differs from the one GT7.exe was built
@@ -1291,10 +1288,10 @@ namespace RyGT
                 }
                 return stale;
             }
-            string state = OfflinePatchState();
-            if (File.Exists(OfflineStampPath)) return File.ReadAllText(OfflineStampPath).Trim() != state;
+            if (File.Exists(OfflineStampPath))
+                return !OfflinePatch.Current171(File.ReadAllText(OfflineStampPath).Trim(), OfflinePatchPath);
             bool applied = Directory.Exists(Path.Combine(GameInfo.GT7.OwnFolder(root, "data"), "gt7offline"));
-            return (state != "none") != applied;
+            return File.Exists(OfflinePatchPath) != applied;
         }
 
 
@@ -1593,7 +1590,7 @@ namespace RyGT
                 catch (InvalidDataException e) { saveProblem = e.Message; Log("ERROR: " + e.Message); }
                 catch (DumpFileException e) { Log("ERROR: " + e.Message); playDumpProblem = e; }
                 catch (Exception e) { Log("ERROR: " + e.Message); }
-                BeginInvoke(new Action(delegate
+                PostIfAlive(this, new Action(delegate
                 {
                     busy = false;
                     RefreshState();

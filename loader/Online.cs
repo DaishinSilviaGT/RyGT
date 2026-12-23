@@ -712,7 +712,7 @@ namespace RyGT
             var thread = new Thread(delegate ()
             {
                 string found = OnlinePlay.PublicAddress();
-                PostOnline(this, new Action(delegate
+                PostIfAlive(this, new Action(delegate
                 {
                     if (found == null) { SetStatus("Could not find this PC's internet address."); return; }
                     int index = addresses.FindIndex(a => a.Key == found);
@@ -730,24 +730,9 @@ namespace RyGT
             thread.Start();
         }
 
-        // #357: a worker can complete before Show or while the user closes the window.
-        internal static bool PostOnline(Control owner, Action update)
-        {
-            if (!owner.IsHandleCreated || owner.IsDisposed || owner.Disposing) return false;
-            try
-            {
-                owner.BeginInvoke(new Action(delegate
-                {
-                    if (!owner.IsDisposed && !owner.Disposing && owner.IsHandleCreated) update();
-                }));
-                return true;
-            }
-            catch (InvalidOperationException) { return false; } // Handle disappeared during dispatch.
-        }
-
         void RefreshOnline()
         {
-            if (InvokeRequired) { PostOnline(this, new Action(RefreshOnline)); return; }
+            if (InvokeRequired) { PostIfAlive(this, new Action(RefreshOnline)); return; }
             var ini = OnlinePlay.ReadIni(root);
             bool hosting = Hosting;
             hostState.Text = hosting ? "Hosting: RyGTServer and shadNet are running." : "Not hosting.";
@@ -776,7 +761,7 @@ namespace RyGT
                     var thread = new Thread(delegate ()
                     {
                         int ms = OnlinePlay.Ping(server.Substring(0, colon), port);
-                        PostOnline(this, new Action(delegate
+                        PostIfAlive(this, new Action(delegate
                         {
                             if (label == onlineState && !label.IsDisposed && label.Text == text) label.Text = text + (ms < 0 ? " Ping: no answer." : " Ping: " + ms + " ms.");
                         }));
@@ -866,7 +851,7 @@ namespace RyGT
                     UseServer(id, "127.0.0.1:" + OnlinePlay.ServerPort, vpn ? address : null);
                 }
                 catch (Exception e) { problem = e.Message; }
-                PostOnline(this, new Action(delegate
+                PostIfAlive(this, new Action(delegate
                 {
                     startHosting.Enabled = true;
                     RefreshOnline();
@@ -942,7 +927,7 @@ namespace RyGT
                 var pinging = new Thread(delegate ()
                 {
                     int ms = OnlinePlay.Ping(host, port);
-                    PostOnline(ping, new Action(delegate { ping.Text = ms < 0 ? "no answer" : ms + " ms"; }));
+                    PostIfAlive(ping, new Action(delegate { ping.Text = ms < 0 ? "no answer" : ms + " ms"; }));
                 });
                 pinging.IsBackground = true;
                 pinging.Start();
@@ -970,7 +955,7 @@ namespace RyGT
             {
                 var found = OnlinePlay.FindServers(address);
                 if (then == null) found.AddRange(OnlinePlay.PublicServers());
-                PostOnline(this, new Action(delegate
+                PostIfAlive(this, new Action(delegate
                 {
                     serverList.Controls.Clear();
                     foreach (var server in found) serverList.Controls.Add(ServerRow(server.Key, server.Value));
@@ -1022,7 +1007,7 @@ namespace RyGT
                              "forwarded or on the same VPN as you?";
                 }
                 catch (Exception e) { result = "Could not join: " + e.Message; }
-                PostOnline(this, new Action(delegate
+                PostIfAlive(this, new Action(delegate
                 {
                     joinState.Text = result;
                     RefreshOnline();
@@ -1236,7 +1221,7 @@ namespace RyGT
             {
                 int colon = server.LastIndexOf(':'), port;
                 bool open = colon > 0 && int.TryParse(server.Substring(colon + 1), out port) && OnlinePlay.PortOpen(server.Substring(0, colon), port);
-                PostOnline(this, new Action(delegate
+                PostIfAlive(this, new Action(delegate
                 {
                     preparingServer = false;
                     if (open || MessageBox.Show(this, "The server at " + server + " is not answering, so GT7 will take a long time to load. Play anyway?",
