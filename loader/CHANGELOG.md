@@ -9,6 +9,10 @@ release here and `Version.cs` disagree.
 
 ## Unreleased
 
+* FEAT-GT7-312: Settings > Game > GT7 saves shows the detected save and its folder.
+  When both versions are present, choose which garage to use or cancel. Show details
+  lists file dates, sizes and media indicators. The conversion dialog explains how to
+  create a fresh 1.73 save.
 * FEAT-GT7-312: GT7 1.73 checks the selected executable, offline profile and converted game on Play.
   Both versions use only patches/CUSA24769.xml. Play refreshes a changed MOZA placeholder.
   Updating from 5024430d preserves an unchanged stock 1.71 setup. Save conversion,

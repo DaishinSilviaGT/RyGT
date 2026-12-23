@@ -994,7 +994,7 @@ namespace RyGT
         }
 
         Button importGt7Save;
-        async void ImportGt7Save()
+        async System.Threading.Tasks.Task ImportGt7Save()
         {
             if (busy || IsGameRunning()) return;
             try

@@ -73,7 +73,7 @@ Close GT7. Open **Settings > Game > GT7 saves**. The runtime uses
 `user/savedata/CUSA24769`. Progress and milestones are under `_sd/gt7offline`.
 There is one active progress file, `gt7save.bin`, and one `milestones.bin`.
 
-- **Check save and media** shows the layout, active folder, archive location, names
+- **Show details** shows the layout, active folder, archive location, names
   suggesting liveries, photos or replays, and nonempty record headers. These counts
   are hints. A record can exist with no saved items and opaque data can hold more.
   The full title directory travels together, including unknown files and `download0`.
@@ -81,7 +81,8 @@ There is one active progress file, `gt7save.bin`, and one `milestones.bin`.
 - **Back up now** makes a verified snapshot under the active folder's parent in
   `RyGT-Backups/CUSA24769/<UTC timestamp>-<layout>-<id>`. Keep the full dated
   folder with its `snapshot.sha256`. Copy it to another drive for disk failure protection.
-- **Convert or migrate to 1.73** is also offered during verified 1.73 setup or Play.
+- The launcher shows **Convert to 1.73**, **Migrate 1.73 save** or **Choose save**
+  according to the files it finds. Verified 1.73 setup and Play also handle older saves.
   For a recognized 38-record 1.71 save, choose whether to convert. Declining stops
   that operation. Supply your own fresh 42-record 1.73 save from a separate setup.
   Conversion maps records by name, keeps the 38 existing payloads and takes the four
@@ -90,15 +91,15 @@ There is one active progress file, `gt7save.bin`, and one `milestones.bin`.
   Its `milest_173.bin` becomes `milestones.bin`. If both versions are present, choose
   the active progress explicitly or cancel. Both originals stay in the backup.
   Garages are never merged. Headless setup stops when a choice is needed.
-- **Import from another RyGT folder** reads another installation into an empty,
+- **Import save** reads another installation into an empty,
   configured 1.73 destination. The source stays unchanged.
 - **Roll back save** restores a verified dated snapshot and archives current data first.
   Choose the matching game and run **Set up** before Play. Restoring 1.71 returns
   to the saved point in time. Later progress stays in the return snapshot.
   Unknown layouts can be archived but cannot be converted or activated automatically.
-- **Choose live save location** creates a new `CUSA24769` under a folder outside RyGT
+- **Choose folder** creates a new `CUSA24769` under a folder outside RyGT
   on a fixed local NTFS volume. RyGT verifies the copy and a Windows junction at the
-  normal location. **Use default save location** copies the live files back.
+  normal location. **Use default folder** copies the live files back.
   Earlier backups stay with their original storage. A linked current folder requires
   the same drive and a matching location record. Avoid externally managed links.
   Do not place saves in application, update, cache or temporary directories.

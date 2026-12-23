@@ -2746,6 +2746,8 @@ namespace RyGT
         void BuildPages()
         {
             refreshSceneChoice = null;
+            refreshSaves = null;
+            importGt7Save = null;
             pagesStale = false;
             if (log != null) logCarry = log.Text;
             pagesHost.SuspendLayout();
@@ -2801,6 +2803,7 @@ namespace RyGT
             PlaceSidebarItems();
 
             BuildGamePage();
+            if (ready && target == GameKind.GT7) BuildSavePage();
             Action afterRowify = null;
             if (ready)
             {
@@ -2858,8 +2861,8 @@ namespace RyGT
             if (target == GameKind.GT7)
             {
                 // Allow rollback even before setup or after switching versions.
-                importGt7Save = new Button { Text = "GT7 saves", AutoSize = true, Visible = false, Margin = new Padding(10, 0, 0, 0) };
-                importGt7Save.Click += delegate { SaveMenu(importGt7Save); };
+                importGt7Save = new Button { Name = "Gt7Saves", Text = "GT7 saves", AutoSize = true, Visible = false, Margin = new Padding(10, 0, 0, 0) };
+                importGt7Save.Click += delegate { ShowSettings(SavePage); };
                 actions.Controls.Add(importGt7Save);
             }
             gamePage.Controls.Add(actions);
@@ -3139,7 +3142,8 @@ namespace RyGT
             if (!pages.ContainsKey(page) || hiddenPages.Contains(page)) page = "Game";
             lastPage = page;
             foreach (var pair in pages) pair.Value.Visible = pair.Key == page;
-            foreach (var pair in pageItems) pair.Value.Active = pair.Key == page;
+            foreach (var pair in pageItems) pair.Value.Active = pair.Key == (page == SavePage ? "Game" : page);
+            if (page == SavePage && refreshSaves != null) refreshSaves();
             // FIX-RT-048: upscaling and the renderer are chosen on the Graphics page; the Display
             // page's preview says what Play accepts with them as they are now.
             if (page == "Display" && refreshSceneChoice != null) refreshSceneChoice();
