@@ -17,7 +17,7 @@ struct TitleDefaults {
     // SHADGT_BINDLESS: shaders read buffers through a table and pictures through one heap, not through descriptor sets
     // (FEAT-SGT-082). On in both games (PERF-GTS-533, PERF-GT7-318). This row and the next stay until the PGO profile is
     // recorded again: what reads them is inlined into the functions that run for every draw, and those were compiled
-    // without their profile when it was taken out (0.4 ms a frame in GT7).
+    // without their profile when it was taken out.
     bool bindless;
     // SHADGT_SEEN_SELECT: a draw that comes again every frame is recognised and its pipeline is not looked up anew
     // (FEAT-SGT-080). On in both games where bindless is (PERF-GTS-534: GT Sport 17.8 ms a frame to 17.1 in motion;
