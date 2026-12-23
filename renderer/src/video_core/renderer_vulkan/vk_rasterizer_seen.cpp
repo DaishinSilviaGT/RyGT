@@ -1,4 +1,4 @@
-// FEAT-SGT-080: the seen-draw selection (SHADGT_SEEN_SELECT=1 or 0; unset: on in GT Sport where bindless is on, off in GT7).
+// FEAT-SGT-080: the seen-draw selection (SHADGT_SEEN_SELECT=1 or 0; unset: on where bindless is on).
 //
 // A draw GT7 issued last frame with the same identity tag (FEAT-SGT-079, SHADGT_DRAW_TAG_SEND), the
 // same pipeline registers and the same resource descriptors but for their addresses takes the
@@ -871,7 +871,7 @@ bool Rasterizer::SeenSelectOn() {
             return value[0] == '1' || value[0] == '2';
         }
 #ifdef RYTY_GPU
-        // PERF-GTS-534: a game's default, measured with bindless only.
+        // PERF-GTS-534, PERF-GT7-318: a game's default, measured with bindless only.
         return VideoCore::CurrentTitleDefaults().recognise_draws && Common::BindlessOn();
 #else
         return false;
@@ -1132,7 +1132,7 @@ Rasterizer::SelectedPipelinePtr Rasterizer::SelectSeenAhead(u64 tag, AmdGpu::See
         const char* v = std::getenv("SHADGT_SEEN_STAND_IN");
         return !(v && v[0] == '0');
     });
-    // PERF-GTS-534: where the game has no markers at all (GT Sport; GT7 unless they were asked for), such a count
+    // PERF-GTS-534: where the game has no markers at all (GT Sport; an update of GT7 whose draw calls are others), such a count
     // never comes back, and a draw is known by what it draws. SHADGT_SEEN_CONTENT=1: every draw without a marker,
     // 0: none.
     static constinit Common::ReadOnce<bool> by_content_once;

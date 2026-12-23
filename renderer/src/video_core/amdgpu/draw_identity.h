@@ -5,11 +5,13 @@
 
 #include <array>
 #include <cstdint>
+#include <cstdlib>
 #ifdef _WIN32
 #include <intrin.h>
 #endif
+#include "video_core/title_defaults.h"
 
-/// FEAT-SGT-079 (free80, SHADGT_DRAW_TAG_SEND=4; off by default): the engine's identity of a draw. RyGT's stubs at
+/// FEAT-SGT-079 (free80, SHADGT_DRAW_TAG_SEND=4, the default in GT7): the engine's identity of a draw. RyGT's stubs at
 /// three of GT7's draw call sites (ryty_game_patch.cpp, Gt7DrawIdentity) store what identifies the draw there into
 /// four per-thread slots and the site's number into a fifth, then go on to the game's own call. The game's draw goes
 /// on, on the same thread, to RyGT's sceGnm draw writer, which takes the slots (Take: the site slot is cleared, so a
@@ -18,8 +20,17 @@
 namespace DrawIdentity {
 
 /// TEB offsets of the slots: [0] the site (0: none), [1..5] its values (free100: a fifth). All 0 until the stubs are
-/// installed.
+/// installed, and for good where none of the calls is the expected one.
 inline std::array<std::uint32_t, 6> g_slot{};
+
+/// How the draw writer tags draws (gnmdriver.cpp): what AskedForm says, set before the game's first draw.
+inline int g_form = 0;
+
+/// SHADGT_DRAW_TAG_SEND; unset: 4 where the game has such places (PERF-GT7-318), else 0.
+inline int AskedForm() {
+    if (const char* v = std::getenv("SHADGT_DRAW_TAG_SEND"); v && *v) return std::atoi(v);
+    return VideoCore::CurrentTitleDefaults().draw_markers ? 4 : 0;
+}
 
 struct Taken {
     std::uint64_t site;
