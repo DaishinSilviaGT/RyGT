@@ -38,13 +38,17 @@ static_assert(GameTitleOf(L"shadps4.exe", "CUSA03220", "Gran Turismo Sport") ==
 static_assert(GameTitleOf(L"", "", "") == GameTitle::GtSport);
 
 // TITLE-001: each game keeps the defaults its own renderer had before the two were merged.
-static_assert(VideoCore::TitleDefaultsOf(GameTitle::GtSport).prepared_draws);
+static_assert(VideoCore::TitleDefaultsOf(GameTitle::GtSport).bindless); // PERF-GTS-533
+static_assert(VideoCore::TitleDefaultsOf(GameTitle::GtSport).recognise_draws); // PERF-GTS-534
+static_assert(VideoCore::TitleDefaultsOf(GameTitle::GtSport).prepared_draws); // where bindless is off
 static_assert(!VideoCore::TitleDefaultsOf(GameTitle::GtSport).prepared_draws_refused_with_lds);
 static_assert(VideoCore::TitleDefaultsOf(GameTitle::GtSport).native_chunk_mb == 64);
 static_assert(VideoCore::TitleDefaultsOf(GameTitle::GtSport).driver_cache_max_mb == 4096);
 static_assert(!VideoCore::TitleDefaultsOf(GameTitle::GtSport).driver_cache_follows_pipeline_cache);
 static_assert(!VideoCore::TitleDefaultsOf(GameTitle::GtSport).kept_textures_from_vram_setting);
 static_assert(VideoCore::TitleDefaultsOf(GameTitle::GtSport).so_blend_on_nvidia);
+static_assert(!VideoCore::TitleDefaultsOf(GameTitle::Gt7).bindless);
+static_assert(!VideoCore::TitleDefaultsOf(GameTitle::Gt7).recognise_draws);
 static_assert(!VideoCore::TitleDefaultsOf(GameTitle::Gt7).prepared_draws);
 static_assert(VideoCore::TitleDefaultsOf(GameTitle::Gt7).prepared_draws_refused_with_lds);
 static_assert(VideoCore::TitleDefaultsOf(GameTitle::Gt7).native_chunk_mb == 1);

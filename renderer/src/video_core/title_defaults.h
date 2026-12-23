@@ -14,8 +14,15 @@ namespace VideoCore {
 // read where the default is used still overrides it. A row leaves this table when one value is
 // proven on both games.
 struct TitleDefaults {
+    // SHADGT_BINDLESS: shaders read buffers through a table and pictures through one heap, not
+    // through descriptor sets (FEAT-SGT-082). GT Sport: on (PERF-GTS-533). GT7: off.
+    bool bindless;
+    // SHADGT_SEEN_SELECT: a draw that comes again every frame is recognised and its pipeline is not looked up anew
+    // (FEAT-SGT-080). GT Sport: on where bindless is (PERF-GTS-534: 17.8 ms a frame to 17.1 in motion, 21.3 to 19.1 in
+    // the heaviest stretch of a replay). GT7: off.
+    bool recognise_draws;
     // SHADGT_NATIVE_PREPARE: game job threads prepare the draws for the recorder. GT Sport:
-    // on with the native renderer (PERF-316). GT7: off (FIX-229).
+    // on with the native renderer (PERF-316) where bindless is off. GT7: off (FIX-229).
     bool prepared_draws;
     // FIX-229 (GT7): prepared draws are refused while the hull-shader LDS emulation is on
     // (FIX-227, on by default) unless SHADGT_NATIVE_PREPARE_FORCE=1: with eight prepare workers
@@ -48,6 +55,8 @@ constexpr TitleDefaults TitleDefaultsOf(Common::GameTitle title) {
     switch (title) {
     case Common::GameTitle::Gt7:
         return {
+            .bindless = false,
+            .recognise_draws = false,
             .prepared_draws = false,
             .prepared_draws_refused_with_lds = true,
             .native_chunk_mb = 1,
@@ -60,6 +69,8 @@ constexpr TitleDefaults TitleDefaultsOf(Common::GameTitle title) {
     case Common::GameTitle::GtSport:
     default:
         return {
+            .bindless = true,
+            .recognise_draws = true,
             .prepared_draws = true,
             .prepared_draws_refused_with_lds = false,
             .native_chunk_mb = 64,

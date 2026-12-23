@@ -112,6 +112,28 @@ inline std::uint64_t TagOf(const Taken& t, std::uint64_t packet, Run& s, bool wi
     return (t.site & 0xf) << 44 | std::uint64_t(run ? 1 : 0) << 43 | (hash ? hash : 1);
 }
 
+/// PERF-GTS-534: the identity of a draw in a game whose draw calls carry no marker (GT Sport): what is drawn, a number,
+/// and the how manieth draw of that it is in its frame. It stays from frame to frame while the draws of that very
+/// thing come in the same order, whatever others come or go between them. A wrong one only misses: a draw seen before
+/// is still checked by its state, its programs and what they read. For one thread.
+class Ordinals {
+public:
+    static constexpr std::uint32_t kPlaceBits = 12; ///< 16 KB; two things at one place share its count
+    std::uint64_t TagOf(std::uint64_t what, std::uint32_t frame) noexcept {
+        Place& at = places[what >> (64 - kPlaceBits)];
+        const auto now = static_cast<std::uint16_t>(frame);
+        if (at.frame != now) at = {now, 0};
+        const std::uint64_t nth = at.count++;
+        return 0xEull << 44 | (Mix(what ^ nth * 0xD6E8FEB86659FD93ull) & ((1ull << 44) - 1)) | 1;
+    }
+
+private:
+    struct Place {
+        std::uint16_t frame = 0xffff, count = 0;
+    };
+    std::array<Place, 1u << kPlaceBits> places{};
+};
+
 /// The draw replay's tag table (ReplayState::tags; GC thread only). free81: set-associative, so that one identity can
 /// hold several answers (draws of one shape record with other register state: passes, or state that alternates from
 /// frame to frame) and tags that share a slot do not evict each other: kTagBuckets buckets of kTagWays entries, each
