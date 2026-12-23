@@ -14,6 +14,7 @@
 #include <immintrin.h>
 #endif
 
+#include "common/read_once.h"
 #include "common/types.h"
 #include "video_core/amdgpu/regs.h"
 
@@ -200,20 +201,22 @@ inline void ApplyVersioned(std::span<const u32> delta, Regs& regs, RegVersions& 
 /// SHADGT_SEEN_AB: by phase).
 inline std::atomic<bool> g_state_versions{true};
 inline bool StateVersionsOn() {
-    static const bool env = [] {
+    static constinit Common::ReadOnce<bool> env_once;
+    const bool env = env_once([] {
         const char* v = std::getenv("SHADGT_STATE_VERSIONS");
         return !(v && v[0] == '0');
-    }();
+    });
     return env && g_state_versions.load(std::memory_order_relaxed);
 }
 /// FEAT-SGT-089: a draw that goes on with the pass of the draw before takes its targets as they are
 /// (SHADGT_KEEP_PASS=0: looks at them again, as before; SHADGT_SETUP_AB: by phase).
 inline std::atomic<bool> g_keep_pass{true};
 inline bool KeepPassOn() {
-    static const bool env = [] {
+    static constinit Common::ReadOnce<bool> env_once;
+    const bool env = env_once([] {
         const char* v = std::getenv("SHADGT_KEEP_PASS");
         return !(v && v[0] == '0');
-    }();
+    });
     return env && g_keep_pass.load(std::memory_order_relaxed);
 }
 

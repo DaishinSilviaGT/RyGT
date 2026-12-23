@@ -16,6 +16,7 @@
 // this file has no answer for goes through BindBuffers, one buffer at a time.
 #include <chrono>
 #include <cstdlib>
+#include "common/read_once.h"
 #include "video_core/renderer_vulkan/vk_rasterizer_native_internal.h"
 #include "common/bindless_switch.h"
 #include "common/buffer_parts.h"
@@ -333,7 +334,8 @@ bool NativeRenderer::BindPlannedBuffers(const Shader::Info& stage, const AmdGpu:
                                         Shader::Backend::Bindings& binding, DrawBindings& b) {
 #if defined(NDEBUG)
     // What only the full bind reports on or takes from its environment.
-    static const bool allowed = [] {
+    static constinit Common::ReadOnce<bool> allowed_once;
+    const bool allowed = allowed_once([] {
         if (Common::DiagnosticsBuilt || BindSplitDiagOn() || GridVramMode() != 0) return false;
         for (const char* name : {"SHADGT_BUFFER_BIND_MEMO", "SHADGT_NATIVE_MIRROR_STORAGE",
                                  "SHADGT_DIAG_INPLACE_BYTES", "SHADGT_NATIVE_READABLE_CUT"}) {
@@ -341,7 +343,7 @@ bool NativeRenderer::BindPlannedBuffers(const Shader::Info& stage, const AmdGpu:
         }
         if (Shader::DirectLearning::Enabled()) return false; // it watches the full binds
         return Common::BindlessOn();
-    }();
+    });
 #else
     static constexpr bool allowed = false; // debug builds watch every bind
 #endif

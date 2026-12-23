@@ -210,6 +210,12 @@ public:
         return finished_jobs.load(std::memory_order_acquire);
     }
 
+    /// PERF-SGT-488: how many jobs the recorder still has to do (for the thread that queues them).
+    u64 JobsLeft() const noexcept {
+        const u64 queued = PushedJobs(), done = FinishedJobs();
+        return done < queued ? queued - done : 0;
+    }
+
     bool OnRecorderThread() const {
         return std::this_thread::get_id() == recorder_id.load(std::memory_order_acquire);
     }

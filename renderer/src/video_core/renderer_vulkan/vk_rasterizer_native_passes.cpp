@@ -1,6 +1,7 @@
 // REFACTOR-SGT-308: NativeRenderer's command lists, rendering passes, barriers and GPU timing, moved from vk_rasterizer_native.cpp.
 #include <atomic>
 
+#include "common/read_once.h"
 #include "video_core/renderer_vulkan/vk_rasterizer_native_internal.h"
 
 namespace Vulkan {
@@ -372,10 +373,11 @@ std::optional<std::pair<vk::Buffer, u64>> NativeRenderer::GridScratch(const Shad
 }
 
 bool NativeRenderer::GpuTimeOn() {
-    static const bool on = [] {
+    static constinit Common::ReadOnce<bool> on_once;
+    const bool on = on_once([] {
         const char* env = Common::DiagEnv("SHADGT_DIAG_GPU_TIME");
         return env && env[0] == '1';
-    }();
+    });
     return on;
 }
 
@@ -532,8 +534,9 @@ void NativeRenderer::GpuTimeCollect() {
 }
 
 bool NativeRenderer::LdsBatchOn() {
-    static const bool on = [] { const char* p = std::getenv("SHADGT_NATIVE_LDS_BATCH");
-                                return !(p && p[0] == '0'); }();
+    static constinit Common::ReadOnce<bool> on_once;
+    const bool on = on_once([] { const char* p = std::getenv("SHADGT_NATIVE_LDS_BATCH");
+                                return !(p && p[0] == '0'); });
     return on;
 }
 
@@ -837,13 +840,14 @@ bool NativeRenderer::OcclusionPredicationOn() {
     // FIX-SGT-314: SHADGT_OCCLUSION_PREDICATION=0 draws every predicated draw, as before.
     // FIX-SGT-357: off by default on AMD GPUs, where it lost the GPU in GT7 races (RyGT #273,
     // RX 9060 XT); =1 turns it on there.
-    static const bool on = [] {
+    static constinit Common::ReadOnce<bool> on_once;
+    const bool on = on_once([] {
         const char* env = std::getenv("SHADGT_OCCLUSION_PREDICATION");
         if (env && *env) {
             return env[0] != '0';
         }
         return occlusion_predication_default.load(std::memory_order_relaxed);
-    }();
+    });
     return on;
 }
 

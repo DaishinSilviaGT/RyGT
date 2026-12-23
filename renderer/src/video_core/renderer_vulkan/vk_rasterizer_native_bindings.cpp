@@ -1,5 +1,6 @@
 // REFACTOR-SGT-308: NativeRenderer's buffer and texture bindings, long-lived sets and late binding, moved from vk_rasterizer_native.cpp.
 #include <chrono>
+#include "common/read_once.h"
 #include "video_core/renderer_vulkan/vk_rasterizer_native_internal.h"
 #include "common/bindless_switch.h"
 #include "shader_recompiler/bindless_rows.h"
@@ -893,10 +894,11 @@ size_t NativeRenderer::TextureMemoSlot(const std::array<u64, 4>& raw_sharp, u32 
 
 /// PERF-SGT-456: see BindTextures.
 static bool QuietTextureBinds() {
-    static const bool on = [] {
+    static constinit Common::ReadOnce<bool> on_once;
+    const bool on = on_once([] {
         const char* env = std::getenv("SHADGT_QUIET_TEXTURE_BIND");
         return !(env && env[0] == '0');
-    }();
+    });
     return on;
 }
 
@@ -1693,10 +1695,11 @@ void NativeRenderer::BindTextures(const Shader::Info& stage, const AmdGpu::Regs&
 // T#s; at 0, the strip of ground the matrix puts inside [0, 1] stayed a thin dark line across the
 // road. SHADGT_NATIVE_DEPTH_STAND_IN=0: null descriptors, as before.
 bool NativeRenderer::DepthStandInOn() {
-    static const bool on = [] {
+    static constinit Common::ReadOnce<bool> on_once;
+    const bool on = on_once([] {
         const char* env = std::getenv("SHADGT_NATIVE_DEPTH_STAND_IN");
         return !(env && env[0] == '0');
-    }();
+    });
     return on;
 }
 
@@ -1866,13 +1869,14 @@ bool NativeRenderer::AheadCommit(u64 position, u32 size, vk::DescriptorBufferInf
 }
 
 static bool LongLivedSetsOn() {
-    static const bool on = [] {
+    static constinit Common::ReadOnce<bool> on_once;
+    const bool on = on_once([] {
         const char* env = std::getenv("SHADGT_LONG_LIVED_SETS");
         // PERF-GTS-407: on unless set to something else
         const bool enabled = (!env || !*env || env[0] == '1') && !UiHires::Enabled();
         if (enabled) Native::DeadHandles::enabled.store(true, std::memory_order_release);
         return enabled;
-    }();
+    });
     return on;
 }
 
@@ -1881,10 +1885,11 @@ static bool LongLivedSetsOn() {
 // recorder did it for every such draw (PushBindings, 9.6% of its CPU time in a race at Tokyo
 // with 87% of the draws recorded by workers), and handed over the sets.
 static bool LateBindingsOn() {
-    static const bool on = [] {
+    static constinit Common::ReadOnce<bool> on_once;
+    const bool on = on_once([] {
         const char* env = std::getenv("SHADGT_PARALLEL_LATE_BINDINGS");
         return !(env && env[0] == '0') && ParallelRecordingRequested();
-    }();
+    });
     return on;
 }
 
@@ -3128,8 +3133,11 @@ void NativeRenderer::VerifyPictureSet(const PictureSet& set, const PictureSets& 
 bool NativeRenderer::BindPictureSet(const Shader::Info& stage, const AmdGpu::Regs& regs,
                                     Shader::Backend::Bindings& binding, DrawBindings& b) {
 #if defined(NDEBUG)
-    static const bool allowed = !Common::DiagnosticsBuilt && QuietTextureBinds() && ReuseOn() &&
+    static constinit Common::ReadOnce<bool> allowed_once;
+    const bool allowed = allowed_once([&] {
+        return !Common::DiagnosticsBuilt && QuietTextureBinds() && ReuseOn() &&
                                 !CheckerboardDiagOn();
+    });
 #else
     static constexpr bool allowed = false; // debug builds watch every bind
 #endif

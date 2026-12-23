@@ -8,6 +8,7 @@
 #include <immintrin.h>
 #include <boost/container/small_vector.hpp>
 
+#include "common/read_once.h"
 #include "common/assert.h"
 #include "common/debug.h"
 #include "common/diagnostics.h"
@@ -485,7 +486,8 @@ void Scheduler::PopPendingOperations() {
     // PERF-045: called before every draw; reading the timeline semaphore is a driver call, so
     // only when an operation waits for the GPU. Submits and Scheduler::IsFree refresh it too.
     // -DisablePerf 57 reads it every time.
-    static const bool skip_idle_refresh = Common::PerfFeatureEnabled(57);
+    static constinit Common::ReadOnce<bool> skip_idle_refresh_once;
+    const bool skip_idle_refresh = skip_idle_refresh_once([&] { return Common::PerfFeatureEnabled(57); });
     // PERF-SGT-469
     if (skip_idle_refresh && !has_pending_ops.load(std::memory_order_acquire)) {
         return;

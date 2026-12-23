@@ -1,3 +1,4 @@
+#include "common/read_once.h"
 #include "video_core/renderer_vulkan/vk_rasterizer_native_internal.h"
 
 namespace Vulkan {
@@ -1092,11 +1093,13 @@ static bool HybridFgHudSplitRequested() {
 
 bool NativeRenderer::HudSplitOn() {
     // FIX-SGT-472
-    static const bool allowed = [] {
+    static constinit Common::ReadOnce<bool> allowed_once;
+    const bool allowed = allowed_once([] {
         const char* env = std::getenv("SHADGT_HUD_SPLIT");
         return Common::IsGt7() && !(env && env[0] == '0');
-    }();
-    static const bool split = allowed && (RytyDisplayAspect() > 0.0f || Gt7TemporalRequested());
+    });
+    static constinit Common::ReadOnce<bool> split_once;
+    const bool split = split_once([&] { return allowed && (RytyDisplayAspect() > 0.0f || Gt7TemporalRequested()); });
     return split || (allowed && HybridFgHudSplitRequested());
 }
 

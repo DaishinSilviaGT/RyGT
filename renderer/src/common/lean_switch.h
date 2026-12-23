@@ -3,6 +3,7 @@
 
 #pragma once
 
+#include "common/read_once.h"
 #include <atomic>
 #include <cstdint>
 #include <cstdlib>
@@ -19,10 +20,11 @@ inline std::atomic<LeanPhase> g_lean_phase{LeanPhase::AsSet};
 inline std::atomic<bool> g_lean{true}; ///< set by NativeRenderer::SetLean only
 
 inline bool LeanOn() {
-    static const bool env = [] {
+    static constinit Common::ReadOnce<bool> env_once;
+    const bool env = env_once([] {
         const char* v = std::getenv("SHADGT_LEAN");
         return !(v && v[0] == '0');
-    }();
+    });
     return env && g_lean.load();
 }
 

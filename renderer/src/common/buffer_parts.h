@@ -3,6 +3,7 @@
 
 #pragma once
 
+#include "common/read_once.h"
 #include <atomic>
 #include <cstdint>
 #include <cstdlib>
@@ -25,7 +26,8 @@ inline std::atomic<bool> g_buffer_pairs{false};
 inline std::atomic<bool> g_buffer_pair_off{false};
 
 inline std::uint32_t BufferParts() {
-    static const std::uint32_t env = [] {
+    static constinit Common::ReadOnce<std::uint32_t> env_once;
+    const std::uint32_t env = env_once([] {
         const auto off = [](const char* name) {
             const char* v = std::getenv(name);
             return v && v[0] == '0';
@@ -33,7 +35,7 @@ inline std::uint32_t BufferParts() {
         if (off("SHADGT_BUFFER_PLAN")) return 0u;
         return BufferPlans | (off("SHADGT_BUFFER_AREAS") ? 0u : BufferViews) |
                (off("SHADGT_MIRROR_AREAS") ? 0u : BufferOwners);
-    }();
+    });
     if (env == 0 || g_buffer_pair_off.load(std::memory_order_relaxed)) return 0;
     return env & g_buffer_parts.load(std::memory_order_relaxed);
 }

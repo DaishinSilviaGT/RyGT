@@ -1,3 +1,4 @@
+#include "common/read_once.h"
 #include "ryty_gpu/native/ordered_timing.h"
 #include <cstdio>
 namespace Vulkan {
@@ -1813,18 +1814,20 @@ bool ImageRegistry::MemoryUnchanged(const ImageEntry& entry) {
 }
 
 static bool LayerSamplesEnabled() {
-    static const bool enabled = [] {
+    static constinit Common::ReadOnce<bool> enabled_once;
+    const bool enabled = enabled_once([] {
         const char* env = std::getenv("SHADGT_NATIVE_LAYER_SAMPLES");
         return !(env && env[0] == '0');
-    }();
+    });
     return enabled;
 }
 
 static bool LayerWholeHashEnabled() {
-    static const bool enabled = [] {
+    static constinit Common::ReadOnce<bool> enabled_once;
+    const bool enabled = enabled_once([] {
         const char* env = std::getenv("SHADGT_NATIVE_LAYER_HASH");
         return !(env && env[0] == '0');
-    }();
+    });
     return enabled;
 }
 
@@ -1868,10 +1871,11 @@ private:
 };
 
 bool LayerHashAsyncEnabled() {
-    static const bool enabled = [] {
+    static constinit Common::ReadOnce<bool> enabled_once;
+    const bool enabled = enabled_once([] {
         const char* env = std::getenv("SHADGT_NATIVE_LAYER_HASH_ASYNC");
         return !(env && env[0] == '0');
-    }();
+    });
     return enabled;
 }
 } // namespace
@@ -2311,10 +2315,11 @@ Rhi::Buffer* ImageRegistry::AcquireUploadGatherScratch(Rhi::CommandList& list, u
 // then lit up in a random colour with a glare over the whole picture, in most launches. Such
 // textures upload as zeros. SHADGT_NATIVE_SANITIZE_TINY=0: as memory holds them.
 static bool ImplausibleTinyFloatTexture(const ImageEntry& entry) {
-    static const bool enabled = [] {
+    static constinit Common::ReadOnce<bool> enabled_once;
+    const bool enabled = enabled_once([] {
         const char* env = std::getenv("SHADGT_NATIVE_SANITIZE_TINY");
         return !(env && env[0] == '0');
-    }();
+    });
     const auto& info = entry.info;
     if (!enabled || !entry.from_cpu || info.size.width > 4 || info.size.height > 4 ||
         info.resources.levels != 1 || info.resources.layers != 1 || info.props.is_depth ||

@@ -32,6 +32,7 @@
 
 namespace AmdGpu {
 struct Liverpool;
+struct SeenRegs;
 }
 
 namespace Core {
@@ -130,16 +131,44 @@ public:
     /// PERF-047: on the command thread, for a direct draw it is decoding. Nothing for draws the
     /// recorder filters out or whose pipeline depends on the recorder's state (quad lists).
     /// PERF-GT7-031: `indirect`: for an indirect draw, with its parameters.
+    /// PERF-SGT-484: `capture`: what a full selection leaves for a record of it, taken under the lookup lock:
+    /// the infos it matched (pinned) and their fetch layouts, before another thread's lookup.
+    struct SeenCapture {
+        std::array<const Shader::Info*, Shader::MaxStageTypes> infos{};
+        std::array<std::shared_ptr<const Shader::Gcn::FetchShaderData>, Shader::MaxStageTypes> fetch{};
+        bool legacy{};
+        bool taken{};
+    };
     SelectedPipelinePtr SelectPipelineAhead(
-        const DrawIndirectParams* indirect = nullptr);
+        const DrawIndirectParams* indirect = nullptr, SeenCapture* capture = nullptr);
     /// PERF-055: the same for a direct dispatch it is decoding (-DisablePerf 66: none).
     SelectedPipelinePtr SelectComputePipelineAhead();
     /// FEAT-SGT-080 (SHADGT_SEEN_SELECT=1): on the command thread, a direct draw's selection: the
     /// one stored for its identity tag when its registers and descriptors are as then, else
-    /// SelectPipelineAhead (and that is stored). regs_written: a pipeline register was written
-    /// since the last call (cleared here).
-    SelectedPipelinePtr SelectSeenAhead(u64 tag, bool& regs_written);
+    /// SelectPipelineAhead (and that is stored). written: what of the registers was written since
+    /// the last call (cleared here).
+    SelectedPipelinePtr SelectSeenAhead(u64 tag, AmdGpu::SeenRegs& written);
     static bool SeenSelectOn();
+    /// PERF-SGT-484, 485 (SHADGT_SEEN_PLAN): 0 off; 1 (the default) on; 2 on and off in turns of 16
+    /// frames. And the parts of it that are on (AmdGpu::SeenLean).
+    static u32 SeenPlanMode();
+    static u32 SeenPlanParts();
+    /// PERF-SGT-484: a line's figures of the seen draws' check since the last one (command thread).
+    struct SeenPlanStats {
+        std::array<u64, 2> hits{};      ///< of the draws checked in full, of those by their plans first
+        std::array<u64, 2> hit_ticks{};
+        u64 by_plans{}; ///< of the second: the plans' key was the record's
+        u64 unlike{};   ///< it was not, and the full check held
+        u64 faults{};   ///< a plan's read faulted
+        u64 given_up{}; ///< records that go by the full check from then on
+        u64 checked{};  ///< hits by the plans that were checked in full as well
+        u64 differed{}; ///< of them, the full check did not hold (must be 0)
+        u64 words{};    ///< of them, a copied word was another (the game may write one in between)
+        u64 plans{}, plan_bytes{}, stages{}, unplanned{}, odd{}; ///< so far
+        std::array<u64, 8> odd_kinds{}; ///< stages by StagePlan::OddKind, so far
+        double ticks_per_us{1.0};
+    };
+    SeenPlanStats TakeSeenPlanStats();
     /// NAT-030: on a game job thread whose registers Liverpool::SetThreadDrawState installed,
     /// the built pipeline of its draw, or nullptr (special draws, quad lists, not built yet).
     const GraphicsPipeline* LookupJobPipeline(std::shared_ptr<const void>& keepalive,
@@ -596,6 +625,8 @@ private:
     Common::Recycler<SelectedPipelinePtr, 4096> selected_recycler;
     struct SeenTable; ///< FEAT-SGT-080 (vk_rasterizer_seen.cpp)
     SeenTable* seen_table{};
+    SeenTable& MadeSeenTable();
+    void TakeSeenCapture(SeenCapture& capture);
     void SeenTick(SeenTable& t);
 public:
     /// FEAT-SGT-094 (command thread): the next pixel stage selected is not the last one's, whatever it

@@ -1,4 +1,5 @@
 // REFACTOR-SGT-308: NativeRenderer's image writebacks, upload chunks and descriptor pools, moved from vk_rasterizer_native.cpp.
+#include "common/read_once.h"
 #include "video_core/renderer_vulkan/vk_rasterizer_native_internal.h"
 
 namespace Vulkan {
@@ -167,10 +168,11 @@ void NativeRenderer::WritebacksBefore(DrawBindings& b) {
 // them to PNG, so the saved thumbnail held what that memory held before: black. GT7 draws few such
 // pictures: ten in a session with one customization. SHADGT_NATIVE_WRITEBACK_CPU=0: as before.
 void NativeRenderer::WritebackForCpu(const Native::ImageEntry* entry) {
-    static const bool on = [] {
+    static constinit Common::ReadOnce<bool> on_once;
+    const bool on = on_once([] {
         const char* env = std::getenv("SHADGT_NATIVE_WRITEBACK_CPU");
         return !(env && env[0] == '0');
-    }();
+    });
     if (!on || entry->info.guest_address < InplaceFrom() ||
         std::ranges::find(writebacks, entry) != writebacks.end()) {
         return;
@@ -837,10 +839,11 @@ void NativeRenderer::TrimIdleChunks() {
 // are never used again, 2 = upload chunks neither, 3 = chunks reused 16 GPU ticks later than
 // they could be. They pile up: to see whether reuse races the GPU. 0 or unset: off.
 static char NativeNoReuse() {
-    static const char mode = [] {
+    static constinit Common::ReadOnce<char> mode_once;
+    const char mode = mode_once([] {
         const char* env = std::getenv("SHADGT_NATIVE_NO_REUSE");
         return env && env[0] >= '1' && env[0] <= '3' ? env[0] : '0';
-    }();
+    });
     return mode;
 }
 

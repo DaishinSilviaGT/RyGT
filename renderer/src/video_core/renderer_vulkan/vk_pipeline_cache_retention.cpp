@@ -65,15 +65,13 @@ void PipelineCache::SeenHousekeeping(u32 hits) {
     InstallPrewarmed();
 }
 
-void PipelineCache::SeenPin(std::span<const Shader::Info* const> infos) {
-    std::unique_lock lock{lookup_mutex};
-    seen_pins.insert(infos.begin(), infos.end());
-}
-
 void PipelineCache::SeenRepin(std::vector<const Shader::Info*> infos) {
+    // Made before the lock, and the old set freed after it: the recorder may want the lock for a lookup.
+    std::ranges::sort(infos);
+    infos.erase(std::unique(infos.begin(), infos.end()), infos.end());
+    std::unordered_set<const Shader::Info*> pins{infos.begin(), infos.end()};
     std::unique_lock lock{lookup_mutex};
-    seen_pins.clear();
-    seen_pins.insert(infos.begin(), infos.end());
+    seen_pins.swap(pins);
 }
 
 void PipelineCache::TrimUnusedPipelines() {

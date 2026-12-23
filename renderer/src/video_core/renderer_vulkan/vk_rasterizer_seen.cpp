@@ -7,21 +7,34 @@
 // user data are made again: the recorder binds from them.
 //
 // A record holds the pipeline's keepalive, so the pipeline outlives it, and the stage infos it
-// reads are pinned in the cache (SeenPin: retention keeps them in use). Records nobody hit for
+// reads are pinned in the cache (SeenPinHeld: retention keeps them in use). Records nobody hit for
 // ten seconds are dropped, so retention can retire their pipelines. The cache's selection epoch
 // (programs translated again, modules reloaded, programs dropped) and guest unmaps drop them all.
+//
+// PERF-SGT-484, 485 (SHADGT_SEEN_PLAN=0: off): the check itself reads little more than what changed. A stage's words are
+// copied by its plan (seen_plan.h), not by the generated walker, and the plan's key says whether the
+// descriptors are of the same kinds as when the record last held; a key that is another says nothing, the
+// check goes on in full as before. The registers' number is made again only of the blocks written since the
+// last draw (state_blocks.h). SHADGT_SEEN_PLAN_VERIFY=1: every hit by the plans is checked in full too
+// (otherwise one of 256).
 //
 // SHADGT_SEEN_VERIFY=1: every hit also runs the full selection and counts differences (it draws
 // with the full one). SHADGT_SEEN_STATS=1: a line every 5 s. SHADGT_SEEN_AB=<s>: phases of <s>
 // seconds in cycles of off, on, off, on, verify for the whole run, with a line at each phase's end.
+#include "common/read_once.h"
 #include "video_core/renderer_vulkan/vk_rasterizer_internal.h"
 #include "common/buffer_parts.h"
 #include "common/lean_switch.h"
 #include "video_core/amdgpu/read_ahead_states.h"
+#include "video_core/amdgpu/state_blocks.h"
+#include "video_core/renderer_vulkan/seen_plan.h"
 #include "ryty_gpu/ryty_hdr_ui.h"
 #include "shader_recompiler/frontend/fetch_shader.h"
 #include "shader_recompiler/ir/passes/srt.h"
+#include <optional>
+#include <unordered_map>
 #include <intrin.h>
+#include <boost/container/static_vector.hpp>
 
 namespace Vulkan {
 
@@ -37,6 +50,9 @@ constexpr u32 SeenStagesMax = 4;
 struct alignas(64) SeenBucket {
     std::array<u64, SeenWays> tag{};
     std::array<u64, SeenWays> state{};
+    /// PERF-SGT-485: the registers' number by blocks, while the turns of SHADGT_SEEN_PLAN=2 ask for both.
+    /// With one of the two in use it is in `state`, and this line is not touched.
+    std::array<u64, SeenWays> block_state{};
 };
 
 /// The parts of a draw's inputs besides its registers, kept apart so a miss says which differed.
@@ -44,20 +60,29 @@ enum SeenPart : u32 { PartIdentity, PartBuffers, PartImages, PartSamplers, PartF
 using SeenParts = std::array<u64, Parts>;
 
 struct alignas(64) SeenRecord {
-    u64 inputs{};
     u64 epoch{};
     u64 last_use{}; ///< TSC
     const GraphicsPipeline* pipeline{};
     std::shared_ptr<const void> keepalive;
-    std::array<const Shader::Info*, SeenStagesMax> infos{};
+    u64 plan_key{};     ///< PERF-SGT-484: the key of the stages' plans when the record last held
+    u32 plan_patches{}; ///< Shader::SrtWalkerPatches() when the plans were made
+    bool planned{};     ///< every stage has a plan
+    u8 plan_strikes{};  ///< how often in a row the full check held and the plans' key was another
+    u8 tess_stages{};   ///< a bit for each stage whose tessellation constants count
+    u8 num_stages{};
     std::array<u8, SeenStagesMax> hw{};
     std::array<u8, SeenStagesMax> sw{};
     /// The draw's own program addresses. A record's infos can be another copy of the same program
     /// (the lookup matches by code), whose pgm_base is not this draw's address.
     std::array<VAddr, SeenStagesMax> pgm{};
-    u8 num_stages{};
+    std::array<const StagePlan*, SeenStagesMax> plans{};
+    std::array<VAddr, SeenStagesMax> pgm_base{}; ///< the info's when it was selected
+    std::array<const Shader::Info*, SeenStagesMax> infos{};
+    std::array<u64, SeenStagesMax> identities{}; ///< the infos' own when the plans were made
+    u64 inputs{};
     SeenParts parts{}; ///< read only when the inputs differ
 };
+static_assert(offsetof(SeenRecord, pgm) == 64);
 
 enum SeenReason : u32 {
     SeenUntagged,
@@ -149,17 +174,44 @@ u64 MixImage(u64 h, AmdGpu::Image image) {
     return MixBytes(Mix(h, cls), &image, sizeof(image));
 }
 
+/// The tessellation constants in guest memory that a hull stage's program (or its local stage's) is chosen by:
+/// the local stage's ls_stride, the hull's runtime info, and whether the draw is drawn (SaneTessConstants).
+/// Read as Info::ReadTessConstants reads them, from this draw's user data. False: they cannot be read.
+bool SeenTessConstants(const Shader::Info& info, std::span<const u32> user_data,
+                       Shader::TessellationDataConstantBuffer& constants) {
+    const u32 ptr_base = u32(info.tess_consts_ptr_base);
+    const u32 offset = u32(info.tess_consts_dword_offset);
+    AmdGpu::Buffer sharp{};
+    if (ptr_base == Shader::IR::NumScalarRegs) {
+        if (u64(offset) + sizeof(sharp) / 4 > user_data.size()) return false;
+        std::memcpy(&sharp, user_data.data() + offset, sizeof(sharp));
+    } else {
+        if (u64(ptr_base) + 2 > user_data.size()) return false;
+        const u64 table = (user_data[ptr_base] | u64(user_data[ptr_base + 1]) << 32) & 0xFFFFFFFFFFFFULL;
+        if (table == 0) return false;
+        Common::CopyGuest(&sharp, reinterpret_cast<const u32*>(table) + offset, sizeof(sharp));
+    }
+    const VAddr base = sharp.base_address;
+#ifdef RYTY_GPU
+    if (base == 0 || !Core::RytyMemory::IsGuestReadable(base, sizeof(constants))) return false;
+#else
+    if (base == 0) return false;
+#endif
+    Common::CopyGuest(&constants, reinterpret_cast<const void*>(base), sizeof(constants));
+    return true;
+}
+
 /// What of a stage, besides the registers, chooses its permutation: the info (and its identity),
 /// its descriptors without addresses, and its fetch shader and vertex attribute V#s. False when
 /// the stage cannot be keyed.
 /// StageInputs: 0, or why the stage cannot be keyed.
 enum : u32 { KeyOk, KeyNoLayout, KeyVsharpRange, KeyVsharpNull };
 
-u32 StageInputs(SeenParts& parts, u32 sw, const Shader::Info& info, const std::vector<u32>& flat,
+u32 StageInputs(SeenParts& parts, u32 sw, const Shader::Info& info, VAddr pgm_base, const std::vector<u32>& flat,
                  std::span<const u32> user_data, const Shader::Gcn::FetchShaderData* fetch) {
     parts[PartIdentity] = Mix(Mix(Mix(parts[PartIdentity], sw), reinterpret_cast<uintptr_t>(&info)),
                               info.identity);
-    const FlatView view{flat, info.pgm_base};
+    const FlatView view{flat, pgm_base};
     for (const auto& desc : info.buffers) {
         if (desc.IsSpecial()) continue;
         parts[PartBuffers] = MixBuffer(parts[PartBuffers], desc.GetSharp(view));
@@ -175,29 +227,8 @@ u32 StageInputs(SeenParts& parts, u32 sw, const Shader::Info& info, const std::v
         parts[PartSamplers] = MixBytes(parts[PartSamplers], &sampler, sizeof(sampler));
     }
     if (info.tess_consts_dword_offset >= 0) {
-        // A hull stage: the tessellation constants in guest memory choose the permutation (the
-        // local stage's ls_stride, the hull's runtime info) and whether the draw is drawn
-        // (SaneTessConstants). Read as Info::ReadTessConstants reads them, from this draw's user data.
-        const u32 ptr_base = u32(info.tess_consts_ptr_base);
-        const u32 offset = u32(info.tess_consts_dword_offset);
-        AmdGpu::Buffer sharp{};
-        if (ptr_base == Shader::IR::NumScalarRegs) {
-            if (u64(offset) + sizeof(sharp) / 4 > user_data.size()) return KeyNoLayout;
-            std::memcpy(&sharp, user_data.data() + offset, sizeof(sharp));
-        } else {
-            if (u64(ptr_base) + 2 > user_data.size()) return KeyNoLayout;
-            const u64 table = (user_data[ptr_base] | u64(user_data[ptr_base + 1]) << 32) & 0xFFFFFFFFFFFFULL;
-            if (table == 0) return KeyNoLayout;
-            Common::CopyGuest(&sharp, reinterpret_cast<const u32*>(table) + offset, sizeof(sharp));
-        }
-        const VAddr base = sharp.base_address;
         Shader::TessellationDataConstantBuffer constants{};
-#ifdef RYTY_GPU
-        if (base == 0 || !Core::RytyMemory::IsGuestReadable(base, sizeof(constants))) return KeyNoLayout;
-#else
-        if (base == 0) return KeyNoLayout;
-#endif
-        Common::CopyGuest(&constants, reinterpret_cast<const void*>(base), sizeof(constants));
+        if (!SeenTessConstants(info, user_data, constants)) return KeyNoLayout;
         parts[PartIdentity] = MixBytes(parts[PartIdentity], &constants, sizeof(constants));
     }
     if (info.has_fetch_shader) {
@@ -236,9 +267,191 @@ bool EnvOn(const char* name) {
     return value && value[0] == '1';
 }
 
+/// PERF-SGT-484: the stages' plans, made with the records and kept: one for all programs and permutations
+/// that read the same words (2,000 for the 5,000 walkers of a GT7 session). Command thread only.
+class StagePlans {
+public:
+    /// The plan of a stage with this fetch layout, or null: it has none.
+    const StagePlan* Of(const Shader::Info& info, const Shader::Gcn::FetchShaderData* fetch, u32 user_dwords) {
+        if (const u32 now = Shader::SrtWalkerPatches(); now != patches || known.size() >= 65536) {
+            patches = now;
+            known.clear(); // (the plans stay: records hold them)
+        }
+        std::vector<StagePlan::Attribute> attributes;
+        if (info.has_fetch_shader) {
+            if (!fetch) return nullptr;
+            for (const auto& attrib : fetch->attributes) attributes.push_back({attrib.sgpr_base, attrib.dword_offset});
+        }
+        const u64 key = Mix(Mix(Mix(reinterpret_cast<uintptr_t>(&info), info.identity), user_dwords),
+                            MixBytes(0, attributes.data(), attributes.size() * sizeof(StagePlan::Attribute)));
+        if (const auto it = known.find(key); it != known.end()) return it->second;
+        ++stages;
+        std::optional<Shader::SrtWalk> walk;
+        const auto& srt = info.srt_info;
+        if (srt.walker_func) {
+            walk = Shader::ReadSrtWalker({reinterpret_cast<const u8*>(srt.walker_func), srt.walker_func_size});
+        }
+        StagePlan::Ptr made;
+        if (walk || !srt.walker_func) {
+            made = StagePlan::Make({.walk = walk ? &*walk : nullptr,
+                                    .flat_dwords = srt.flattened_bufsize_dw,
+                                    .user_dwords = user_dwords,
+                                    .buffers = {info.buffers.data(), info.buffers.size()},
+                                    .images = {info.images.data(), info.images.size()},
+                                    .fmasks = {info.fmasks.data(), info.fmasks.size()},
+                                    .samplers = {info.samplers.data(), info.samplers.size()},
+                                    .fetch_sgpr = info.has_fetch_shader ? s32(info.fetch_shader_sgpr_base) : -1,
+                                    .attributes = attributes});
+        }
+        const StagePlan* plan = nullptr;
+        if (made) {
+            odd += made->HasOdd();
+            for (u32 kind = 0; kind < StagePlan::OddKinds; ++kind) odd_kinds[kind] += made->OddKindsMask() >> kind & 1;
+            const auto [first, last] = by_content.equal_range(made->ContentHash());
+            for (auto it = first; it != last && !plan; ++it) {
+                if (it->second->SameAs(*made)) plan = it->second;
+            }
+            if (!plan) {
+                plan = made.get();
+                bytes += made->Bytes();
+                by_content.emplace(made->ContentHash(), plan);
+                all.push_back(std::move(made));
+            }
+        } else {
+            ++unplanned;
+        }
+        known.emplace(key, plan);
+        return plan;
+    }
+
+    u64 Made() const {
+        return all.size();
+    }
+    u64 bytes{}, stages{}, unplanned{}, odd{};
+    std::array<u64, StagePlan::OddKinds> odd_kinds{};
+
+private:
+    u32 patches{};
+    tsl::robin_map<u64, const StagePlan*, Common::IdentityHash> known; ///< by info, registers and fetch layout
+    std::unordered_multimap<u64, const StagePlan*> by_content;
+    std::vector<StagePlan::Ptr> all;
+};
+
+/// The plans of a record's stages at work, inside a guarded read (Core::RytyMemory::GuardedCall): no lock, and
+/// nothing made that a fault would leave behind.
+struct PlanWork {
+    const SeenRecord& rec;
+    Rasterizer::SelectedPipeline& selected;
+    bool walk; ///< copies the stages' words first (else they are there)
+    bool keyed{};
+    u64 key{};
+};
+__declspec(noinline) void RunPlans(void* context) {
+    auto& work = *static_cast<PlanWork*>(context);
+    const SeenRecord& rec = work.rec;
+    u64 key = 0;
+    bool keyed = true;
+    for (u32 i = 0; i < rec.num_stages && keyed; ++i) {
+        const StagePlan& plan = *rec.plans[i];
+        auto& stage = work.selected.stages[rec.sw[i]];
+        if (work.walk) plan.Walk(stage.user_data.data(), stage.flattened.data());
+        keyed = plan.Key(stage.user_data.data(), stage.flattened.data(), rec.pgm_base[i], key);
+    }
+    work.key = key;
+    work.keyed = keyed;
+}
+
+/// What the plans of the record's stages make of the draw in `selected`; nothing when some of it cannot be read.
+std::optional<u64> PlanKey(const SeenRecord& rec, Rasterizer::SelectedPipeline& selected, bool walk) {
+    PlanWork work{rec, selected, walk};
+#ifdef RYTY_GPU
+    if (!Core::RytyMemory::GuardedCall(&RunPlans, &work)) return std::nullopt;
+#else
+    RunPlans(&work);
+#endif
+    if (!work.keyed) return std::nullopt;
+    for (u32 i = 0, left = rec.tess_stages; left != 0; ++i, left >>= 1) {
+        if ((left & 1) == 0) continue;
+        const auto& stage = selected.stages[rec.sw[i]];
+        Shader::TessellationDataConstantBuffer constants{};
+        if (!SeenTessConstants(*rec.infos[i], {stage.user_data.data(), stage.num_user_data}, constants)) {
+            return std::nullopt;
+        }
+        work.key = MixBytes(work.key, &constants, sizeof(constants));
+    }
+    return work.key;
+}
+
+/// A key no draw has: the record's plans are asked, and the full check decides and leaves the right one.
+constexpr u64 NoPlanKey = 0;
+
+/// The plans of a record's stages, whose fetch layouts are `layouts` (by the record's own order). They have no
+/// key yet.
+void PlanRecord(StagePlans& plans, SeenRecord& rec,
+                const std::array<const Shader::Gcn::FetchShaderData*, SeenStagesMax>& layouts,
+                const Rasterizer::SelectedPipeline& full) {
+    rec.planned = false;
+    rec.plan_key = NoPlanKey;
+    rec.plan_strikes = 0;
+    rec.tess_stages = 0;
+    rec.plan_patches = Shader::SrtWalkerPatches();
+    for (u32 i = 0; i < rec.num_stages; ++i) {
+        const Shader::Info& info = *rec.infos[i];
+        const auto& stage = full.stages[rec.sw[i]];
+        rec.plans[i] = plans.Of(info, layouts[i], stage.num_user_data);
+        if (!rec.plans[i] || stage.flattened.size() != rec.plans[i]->FlatDwords()) return;
+        rec.identities[i] = info.identity;
+        if (info.tess_consts_dword_offset >= 0) rec.tess_stages |= u8(1u << i);
+    }
+    rec.planned = true;
+}
+
+enum class PlanAnswer {
+    Same,         ///< a hit: the draw's words are in `selected`
+    Unlike,       ///< another key: the full check decides
+    OtherProgram, ///< a stage's program register no longer matches
+    Unreadable,   ///< a read faulted, or a table has no address
+    Stale,        ///< the plans are not these stages' any more
+};
+
+/// The draw against a record by the plans of its stages.
+PlanAnswer CheckByPlans(const SeenRecord& rec, const AmdGpu::Regs& regs, Rasterizer::SelectedPipeline& selected,
+                        u64& key) {
+    if (rec.plan_patches != Shader::SrtWalkerPatches()) return PlanAnswer::Stale;
+    for (u32 i = 0; i < rec.num_stages; ++i) { // three lines a stage, most of them seen last a frame ago
+        _mm_prefetch(reinterpret_cast<const char*>(rec.plans[i]), _MM_HINT_T0);
+        _mm_prefetch(static_cast<const char*>(rec.plans[i]->Next()), _MM_HINT_T0);
+        _mm_prefetch(reinterpret_cast<const char*>(&rec.infos[i]->identity), _MM_HINT_T0);
+    }
+    for (auto& stage : selected.stages) {
+        stage.present = false;
+        stage.seed.reset();
+    }
+    for (u32 i = 0; i < rec.num_stages; ++i) {
+        const auto* pgm = regs.ProgramForStage(rec.hw[i]);
+        if (!pgm || pgm->Address<VAddr>() != rec.pgm[i]) return PlanAnswer::OtherProgram;
+        if (rec.infos[i]->identity != rec.identities[i]) return PlanAnswer::Stale;
+        const StagePlan& plan = *rec.plans[i];
+        auto& out = selected.stages[rec.sw[i]];
+        out.present = true;
+        out.pgm_base = rec.pgm_base[i];
+        out.num_user_data = plan.UserDwords();
+        out.run = 0;
+        out.same_run = false;
+        out.user_data = pgm->user_data;
+        out.flattened.resize(plan.FlatDwords());
+        std::memcpy(out.flattened.data(), out.user_data.data(), sizeof(out.user_data));
+    }
+    const auto made = PlanKey(rec, selected, true);
+    if (!made) return PlanAnswer::Unreadable;
+    key = *made;
+    return key == rec.plan_key ? PlanAnswer::Same : PlanAnswer::Unlike;
+}
+
 } // namespace
 
 struct Rasterizer::SeenTable {
+    bool used{}; ///< a selection was stored here
     std::array<SeenBucket, SeenBuckets> buckets{};
     std::array<SeenRecord, SeenBuckets * SeenWays> records{};
     u64 state{};
@@ -274,6 +487,12 @@ struct Rasterizer::SeenTable {
         u64 run{};
     } pixel;
     u64 pixel_runs{};
+    // PERF-SGT-484, 485.
+    AmdGpu::StateBlocks blocks;
+    StagePlans plans;
+    SeenPlanStats plan_stats{};
+    u64 plan_hits{};
+    std::array<std::vector<u32>, SeenStagesMax> plan_words; ///< a hit by the plans that is checked in full too
 };
 
 static bool RetainedAb() {
@@ -579,6 +798,18 @@ static void MemoLine(u32 phase, u32 frames, double ticks_per_us) {
     }
 }
 
+static double SeenTicksPerUs() {
+    static const double ticks_per_us = [] {
+        const u64 tsc0 = __rdtsc();
+        const auto t0 = std::chrono::steady_clock::now();
+        std::this_thread::sleep_for(std::chrono::milliseconds{20});
+        const u64 tsc1 = __rdtsc();
+        const auto t1 = std::chrono::steady_clock::now();
+        return double(tsc1 - tsc0) / std::chrono::duration<double, std::micro>(t1 - t0).count();
+    }();
+    return ticks_per_us;
+}
+
 void Rasterizer::ForgetPixelRun() {
     if (seen_table) seen_table->pixel.run = 0;
 }
@@ -602,14 +833,8 @@ void Rasterizer::SeenWindow(SeenTable& t, bool force_line) {
     const u32 frames_now = DebugState.GetFrameNum();
     const u32 frames = frames_now - t.window_frames_start;
     const auto& s = t.stats;
-    static const double ticks_per_us = [] {
-        const u64 tsc0 = __rdtsc();
-        const auto t0 = std::chrono::steady_clock::now();
-        std::this_thread::sleep_for(std::chrono::milliseconds{20});
-        const u64 tsc1 = __rdtsc();
-        const auto t1 = std::chrono::steady_clock::now();
-        return double(tsc1 - tsc0) / std::chrono::duration<double, std::micro>(t1 - t0).count();
-    }();
+    const u64 gc_ticks = s.hit_ticks + s.miss_ticks;
+    const double ticks_per_us = SeenTicksPerUs();
     const double per_frame = frames ? 1.0 / frames : 0.0;
     const u64 misses = s.draws - s.hits;
     std::string refused;
@@ -642,7 +867,7 @@ void Rasterizer::SeenWindow(SeenTable& t, bool force_line) {
                 frames ? seconds * 1000.0 / frames : 0.0, frames, s.draws * per_frame,
                 s.hits * per_frame, s.hits ? s.hit_ticks / ticks_per_us / s.hits : 0.0,
                 misses ? s.miss_ticks / ticks_per_us / misses : 0.0,
-                (s.hit_ticks + s.miss_ticks) / ticks_per_us / 1000.0 * per_frame,
+                gc_ticks / ticks_per_us / 1000.0 * per_frame,
                 s.recorded * per_frame, s.not_recorded * per_frame, s.rehashes * per_frame,
                 s.verified, s.verify_failed, s.verify_flat);
     LOG_WARNING(Render_Vulkan,
@@ -722,7 +947,7 @@ void Rasterizer::SeenTick(SeenTable& t) {
         std::this_thread::sleep_for(milliseconds{10});
         return (__rdtsc() - tsc0) * 1000; // ten seconds
     }();
-    for (u32 b = 0; b < SeenBuckets; ++b) {
+    for (u32 b = 0; t.used && b < SeenBuckets; ++b) {
         for (u32 w = 0; w < SeenWays; ++w) {
             auto& rec = t.records[b * SeenWays + w];
             if (t.buckets[b].tag[w] != 0 && tsc - rec.last_use > stale_ticks) {
@@ -735,7 +960,7 @@ void Rasterizer::SeenTick(SeenTable& t) {
     // The infos the live records read stay pinned in the cache (retention keeps them); the
     // dropped records' infos are let go.
     std::vector<const Shader::Info*> pins;
-    for (u32 b = 0; b < SeenBuckets; ++b) {
+    for (u32 b = 0; t.used && b < SeenBuckets; ++b) {
         for (u32 w = 0; w < SeenWays; ++w) {
             if (t.buckets[b].tag[w] == 0) continue;
             const auto& rec = t.records[b * SeenWays + w];
@@ -745,7 +970,7 @@ void Rasterizer::SeenTick(SeenTable& t) {
     pipeline_cache.SeenRepin(std::move(pins));
 }
 
-Rasterizer::SelectedPipelinePtr Rasterizer::SelectSeenAhead(u64 tag, bool& regs_written) {
+Rasterizer::SeenTable& Rasterizer::MadeSeenTable() {
     if (!seen_table) {
         // Lives as long as the rasterizer (the process): it holds pipeline keepalives, which the
         // pipeline cache's own teardown never waits for.
@@ -765,34 +990,58 @@ Rasterizer::SelectedPipelinePtr Rasterizer::SelectSeenAhead(u64 tag, bool& regs_
             else if (SetupAb() && !RetainedAb()) SetupPhase(0);
         }
     }
+    return *seen_table;
+}
+
+// PERF-SGT-484, 485.
+u32 Rasterizer::SeenPlanMode() {
+    static const u32 mode = [] {
+        const char* value = std::getenv("SHADGT_SEEN_PLAN");
+        if (!SeenSelectOn() || std::getenv("SHADGT_SEEN_AB")) return 0u; // (that one has phases of its own)
+        return value && (value[0] == '0' || value[0] == '2') ? u32(value[0] - '0') : 1u;
+    }();
+    return mode;
+}
+
+u32 Rasterizer::SeenPlanParts() {
+    static const u32 parts = [] {
+        const char* value = std::getenv("SHADGT_SEEN_PLAN_PARTS");
+        return value && *value ? u32(std::strtoul(value, nullptr, 10)) & AmdGpu::LeanAll : u32(AmdGpu::LeanAll);
+    }();
+    return parts;
+}
+
+Rasterizer::SeenPlanStats Rasterizer::TakeSeenPlanStats() {
+    if (!seen_table) return {};
     auto& t = *seen_table;
+    SeenPlanStats stats = std::exchange(t.plan_stats, SeenPlanStats{});
+    stats.plans = t.plans.Made();
+    stats.plan_bytes = t.plans.bytes;
+    stats.stages = t.plans.stages;
+    stats.unplanned = t.plans.unplanned;
+    stats.odd = t.plans.odd;
+    static_assert(std::tuple_size_v<decltype(stats.odd_kinds)> == StagePlan::OddKinds);
+    stats.odd_kinds = t.plans.odd_kinds;
+    stats.ticks_per_us = SeenTicksPerUs();
+    return stats;
+}
+
+Rasterizer::SelectedPipelinePtr Rasterizer::SelectSeenAhead(u64 tag, AmdGpu::SeenRegs& written) {
+    auto& t = MadeSeenTable();
     if (const u64 unmaps = g_guest_unmaps.load(std::memory_order_acquire); unmaps != t.fetch_unmaps) {
         t.fetch_layouts.clear();
         t.fetch_unmaps = unmaps;
     }
     // A stage's fetch layout: its translated one, else the one parsed for its fetch shader's
-    // address (parse: parse it now when not known, from the info's own user data, which is this
-    // draw's right after its full selection).
-    const auto fetch_of = [&](const Shader::Info& info, std::span<const u32> user_data,
-                              bool parse) -> const Shader::Gcn::FetchShaderData* {
+    // address (when a selection was stored with it).
+    const auto fetch_of = [&](const Shader::Info& info,
+                              std::span<const u32> user_data) -> const Shader::Gcn::FetchShaderData* {
         if (!info.has_fetch_shader) return nullptr;
         if (const auto* own = info.translated_fetch_shader.get()) return own;
-        const u64 address = FetchAddress(info, user_data);
-        if (address == 0) return nullptr;
-        if (const auto it = t.fetch_layouts.find(address); it != t.fetch_layouts.end()) {
-            return &it->second;
-        }
-        if (!parse || FetchAddress(info, info.user_data) != address) return nullptr;
-        Shader::Gcn::FetchShaderData data{};
-        try {
-            Common::RecoverableScope recoverable;
-            if (!Shader::Gcn::ParseFetchShader(info, data)) return nullptr;
-        } catch (const Common::RecoverableFailure&) {
-            return nullptr;
-        }
-        return &t.fetch_layouts.emplace(address, std::move(data)).first->second;
+        const auto it = t.fetch_layouts.find(FetchAddress(info, user_data));
+        return it != t.fetch_layouts.end() ? &it->second : nullptr;
     };
-    static const bool stats_on = EnvOn("SHADGT_SEEN_STATS") || std::getenv("SHADGT_SEEN_AB");
+    static const bool stats_on = EnvOn("SHADGT_SEEN_STATS") || std::getenv("SHADGT_SEEN_AB") || SeenPlanMode() == 2;
     static const bool verify_env = EnvOn("SHADGT_SEEN_VERIFY");
     const bool verify = verify_env || t.verify_phase;
     const u64 start = stats_on ? __rdtsc() : 0;
@@ -812,10 +1061,11 @@ Rasterizer::SelectedPipelinePtr Rasterizer::SelectSeenAhead(u64 tag, bool& regs_
     // tagged draw's tag and how many draws came after it. Stable while the game's draw order is;
     // a wrong one only misses (the record still checks state, programs and inputs).
     // SHADGT_SEEN_STAND_IN=0: untagged draws take the full selection, as before.
-    static const bool stand_in = [] {
+    static constinit Common::ReadOnce<bool> stand_in_once;
+    const bool stand_in = stand_in_once([] {
         const char* v = std::getenv("SHADGT_SEEN_STAND_IN");
         return !(v && v[0] == '0');
-    }();
+    });
     if (tag != 0) {
         t.last_tag = tag;
         t.since_tag = 0;
@@ -824,10 +1074,11 @@ Rasterizer::SelectedPipelinePtr Rasterizer::SelectSeenAhead(u64 tag, bool& regs_
         if (stats_on) ++t.stats.stand_in;
     }
     // SHADGT_SEEN_HULL=0: tessellated draws take the full selection, as before.
-    static const bool seen_hull = [] {
+    static constinit Common::ReadOnce<bool> seen_hull_once;
+    const bool seen_hull = seen_hull_once([] {
         const char* v = std::getenv("SHADGT_SEEN_HULL");
         return !(v && v[0] == '0');
-    }();
+    });
     const bool quad = regs.primitive_type == AmdGpu::PrimitiveType::QuadList;
     const bool hull = !quad && regs.stage_enable.hs_en && !seen_hull;
     if (tag == 0 || quad || hull || !SeenPlainDraw(regs)) {
@@ -839,65 +1090,75 @@ Rasterizer::SelectedPipelinePtr Rasterizer::SelectSeenAhead(u64 tag, bool& regs_
     }
     // SHADGT_SEEN_REHASH=1: the registers are hashed at every draw (to time it, or to rule out a
     // register write that bypassed MarkRegs).
-    static const bool always_rehash = EnvOn("SHADGT_SEEN_REHASH");
-    if (regs_written || !t.state_valid || always_rehash) {
-        t.state = AmdGpu::ReadAheadStates::PipelineStateHash(
-            std::span<const u32>{regs.reg_array.data(), regs.reg_array.size()});
-        t.state_valid = true;
-        regs_written = false;
-        ++t.stats.rehashes;
-    }
-    u64 state = t.state;
+    static constinit Common::ReadOnce<bool> always_rehash_once;
+    const bool always_rehash = always_rehash_once([&] { return EnvOn("SHADGT_SEEN_REHASH"); });
+    // PERF-SGT-485: by the blocks written, or all of them hashed: two numbers for the same registers.
+    const std::span<const u32> all_regs{regs.reg_array.data(), regs.reg_array.size()};
 #ifdef RYTY_GPU
-    state = Mix(state, u64(Ryty::g_hdr_output.load(std::memory_order_relaxed)) |
-                           u64(Ryty::g_ui_layer_ready.load(std::memory_order_relaxed)) << 1 |
-                           u64(RytyGhost::ShouldSmooth(regs)) << 2);
+    // (What else chooses a pipeline, read once: both numbers of a draw have the same.)
+    const u64 other_state = u64(Ryty::g_hdr_output.load(std::memory_order_relaxed)) |
+                            u64(Ryty::g_ui_layer_ready.load(std::memory_order_relaxed)) << 1 |
+                            u64(RytyGhost::ShouldSmooth(regs)) << 2;
 #endif
+    const auto state_by = [&](bool blocks) {
+        u64 state;
+        if (blocks) {
+            const u64 marks = std::exchange(written.blocks, u64{0});
+            state = t.blocks.Update(all_regs, always_rehash ? ~u64{0} : marks);
+        } else {
+            if (written.written || !t.state_valid || always_rehash) {
+                t.state = AmdGpu::ReadAheadStates::PipelineStateHash(all_regs);
+                t.state_valid = true;
+                written.written = false;
+                ++t.stats.rehashes;
+            }
+            state = t.state;
+        }
+#ifdef RYTY_GPU
+        state = Mix(state, other_state);
+#endif
+        return state;
+    };
+    const bool lean_blocks = (written.lean & AmdGpu::LeanBlocks) != 0;
+    const bool lean_tables = (written.lean & AmdGpu::LeanTables) != 0 && !Native::KeepPixelOn();
+    static constinit Common::ReadOnce<bool> both_states_once;
+    const bool both_states =
+        both_states_once([] { return SeenPlanMode() == 2 && (SeenPlanParts() & AmdGpu::LeanBlocks) != 0; });
+    const u64 state = state_by(lean_blocks);
     const u64 epoch = pipeline_cache.SelectionEpoch() << 32 ^
                       g_guest_unmaps.load(std::memory_order_acquire);
     const u32 b = u32((tag * 0x9E3779B97F4A7C15ull) >> 51) & (SeenBuckets - 1);
     auto& bucket = t.buckets[b];
+    auto& states = both_states && lean_blocks ? bucket.block_state : bucket.state;
 
     auto snapshot = selected_recycler.Take();
     if (!snapshot) snapshot = std::make_unique<SelectedPipeline>();
     SelectedPipeline& selected = *snapshot;
     SeenReason reason = SeenNewTag;
-    for (u32 w = 0; w < SeenWays; ++w) {
-        if (bucket.tag[w] != tag) continue;
-        if (bucket.state[w] != state) {
-            if (reason == SeenNewTag) reason = SeenState;
-            continue;
-        }
-        auto& rec = t.records[b * SeenWays + w];
-        if (rec.epoch != epoch) {
-            reason = SeenEpoch;
-            continue;
-        }
-        // This draw's user data and flattened user data, through the recorded stages' walkers.
+    // A record in full: this draw's user data and flattened user data, through the recorded stages' walkers,
+    // and whether what they read is what the record was made with (else `reason` says why not).
+    const auto holds_in_full = [&](const SeenRecord& rec) {
         for (auto& stage : selected.stages) {
             stage.present = false;
             stage.seed.reset();
         }
         SeenParts parts{};
-        bool ok = true;
-        for (u32 i = 0; i < rec.num_stages && ok; ++i) {
+        for (u32 i = 0; i < rec.num_stages; ++i) {
             const Shader::Info& info = *rec.infos[i];
             const auto* pgm = regs.ProgramForStage(rec.hw[i]);
             if (!pgm || pgm->Address<VAddr>() != rec.pgm[i]) {
                 reason = SeenProgram;
-                ok = false;
-                break;
+                return false;
             }
             auto& out = selected.stages[rec.sw[i]];
             out.present = true;
-            out.pgm_base = info.pgm_base;
+            out.pgm_base = rec.pgm_base[i]; // (the info's own is written by every lookup, under its lock)
             out.num_user_data = static_cast<u32>(info.user_data.size());
             std::copy_n(pgm->user_data.begin(), out.num_user_data, out.user_data.begin());
             const size_t flat_dw = info.srt_info.flattened_bufsize_dw;
             if (flat_dw < out.num_user_data) {
                 reason = SeenUnkeyable;
-                ok = false;
-                break;
+                return false;
             }
             out.flattened.resize(flat_dw);
             // FEAT-SGT-094: the program and registers of the last pixel stage: its words first (some of
@@ -922,8 +1183,7 @@ Rasterizer::SelectedPipelinePtr Rasterizer::SelectSeenAhead(u64 tag, bool& regs_
                                           sources.data());
                 if (sources[Shader::SrtWalkerGuardEmptied] != 0) {
                     reason = SeenGuard;
-                    ok = false;
-                    break;
+                    return false;
                 }
             }
             if (is_pixel) {
@@ -939,21 +1199,101 @@ Rasterizer::SelectedPipelinePtr Rasterizer::SelectSeenAhead(u64 tag, bool& regs_
                 out.run = pixel.run;
             }
             const std::span<const u32> ud{out.user_data.data(), out.num_user_data};
-            if (StageInputs(parts, rec.sw[i], info, out.flattened, ud, fetch_of(info, ud, false)) != KeyOk) {
+            if (StageInputs(parts, rec.sw[i], info, rec.pgm_base[i], out.flattened, ud, fetch_of(info, ud)) != KeyOk) {
                 reason = SeenUnkeyable;
-                ok = false;
+                return false;
             }
         }
-        if (!ok) continue;
-        if (FoldParts(rec.pipeline, parts) != rec.inputs) {
-            reason = SeenInIdentity;
-            for (u32 part = 0; part < Parts; ++part) {
-                if (parts[part] != rec.parts[part]) {
-                    reason = SeenReason(SeenInIdentity + part);
+        if (FoldParts(rec.pipeline, parts) == rec.inputs) return true;
+        reason = SeenInIdentity;
+        for (u32 part = 0; part < Parts; ++part) {
+            if (parts[part] != rec.parts[part]) {
+                reason = SeenReason(SeenInIdentity + part);
+                break;
+            }
+        }
+        return false;
+    };
+    // PERF-SGT-484: the tag's records by their stages' plans. The key a record last held with: a hit. Any
+    // other answer is none: the full checks below decide.
+    u32 plan_way = SeenWays, unlike = 0, stale = 0;
+    std::array<u64, SeenWays> plan_keys;
+    for (u32 w = 0; lean_tables && w < SeenWays; ++w) {
+        if (bucket.tag[w] != tag || states[w] != state) continue;
+        auto& rec = t.records[b * SeenWays + w];
+        if (rec.epoch != epoch || !rec.planned) continue;
+        const PlanAnswer answer = CheckByPlans(rec, regs, selected, plan_keys[w]);
+        if (answer == PlanAnswer::Same) {
+            plan_way = w;
+            break;
+        }
+        unlike |= u32(answer == PlanAnswer::Unlike) << w;
+        stale |= u32(answer == PlanAnswer::Stale) << w; // a walker was patched since: made again below
+        if (answer == PlanAnswer::Unreadable) {
+            rec.planned = false; // until a new record takes its place
+            ++t.plan_stats.given_up;
+            ++t.plan_stats.faults;
+        }
+    }
+    static constinit Common::ReadOnce<bool> check_all_once;
+    const bool checked = plan_way != SeenWays &&
+                         (check_all_once([] { return EnvOn("SHADGT_SEEN_PLAN_VERIFY"); }) || (++t.plan_hits & 255) == 0);
+    for (u32 w = plan_way != SeenWays ? plan_way : 0; w < SeenWays; ++w) {
+        if (bucket.tag[w] != tag) continue;
+        if (states[w] != state) {
+            if (reason == SeenNewTag) reason = SeenState;
+            continue;
+        }
+        auto& rec = t.records[b * SeenWays + w];
+        if (rec.epoch != epoch) {
+            reason = SeenEpoch;
+            continue;
+        }
+        const bool by_plans = w == plan_way;
+        if (by_plans && !checked) {
+            rec.plan_strikes = 0;
+        } else if (by_plans) { // a hit by the plans, looked at in full as well: it must be one there too
+            for (u32 i = 0; i < rec.num_stages; ++i) t.plan_words[i] = selected.stages[rec.sw[i]].flattened;
+            ++t.plan_stats.checked;
+            if (!holds_in_full(rec)) {
+                rec.planned = false;
+                static std::atomic<u32> logged{};
+                if (++t.plan_stats.differed; logged.fetch_add(1) < 20) {
+                    LOG_WARNING(Render_Vulkan, "PERF-SGT-484: tag {:#x} held by its stages' plans but not in full ({})",
+                                tag, SeenReasonNames[reason]);
+                }
+                continue;
+            }
+            for (u32 i = 0; i < rec.num_stages; ++i) {
+                const auto& now = selected.stages[rec.sw[i]].flattened;
+                const auto& words = t.plan_words[i];
+                constexpr size_t From = Shader::NUM_USER_DATA_REGS; // (the registers are not the plans' work)
+                if (words.size() != now.size() || !std::equal(words.begin() + From, words.end(), now.begin() + From)) {
+                    ++t.plan_stats.words;
                     break;
                 }
             }
-            continue;
+        } else {
+            if (!holds_in_full(rec)) continue;
+            if ((stale >> w & 1) != 0) {
+                std::array<const Shader::Gcn::FetchShaderData*, SeenStagesMax> layouts{};
+                for (u32 i = 0; i < rec.num_stages; ++i) {
+                    const auto& stage = selected.stages[rec.sw[i]];
+                    layouts[i] = fetch_of(*rec.infos[i], {stage.user_data.data(), stage.num_user_data});
+                }
+                PlanRecord(t.plans, rec, layouts, selected);
+            } else if ((unlike >> w & 1) != 0) {
+                // The same kinds of descriptors in other words: what it holds with from now on, if they are still
+                // the words the plans saw (a transfer may write them between the two looks).
+                if (const auto again = PlanKey(rec, selected, false); again && *again == plan_keys[w]) {
+                    rec.plan_key = *again;
+                }
+                ++t.plan_stats.unlike;
+                if (++rec.plan_strikes == 8) { // words that never settle: the plans would only be read in vain
+                    rec.planned = false;
+                    ++t.plan_stats.given_up;
+                }
+            }
         }
         // Hit.
         selected.is_compute = false;
@@ -973,8 +1313,14 @@ Rasterizer::SelectedPipelinePtr Rasterizer::SelectSeenAhead(u64 tag, bool& regs_
         rec.pipeline->NoteRetentionUse(t.coarse_now);
         ++t.hits_unscanned;
         if (stats_on) {
+            const u64 ticks = __rdtsc() - start;
             ++t.stats.hits;
-            t.stats.hit_ticks += __rdtsc() - start;
+            t.stats.hit_ticks += ticks;
+            if (!checked) { // PERF-SGT-484
+                ++t.plan_stats.hits[lean_tables];
+                t.plan_stats.hit_ticks[lean_tables] += ticks;
+            }
+            t.plan_stats.by_plans += by_plans;
         }
         if (verify) {
             ++t.stats.verified;
@@ -1028,21 +1374,22 @@ Rasterizer::SelectedPipelinePtr Rasterizer::SelectSeenAhead(u64 tag, bool& regs_
     RecycleSelectedPipeline(std::move(snapshot));
 
     // Miss: the full selection, then its record.
-    auto full = SelectPipelineAhead();
+    // What the lookup matched is taken under its lock; read after it, it could be that of a lookup of the
+    // recorder's, and this draw's record would have read its descriptors by another shader's layout.
+    SeenCapture capture;
+    auto full = SelectPipelineAhead(nullptr, &capture);
     const auto record = [&]() -> SeenRefuse {
-        if (!full || !full->pipeline) return RefuseNoPipeline;
+        if (!full || !full->pipeline || !capture.taken) return RefuseNoPipeline;
         if (full->is_quad_list) return RefuseQuad;
-        if (pipeline_cache.LastKeyUsedLegacy()) return RefuseLegacy;
+        if (capture.legacy) return RefuseLegacy;
         // The infos this draw's lookup matched (what its flattened user data came from). A
         // pipeline's own infos are those of the draw that installed it; later draws with the same
         // key can match other infos of the same translations.
         const auto& canonical = full->pipeline->CanonicalStages();
-        const auto& infos = pipeline_cache.SelectedInfos();
         SeenRecord rec{};
-        SeenParts parts{};
         bool not_canonical = false;
         for (u32 sw = 0; sw < Shader::MaxStageTypes; ++sw) {
-            const Shader::Info* info = sw < infos.size() ? infos[sw] : nullptr;
+            const Shader::Info* info = capture.infos[sw];
             const Shader::Info* own = sw < canonical.size() ? canonical[sw] : nullptr;
             if (bool(info) != full->stages[sw].present || bool(info) != bool(own)) {
                 return RefusePresent;
@@ -1054,21 +1401,40 @@ Rasterizer::SelectedPipelinePtr Rasterizer::SelectSeenAhead(u64 tag, bool& regs_
             if (info->pgm_hash == 0x0c4fac70 && Common::IsGt7()) return RefuseGuarded; // FIX-GT7-295
 #endif
             const auto& stage = full->stages[sw];
-            const std::span<const u32> ud{stage.user_data.data(), stage.num_user_data};
-            if (const u32 key = StageInputs(parts, sw, *info, stage.flattened, ud, fetch_of(*info, ud, true));
-                key != KeyOk) {
-                return SeenRefuse(RefuseNoLayout + key - KeyNoLayout);
-            }
             rec.infos[rec.num_stages] = info;
             rec.hw[rec.num_stages] = u8(info->hw_stage);
             const auto* own_pgm = regs.ProgramForStage(u8(info->hw_stage));
             if (!own_pgm) return RefusePresent;
             rec.pgm[rec.num_stages] = own_pgm->Address<VAddr>();
+            rec.pgm_base[rec.num_stages] = stage.pgm_base;
             rec.sw[rec.num_stages] = u8(sw);
             ++rec.num_stages;
         }
         if (rec.num_stages == 0) return RefuseNoStages;
         if (!full->keepalive[0]) return RefuseKeepalive;
+        // PERF-SGT-484: the plans' key before the full one and after it: the same, or it is not kept (what lies in
+        // guest memory may change between).
+        std::optional<u64> plan_key;
+        if (SeenPlanMode() != 0 && (SeenPlanParts() & AmdGpu::LeanTables)) {
+            std::array<const Shader::Gcn::FetchShaderData*, SeenStagesMax> layouts{};
+            for (u32 i = 0; i < rec.num_stages; ++i) layouts[i] = capture.fetch[rec.sw[i]].get();
+            PlanRecord(t.plans, rec, layouts, *full);
+            if (rec.planned) plan_key = PlanKey(rec, *full, false);
+        }
+        SeenParts parts{};
+        for (u32 i = 0; i < rec.num_stages; ++i) {
+            const u32 sw = rec.sw[i];
+            const Shader::Info& info = *rec.infos[i];
+            const auto& stage = full->stages[sw];
+            const std::span<const u32> ud{stage.user_data.data(), stage.num_user_data};
+            const auto& fetch = capture.fetch[sw];
+            if (const u32 key = StageInputs(parts, sw, info, stage.pgm_base, stage.flattened, ud, fetch.get());
+                key != KeyOk) {
+                return SeenRefuse(RefuseNoLayout + key - KeyNoLayout);
+            }
+            if (fetch && !info.translated_fetch_shader) t.fetch_layouts.try_emplace(FetchAddress(info, ud), *fetch);
+        }
+        if (plan_key && PlanKey(rec, *full, false) == plan_key) rec.plan_key = *plan_key;
         const u64 inputs = FoldParts(full->pipeline, parts);
         rec.inputs = inputs;
         rec.parts = parts;
@@ -1076,12 +1442,11 @@ Rasterizer::SelectedPipelinePtr Rasterizer::SelectSeenAhead(u64 tag, bool& regs_
         rec.last_use = __rdtsc();
         rec.pipeline = full->pipeline;
         rec.keepalive = full->keepalive[0];
-        // Pinned before it is stored: retention does not drop an info a record reads.
-        pipeline_cache.SeenPin(std::span<const Shader::Info* const>{rec.infos.data(), rec.num_stages});
+        // (Pinned with the capture: retention does not drop an info a record reads.)
         // The same tag, state and inputs again, else a free way, else the least recently hit.
         u32 way = SeenWays;
         for (u32 w = 0; w < SeenWays && way == SeenWays; ++w) {
-            if (bucket.tag[w] == tag && bucket.state[w] == state &&
+            if (bucket.tag[w] == tag && states[w] == state &&
                 t.records[b * SeenWays + w].inputs == inputs) {
                 way = w;
             }
@@ -1098,8 +1463,10 @@ Rasterizer::SelectedPipelinePtr Rasterizer::SelectSeenAhead(u64 tag, bool& regs_
             }
         }
         bucket.tag[way] = tag;
-        bucket.state[way] = state;
+        states[way] = state;
+        if (both_states) (lean_blocks ? bucket.state : bucket.block_state)[way] = state_by(!lean_blocks);
         t.records[b * SeenWays + way] = std::move(rec);
+        t.used = true;
         if (not_canonical) ++t.stats.not_canonical;
         return Refuses;
     };
@@ -1112,6 +1479,50 @@ Rasterizer::SelectedPipelinePtr Rasterizer::SelectSeenAhead(u64 tag, bool& regs_
     if (full) full->seen_tag = t.retained_phase ? tag : 0; // FEAT-SGT-083
     if (stats_on) t.stats.miss_ticks += __rdtsc() - start;
     return full;
+}
+
+namespace {
+/// The fetch layout of the info's fetch shader, parsed once a thread for each address and dropped at
+/// unmaps (see SeenTable::fetch_layouts). Under the lookup lock: the info has this draw's user data.
+std::shared_ptr<const Shader::Gcn::FetchShaderData> ParsedFetchLayout(const Shader::Info& info) {
+    static thread_local tsl::robin_map<u64, std::shared_ptr<const Shader::Gcn::FetchShaderData>> layouts;
+    static thread_local u64 unmaps_seen = 0;
+    if (const u64 unmaps = g_guest_unmaps.load(std::memory_order_acquire); unmaps != unmaps_seen) {
+        layouts.clear();
+        unmaps_seen = unmaps;
+    }
+    const u64 address = FetchAddress(info, info.user_data);
+    if (address == 0) return {};
+    if (const auto it = layouts.find(address); it != layouts.end()) return it->second;
+    auto data = std::make_shared<Shader::Gcn::FetchShaderData>();
+    try {
+        Common::RecoverableScope recoverable;
+        if (!Shader::Gcn::ParseFetchShader(info, *data)) return {};
+    } catch (const Common::RecoverableFailure&) {
+        return {};
+    }
+    return layouts.emplace(address, std::move(data)).first->second;
+}
+
+} // namespace
+
+// Under the lookup lock, right after a lookup: the infos it matched, before another thread's lookup.
+void Rasterizer::TakeSeenCapture(SeenCapture& capture) {
+    const auto& infos = pipeline_cache.SelectedInfos();
+    boost::container::static_vector<const Shader::Info*, Shader::MaxStageTypes> pins;
+    capture.legacy = pipeline_cache.LastKeyUsedLegacy();
+    for (u32 sw = 0; sw < Shader::MaxStageTypes; ++sw) {
+        const Shader::Info* info = sw < infos.size() ? infos[sw] : nullptr;
+        capture.infos[sw] = info;
+        capture.fetch[sw].reset();
+        if (!info) continue;
+        pins.push_back(info);
+        if (!info->has_fetch_shader) continue;
+        capture.fetch[sw] =
+            info->translated_fetch_shader ? info->translated_fetch_shader : ParsedFetchLayout(*info);
+    }
+    pipeline_cache.SeenPinHeld(std::span<const Shader::Info* const>{pins.data(), pins.size()});
+    capture.taken = true;
 }
 
 } // namespace Vulkan

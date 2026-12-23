@@ -1,4 +1,5 @@
 // REFACTOR-SGT-308: NativeRenderer's barriers between runs, write versions and source refreshes, moved from vk_rasterizer_native.cpp.
+#include "common/read_once.h"
 #include "video_core/renderer_vulkan/vk_rasterizer_native_internal.h"
 
 namespace Vulkan {
@@ -218,10 +219,11 @@ void NativeRenderer::WrittenRange(const Native::ImageEntry* entry, const DrawnRa
 }
 
 bool NativeRenderer::SubVersionsOn() {
-    static const bool on = [] {
+    static constinit Common::ReadOnce<bool> on_once;
+    const bool on = on_once([] {
         const char* env = std::getenv("SHADGT_NATIVE_SUB_VERSIONS"); // FIX-208 off: =0
         return !(env && env[0] == '0');
-    }();
+    });
     return on;
 }
 
@@ -354,10 +356,11 @@ bool NativeRenderer::WholeSourcesOn() {
     // Off unless SHADGT_NATIVE_WHOLE_SOURCES=1: it did not change the black-cockpit rate it was
     // written for (64% of frames with and without), and a whole's version counted as its parts'
     // could pick its older mip 0 over a fresher plain target of the same memory.
-    static const bool on = [] {
+    static constinit Common::ReadOnce<bool> on_once;
+    const bool on = on_once([] {
         const char* env = std::getenv("SHADGT_NATIVE_WHOLE_SOURCES");
         return env && env[0] == '1';
-    }();
+    });
     return on;
 }
 
@@ -710,10 +713,11 @@ void NativeRenderer::SyncDepthTwin(Native::ImageEntry& entry) {
     // from memory (which never holds what the GPU wrote), stayed zero, so one map in two put the
     // whole scene in shadow: the flickering dark band at Alsace. Vulkan copies no colour image
     // into a depth one, so the picture goes through a buffer.
-    static const bool on = [] {
+    static constinit Common::ReadOnce<bool> on_once;
+    const bool on = on_once([] {
         const char* env = std::getenv("SHADGT_NATIVE_DEPTH_TWINS");
         return !(env && env[0] == '0');
-    }();
+    });
     const auto& info = entry.info;
     if (!on || entry.from_cpu || !entry.image || info.num_samples != 1 ||
         info.props.has_stencil ||
@@ -798,10 +802,11 @@ void NativeRenderer::SyncDepthTwin(Native::ImageEntry& entry) {
 }
 
 bool NativeRenderer::PartSyncOn() {
-    static const bool on = [] {
+    static constinit Common::ReadOnce<bool> on_once;
+    const bool on = on_once([] {
         const char* env = std::getenv("SHADGT_NATIVE_PART_SYNC"); // FIX-210 off: =0
         return !(env && env[0] == '0');
-    }();
+    });
     return on;
 }
 

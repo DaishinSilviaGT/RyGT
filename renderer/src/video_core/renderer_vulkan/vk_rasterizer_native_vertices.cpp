@@ -1,4 +1,5 @@
 // REFACTOR-SGT-308: NativeRenderer's vertex and index buffers, moved from vk_rasterizer_native.cpp.
+#include "common/read_once.h"
 #include "video_core/renderer_vulkan/vk_rasterizer_native_internal.h"
 
 namespace Vulkan {
@@ -620,8 +621,11 @@ const NativeRenderer::VertexRecord* NativeRenderer::FindVertexRecord(
     const GraphicsPipeline& pipeline, const AmdGpu::Regs& regs, bool is_indexed, u32 index_offset,
     VertexIndexState& v) {
 #if defined(NDEBUG)
-    static const bool allowed = !Common::DiagnosticsBuilt && MirrorKind('v') && MirrorKind('i') &&
+    static constinit Common::ReadOnce<bool> allowed_once;
+    const bool allowed = allowed_once([&] {
+        return !Common::DiagnosticsBuilt && MirrorKind('v') && MirrorKind('i') &&
                                 r.instance.IsVertexInputDynamicState();
+    });
 #else
     static constexpr bool allowed = false; // debug builds watch every buffer
 #endif

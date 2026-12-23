@@ -1,4 +1,5 @@
 // REFACTOR-SGT-308: NativeRenderer's render targets, wide UI and stage binding, moved from vk_rasterizer_native.cpp.
+#include "common/read_once.h"
 #include "video_core/renderer_vulkan/vk_rasterizer_native_internal.h"
 
 namespace Vulkan {
@@ -379,7 +380,8 @@ bool NativeRenderer::TargetsFromMemo(const AmdGpu::Regs& regs, const GraphicsPip
 
 bool NativeRenderer::PassIsKept(const AmdGpu::Regs& regs, const GraphicsPipeline& pipeline) {
 #if defined(NDEBUG)
-    static const bool allowed = !Common::DiagnosticsBuilt && !ParallelRecordingRequested();
+    static constinit Common::ReadOnce<bool> allowed_once;
+    const bool allowed = allowed_once([&] { return !Common::DiagnosticsBuilt && !ParallelRecordingRequested(); });
 #else
     static constexpr bool allowed = false; // debug builds watch every target
 #endif
@@ -500,10 +502,11 @@ void NativeRenderer::KeepPass(const Targets& targets, bool whole) {
 bool NativeRenderer::ResolveTargets(const AmdGpu::Regs& regs, const GraphicsPipeline& pipeline,
                                     Targets& out) {
     Native::OrderedTiming::Scope ordered_timing{Native::OrderedTiming::Targets}; // DIAG-SGT-023
-    static const bool reuse = [] {
+    static constinit Common::ReadOnce<bool> reuse_once;
+    const bool reuse = reuse_once([] {
         const char* env = std::getenv("SHADGT_NATIVE_REUSE");
         return !(env && env[0] == '0');
-    }();
+    });
     const bool memo = reuse && Native::WatchedTextures().empty() && !r.FrameDumpActive();
     Ctx().pass_kept = memo && PassIsKept(regs, pipeline); // FEAT-SGT-089
     if (Ctx().pass_kept) {

@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 #pragma once
+#include "common/read_once.h"
 #include "video_core/renderer_vulkan/shader_fix_scan_cache.h"
 
 #include <atomic>
@@ -172,10 +173,11 @@ public:
 
 private:
     static bool Spinning() {
-        static const bool on = [] {
+        static constinit Common::ReadOnce<bool> on_once;
+        const bool on = on_once([] {
             const char* env = std::getenv("SHADGT_LOOKUP_SPIN");
             return !(env && env[0] == '0');
-        }();
+        });
         return on;
     }
     /// Polls `done` with pauses for about 20 us (about 1,500 pauses on current x86 cores);
@@ -309,8 +311,11 @@ public:
     /// from their stored selection. Takes the lookup lock.
     void SeenHousekeeping(u32 hits);
     /// FEAT-SGT-080: stage infos stored seen-draw selections read; retention keeps them in use.
-    /// Pin adds (lookup lock taken); Repin replaces the whole set with the live records' infos.
-    void SeenPin(std::span<const Shader::Info* const> infos);
+    /// PinHeld adds (with the lookup lock held, right after the lookup); Repin replaces the whole set with the
+    /// live records' infos (lookup lock taken).
+    void SeenPinHeld(std::span<const Shader::Info* const> infos) {
+        seen_pins.insert(infos.begin(), infos.end());
+    }
     void SeenRepin(std::vector<const Shader::Info*> infos);
     /// NAT-030: why the last LookupBuiltPipeline found nothing.
     const char* LookupMiss() const {

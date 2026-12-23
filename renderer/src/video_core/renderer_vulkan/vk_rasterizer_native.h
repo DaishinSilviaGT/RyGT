@@ -1,3 +1,4 @@
+#include "common/read_once.h"
 #include "video_core/renderer_vulkan/page_coverage.h"
 #include "video_core/renderer_vulkan/page_watch_tracker.h"
 #include "video_core/renderer_vulkan/descriptor_set_reserve.h"
@@ -2894,10 +2895,11 @@ private:
     bool InPlaceSampled() const {
 #if !defined(NDEBUG)
         // PERF-GT7-001: collecting per-binding page coverage is opt-in.
-        static const bool on = [] {
+        static constinit Common::ReadOnce<bool> on_once;
+        const bool on = on_once([] {
             const char* env = Common::DiagEnv("SHADGT_NATIVE_INPLACE_STATS");
             return env && env[0] == '1';
-        }();
+        });
         return on && (frame & 7) == 0;
 #else
         return false;

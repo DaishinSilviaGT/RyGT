@@ -9,6 +9,7 @@
 // frame's jobs; render targets start empty and are GPU-only.
 
 #pragma once
+#include "common/read_once.h"
 #include "ryty_gpu/native/layer_hash.h"
 #include "ryty_gpu/native/pending_image_work.h"
 
@@ -852,18 +853,20 @@ inline std::atomic<bool> g_range_verify{false}; ///< SHADGT_RANGE_AB's fifth pha
 inline std::array<std::atomic<u64>, MemoCounters> g_memo_counts{};
 
 inline bool MemoCountsOn() {
-    static const bool on = [] {
+    static constinit Common::ReadOnce<bool> on_once;
+    const bool on = on_once([] {
         const char* v = std::getenv("SHADGT_MEMO_COUNTS");
         return (v && v[0] == '1') || std::getenv("SHADGT_SEEN_AB") != nullptr;
-    }();
+    });
     return on;
 }
 
 inline bool RangeMemosOn() {
-    static const bool env = [] {
+    static constinit Common::ReadOnce<bool> env_once;
+    const bool env = env_once([] {
         const char* v = std::getenv("SHADGT_RANGE_MEMOS");
         return !(v && v[0] == '0');
-    }();
+    });
     return env && g_range_memos.load(std::memory_order_relaxed);
 }
 
@@ -872,10 +875,11 @@ inline bool RangeMemosOn() {
 inline std::atomic<bool> g_direct_tables{true};
 inline std::atomic<bool> g_direct_tables_verify{false}; ///< the fifth phase: both ways, compared
 inline bool DirectTablesOn() {
-    static const bool env = [] {
+    static constinit Common::ReadOnce<bool> env_once;
+    const bool env = env_once([] {
         const char* v = std::getenv("SHADGT_DIRECT_TABLES");
         return !(v && v[0] == '0');
-    }();
+    });
     return env && g_direct_tables.load(std::memory_order_relaxed);
 }
 
@@ -883,10 +887,11 @@ inline bool DirectTablesOn() {
 /// until any does (SHADGT_KEEP_SLOTS=0: as before; SHADGT_SLOTS_AB=1 with SHADGT_SEEN_AB: by phase).
 inline std::atomic<bool> g_keep_slots{true};
 inline bool KeepSlotsOn() {
-    static const bool env = [] {
+    static constinit Common::ReadOnce<bool> env_once;
+    const bool env = env_once([] {
         const char* v = std::getenv("SHADGT_KEEP_SLOTS");
         return !(v && v[0] == '0');
-    }();
+    });
     return env && g_keep_slots.load(std::memory_order_relaxed);
 }
 
@@ -896,10 +901,11 @@ inline bool KeepSlotsOn() {
 inline std::atomic<bool> g_picture_sets{true};
 inline std::atomic<bool> g_picture_sets_verify{false}; ///< the fifth phase: both ways, compared
 inline bool PictureSetsOn() {
-    static const bool env = [] {
+    static constinit Common::ReadOnce<bool> env_once;
+    const bool env = env_once([] {
         const char* v = std::getenv("SHADGT_PICTURE_SETS");
         return !(v && v[0] == '0');
-    }();
+    });
     return env && g_picture_sets.load(std::memory_order_relaxed);
 }
 
@@ -911,17 +917,19 @@ inline std::atomic<bool> g_setup_verify{false};
 /// does only what is its own. Off by default: measured in GT7 on 2026-12-22 the two saved 0.46 ms of a
 /// 19.7 ms frame (paused), about 1% in the heavy parts of a moving replay.
 inline bool KeepPixelOn() {
-    static const bool on = [] {
+    static constinit Common::ReadOnce<bool> on_once;
+    const bool on = on_once([] {
         const char* v = std::getenv("SHADGT_KEEP_PIXEL");
         return v && v[0] == '1';
-    }();
+    });
     return on;
 }
 inline bool RepeatDrawsOn() {
-    static const bool on = [] {
+    static constinit Common::ReadOnce<bool> on_once;
+    const bool on = on_once([] {
         const char* v = std::getenv("SHADGT_REPEAT_DRAWS");
         return v && v[0] == '1';
-    }();
+    });
     return on;
 }
 /// SHADGT_KEEP_CHECK=<n>: every n-th of either is done in full instead and compared (0: none).
@@ -935,10 +943,11 @@ inline u32 KeepCheckEvery() {
 /// SHADGT_KEEP_AB=1: both off and on in turns of 16 frames, compared (NativeRenderer::BufferAreasFrame);
 /// not with SHADGT_SEEN_AB, whose phases compare other things.
 inline bool KeepTurnsOn() {
-    static const bool on = [] {
+    static constinit Common::ReadOnce<bool> on_once;
+    const bool on = on_once([] {
         const char* v = std::getenv("SHADGT_KEEP_AB");
         return v && v[0] == '1' && !std::getenv("SHADGT_SEEN_AB");
-    }();
+    });
     return on;
 }
 inline std::atomic<bool> g_keep_draws{true};
@@ -947,10 +956,11 @@ inline std::atomic<bool> g_keep_draws{true};
 /// SHADGT_SETUP_AB: by phase).
 inline std::atomic<bool> g_vertex_records{true};
 inline bool VertexRecordsOn() {
-    static const bool env = [] {
+    static constinit Common::ReadOnce<bool> env_once;
+    const bool env = env_once([] {
         const char* v = std::getenv("SHADGT_VERTEX_RECORDS");
         return !(v && v[0] == '0');
-    }();
+    });
     return env && g_vertex_records.load(std::memory_order_relaxed);
 }
 
