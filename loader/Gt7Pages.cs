@@ -781,7 +781,7 @@ namespace RyGT
                 return Path.Combine(GameInfo.GT7.OwnFolder(root, "convert"), "offline-patch.txt");
             }
 
-            internal static void Guard(string root, bool newer)
+            internal static void Guard(string root, bool newer, Action<string> warn = null)
             {
                 if (!newer)
                 {
@@ -804,30 +804,37 @@ namespace RyGT
                     throw new InvalidDataException("Legacy saves found. Set up 1.73 in a fresh RyGT folder and import a copy.");
 
                 // The setup stamp can disappear or outlive a restored save. Never trust it alone.
-                string slot = Slot(root);
-                if (Directory.Exists(slot)) CheckPath(slot);
-                CheckSaveFolder173(Path.Combine(slot, "_sd", "gt7offline"), owned);
-            }
-
-            static void CheckSaveFolder173(string offline, bool owned)
-            {
+                string offline = Offline(Slot(root));
                 if (!Directory.Exists(offline)) return;
-                CheckPath(offline);
                 foreach (string file in new[] { "gt7s173.bin", "milest_173.bin", "gt7s173.tmp", "milest_173.tmp" })
                     if (File.Exists(Path.Combine(offline, file)))
                         throw new InvalidDataException("Use the latest launcher to migrate this older 1.73 save.");
                 string progress = Path.Combine(offline, "gt7save.bin");
-                if (File.Exists(progress) && !Gt7SaveLayout.Is173(progress))
-                    throw new InvalidDataException("GT7 1.71 save detected. Use GT7 saves to convert it before starting 1.73.");
-                if (!owned && !File.Exists(progress) && Directory.EnumerateFileSystemEntries(offline).Any())
+                if (File.Exists(progress))
+                {
+                    bool? newerSave = Gt7SaveLayout.ProbeForPlay(progress);
+                    if (newerSave == false)
+                        throw new InvalidDataException("GT7 1.71 save detected. Use GT7 saves to convert it before starting 1.73.");
+                    if (!newerSave.HasValue && warn != null)
+                        warn("Unknown gt7save.bin layout. The launcher left the save unchanged. " +
+                            "The game may overwrite it. Back up your save before playing.\n\n" + progress);
+                    return;
+                }
+                if (!owned && Directory.EnumerateFileSystemEntries(offline).Any())
                     throw new InvalidDataException("Existing GT7 save found. Use a fresh RyGT folder for 1.73 and import the save there.");
             }
 
-            static void CheckPath(string path)
+            // FEAT-GT7-312: managed saves may live under a junction or Wine mount. Stop before
+            // the shared parent, but still check the entire tree being changed.
+            // External imports and relocation retain the full ancestor check.
+            static void CheckPath(string path, string stopBefore = null)
             {
                 for (var entry = new DirectoryInfo(path); entry != null; entry = entry.Parent)
+                {
+                    if (String.Equals(entry.FullName, stopBefore, StringComparison.OrdinalIgnoreCase)) break;
                     if ((entry.Attributes & FileAttributes.ReparsePoint) != 0)
                         throw new InvalidDataException("Select local folders without links or junctions.");
+                }
             }
 
             static void CheckEmpty(string path)
@@ -851,7 +858,7 @@ namespace RyGT
 
             static Dictionary<string, long> Inventory(string source)
             {
-                CheckPath(source);
+                CheckPath(source, Path.GetDirectoryName(source));
                 var pending = new Stack<string>();
                 var files = new Dictionary<string, long>(StringComparer.OrdinalIgnoreCase);
                 pending.Push("");
@@ -919,6 +926,7 @@ namespace RyGT
                     throw new InvalidDataException("Select two separate RyGT installations.");
                 CheckDestination(root, target);
                 if (!Directory.Exists(source)) throw new InvalidDataException("Select the RyGT folder containing user/savedata/CUSA24769.");
+                CheckPath(source);
                 var files = Inventory(source);
                 string sub = Path.Combine("_sd", "gt7offline");
                 Func<string, string> key = name => Path.Combine(sub, name);
@@ -1210,7 +1218,7 @@ namespace RyGT
                     throw new InvalidDataException("GT7 1.73 input or profile changed during Set up. Try again.");
                 stamp173 = Gt7Update173.State(sourceHash, profile173, convertedExe);
                 PrepareSave173(root, false);
-                SaveImport173.Guard(root, true);
+                SaveImport173.Guard(root, true, WarnUnknown173);
             }
 
             // 3. app0: only the converted modules. The game reads its own files from the update, then the
@@ -1284,7 +1292,7 @@ namespace RyGT
                 if (!stale)
                 {
                     PrepareSave173(root, false);
-                    SaveImport173.Guard(root, true);
+                    SaveImport173.Guard(root, true, WarnUnknown173);
                 }
                 return stale;
             }

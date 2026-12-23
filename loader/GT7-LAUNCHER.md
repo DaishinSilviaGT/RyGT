@@ -60,7 +60,13 @@ the 1.71 comparison and known limits on attribution.
 On 1.71, Set up and Play ignore `gt7s173.bin` and check only `gt7save.bin` for 1.73 records.
 An unknown or unreadable save, a stale setup marker or a linked parent folder alone
 does not block 1.71. This check cannot repair a damaged save. Keep separate backups.
-The stricter layout and path checks still apply to 1.73 and save import.
+
+On 1.73, Set up and Play can inspect saves through linked folders. An unknown
+`gt7save.bin` alone gives a warning. Back it up before letting the game write
+to it. Recognized 1.71 saves and older 1.73 filenames still require migration.
+A link above the title folder is fine for migration. The title folder itself,
+its contents and the backup tree must be free of links. External imports still
+require unlinked paths and a recognized layout.
 
 Play checks the source, the selected profile and the converted executable. A setup from an older
 build needs one refresh. Updates and rollback use the package's combined XML.

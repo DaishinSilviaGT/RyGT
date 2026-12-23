@@ -21,21 +21,28 @@ namespace RyGT
             {
                 if (IsGameRunning()) throw new InvalidDataException("Close GT7 before changing saves.");
             }
-            internal static SaveKind Inspect(string slot)
+            // FEAT-GT7-312: Change rechecks the selected save strictly before any migration.
+            internal static SaveKind Inspect(string slot, bool forPlay = false)
             {
                 if (!Directory.Exists(slot)) return SaveKind.Empty;
-                CheckPath(slot);
+                if (!forPlay) CheckPath(slot, Path.GetDirectoryName(slot));
                 if (!Directory.Exists(Offline(slot))) return SaveKind.Empty;
-                CheckPath(Offline(slot));
+                if (!forPlay) CheckPath(Offline(slot), Path.GetDirectoryName(slot));
                 bool current = File.Exists(MainSave(slot)), legacy = File.Exists(Legacy(slot));
-                if (legacy && !Gt7SaveLayout.Is173(Legacy(slot)))
+                if (legacy && (forPlay ? Gt7SaveLayout.ProbeForPlay(Legacy(slot)) != true : !Gt7SaveLayout.Is173(Legacy(slot))))
                     throw new InvalidDataException("gt7s173.bin is not a recognized 1.73 save.");
                 if (!legacy && File.Exists(FileAt(slot, "milest_173.bin")))
                     throw new InvalidDataException("Found milest_173.bin without its matching gt7s173.bin.");
                 if (!current && legacy && File.Exists(FileAt(slot, "milestones.bin")))
                     throw new InvalidDataException("Unpaired milestones.bin found. Keep both originals and check the saves.");
                 if (!current) return legacy ? SaveKind.Legacy173 : SaveKind.Empty;
-                if (Gt7SaveLayout.Is173(MainSave(slot))) return legacy ? SaveKind.Both173 : SaveKind.Current173;
+                bool? newer = forPlay ? Gt7SaveLayout.ProbeForPlay(MainSave(slot)) : Gt7SaveLayout.Is173(MainSave(slot));
+                if (!newer.HasValue)
+                {
+                    if (legacy) throw new InvalidDataException("Unknown gt7save.bin alongside gt7s173.bin. Keep both originals and check the saves.");
+                    return SaveKind.Unknown;
+                }
+                if (newer.Value) return legacy ? SaveKind.Both173 : SaveKind.Current173;
                 return legacy ? SaveKind.Mixed : SaveKind.Old171;
             }
             // A damaged or newer active layout must not lock a player out of rollback.
@@ -116,10 +123,10 @@ namespace RyGT
             {
                 string folder = Path.Combine(Archive(slot), DateTime.UtcNow.ToString("yyyyMMdd-HHmmss", System.Globalization.CultureInfo.InvariantCulture) +
                     "Z-" + kind + "-" + Guid.NewGuid().ToString("N").Substring(0, 8));
-                SafeCreate(folder);
+                SafeCreate(folder, Path.GetDirectoryName(slot));
                 return folder;
             }
-            static void SafeCreate(string path)
+            static void SafeCreate(string path, string stopBefore = null)
             {
                 string existing = path;
                 while (!Directory.Exists(existing))
@@ -127,9 +134,9 @@ namespace RyGT
                     existing = Path.GetDirectoryName(existing);
                     if (String.IsNullOrEmpty(existing)) throw new InvalidDataException("Storage is unavailable.");
                 }
-                CheckPath(existing);
+                CheckPath(existing, stopBefore);
                 Directory.CreateDirectory(path);
-                CheckPath(path);
+                CheckPath(path, stopBefore);
             }
             static void SealBackup(string folder, string digest)
             {
@@ -153,16 +160,18 @@ namespace RyGT
             {
                 string digest = Seal(slot), folder = NewBackup(storage, kind);
                 string copy = Path.Combine(folder, GameLayout.TitleId);
-                SafeCreate(copy);
+                SafeCreate(copy, Path.GetDirectoryName(storage));
                 CopyVerified(slot, copy, Inventory(slot));
                 Verify(copy, digest);
                 Verify(slot, digest);
                 SealBackup(folder, digest);
                 return folder;
             }
-            internal static string Snapshot(string folder)
+            internal static string Snapshot(string folder, string liveSlot = null)
             {
-                CheckPath(folder);
+                folder = Path.GetFullPath(folder).TrimEnd(Path.DirectorySeparatorChar);
+                bool local = liveSlot != null && String.Equals(Path.GetDirectoryName(folder), Archive(liveSlot), StringComparison.Ordinal);
+                CheckPath(folder, local ? Path.GetDirectoryName(liveSlot) : null);
                 string file = Path.Combine(folder, "snapshot.sha256");
                 if (!File.Exists(file) || (File.GetAttributes(file) & FileAttributes.ReparsePoint) != 0 ||
                     new FileInfo(file).Length > 100)
@@ -205,14 +214,14 @@ namespace RyGT
                     if (!Gt7SaveLayout.Is173(template)) throw new InvalidDataException("A 42-record 1.73 template is required.");
                     reference = Gt7SaveLayout.Read(template);
                 }
-                string source = restore == null ? slot : Snapshot(restore);
+                string source = restore == null ? slot : Snapshot(restore, slot);
                 if (restore != null && (Inside(source, slot) || Inside(slot, source)))
                     throw new InvalidDataException("A backup must be outside the active save.");
-                SafeCreate(slot);
+                SafeCreate(slot, Path.GetDirectoryName(slot));
                 string before = Seal(slot), original = restore == null ? before : File.ReadAllText(Path.Combine(restore, "snapshot.sha256")).Trim();
                 string stage = slot + ".copy-" + Guid.NewGuid().ToString("N");
-                SafeCreate(stage);
                 string backup = NewBackup(slot, expected), kept = Path.Combine(backup, GameLayout.TitleId);
+                SafeCreate(stage, Path.GetDirectoryName(slot));
                 bool moved = false, marked = false;
                 try
                 {

@@ -31,7 +31,7 @@ namespace RyGT
                     throw new InvalidDataException("Interrupted save change. Check the paths in " + Marker(root) +
                         " before using the save. Keep all copies.");
                 if (!File.Exists(record)) return path;
-                CheckPath(Path.GetDirectoryName(path));
+                // FEAT-GT7-312: validate the managed link itself even under a linked installation.
                 if ((File.GetAttributes(record) & FileAttributes.ReparsePoint) != 0 || new FileInfo(record).Length > 2048)
                     throw new InvalidDataException("Invalid save location record.");
                 string target = File.ReadAllText(record).Trim();

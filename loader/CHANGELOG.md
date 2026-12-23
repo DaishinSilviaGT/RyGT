@@ -9,6 +9,9 @@ release here and `Version.cs` disagree.
 
 ## Unreleased
 
+* FEAT-GT7-312: GT7 1.73 Set up and Play work through linked folders. An
+  unrecognized gt7save.bin on its own triggers a warning. Migrations still
+  reject links inside the save tree or the backup destination.
 * FEAT-GT7-312: Settings > Game > GT7 saves shows the detected save and its folder.
   When both versions are present, choose which garage to use or cancel. Show details
   lists file dates, sizes and media indicators. The conversion dialog explains how to

@@ -313,7 +313,18 @@ namespace RyGT
                 File.WriteAllBytes(file, sample);
                 LoaderForm.SaveImport173.Guard(install, false);
                 Check(File.ReadAllBytes(file).SequenceEqual(sample), "1.71 changed an unknown save");
-                Reject(() => LoaderForm.SaveImport173.Guard(install, true), "1.73 allowed an unknown layout");
+                string slot = Saves.Slot(install);
+                Check(Saves.Inspect(slot, forPlay: true) == Kind.Unknown, "Unknown save offered for migration");
+                int warnings = 0;
+                Saves.Guard(install, true, message => { if (message.Contains("gt7save.bin")) warnings++; });
+                Check(warnings == 1 && File.ReadAllBytes(file).SequenceEqual(sample), "Expected one read-only warning");
+                Reject(() => Saves.Inspect(slot), "Manual conversion accepted an unknown layout");
+                File.WriteAllBytes(Path.Combine(folder, "gt7s173.bin"), newer);
+                Reject(() => Saves.Inspect(slot, forPlay: true), "Unknown progress allowed automatic migration");
+                File.Delete(Path.Combine(folder, "gt7s173.bin"));
+                File.WriteAllBytes(Path.Combine(folder, "gt7s173.tmp"), newer);
+                Reject(() => Saves.Guard(install, true), "Warning hid an unfinished migration");
+                File.Delete(Path.Combine(folder, "gt7s173.tmp"));
                 Reject(() => LoaderForm.SaveImport173.NeedsTemplate(install), "Import allowed an unknown layout");
             }
             File.WriteAllBytes(file, older);
@@ -326,19 +337,7 @@ namespace RyGT
             Check(File.ReadAllBytes(legacy).SequenceEqual(newer), "1.71 modified an unrelated older 1.73 save");
             File.Delete(legacy);
 
-            // A real junction on Windows. Exercise the same parent traversal via a symlink on Mono.
-            bool windows = Environment.OSVersion.Platform == PlatformID.Win32NT;
-            string link = Path.Combine(root, "linked171");
-            var start = new System.Diagnostics.ProcessStartInfo {
-                FileName = windows ? Path.Combine(Environment.SystemDirectory, "cmd.exe") : "/bin/ln",
-                Arguments = windows ? "/d /c mklink /J linked171 target171" : "-s target171 linked171",
-                WorkingDirectory = root, UseShellExecute = false, CreateNoWindow = true
-            };
-            using (var process = System.Diagnostics.Process.Start(start))
-            {
-                process.WaitForExit();
-                Check(process.ExitCode == 0, "Could not create the test junction");
-            }
+            string link = LinkDirectory(root, "linked171", "target171");
             try
             {
                 Check((File.GetAttributes(link) & FileAttributes.ReparsePoint) != 0, "Expected a linked parent");
@@ -346,10 +345,90 @@ namespace RyGT
                 Check(File.ReadAllBytes(file).SequenceEqual(older), "1.71 changed a linked save");
                 File.WriteAllBytes(file, newer);
                 Reject(() => LoaderForm.SaveImport173.Guard(link, false), "Junction hid a confirmed 1.73 save");
-                Reject(() => LoaderForm.SaveImport173.Guard(link, true), "1.73 stopped checking junctions");
+                Check(Saves.Inspect(Saves.Slot(link), forPlay: true) == Kind.Current173, "Linked save not recognized");
+                Saves.Guard(link, true, message => Check(false, message));
+                Check(File.ReadAllBytes(file).SequenceEqual(newer), "1.73 changed a linked save");
                 Reject(() => LoaderForm.SaveImport173.NeedsTemplate(link), "Import stopped checking junctions");
             }
             finally { Directory.Delete(link); }
+        }
+
+        // FEAT-GT7-312: fixed sibling names, using an NTFS junction on Windows and a symlink on Mono.
+        static string LinkDirectory(string parent, string name, string target)
+        {
+            bool windows = Environment.OSVersion.Platform == PlatformID.Win32NT;
+            var start = new System.Diagnostics.ProcessStartInfo {
+                FileName = windows ? Path.Combine(Environment.SystemDirectory, "cmd.exe") : "/bin/ln",
+                Arguments = windows ? "/d /c mklink /J " + name + " " + target : "-s " + target + " " + name,
+                WorkingDirectory = parent, UseShellExecute = false, CreateNoWindow = true
+            };
+            using (var process = System.Diagnostics.Process.Start(start))
+            {
+                process.WaitForExit();
+                Check(process.ExitCode == 0, "Could not create the test junction");
+            }
+            return Path.Combine(parent, name);
+        }
+
+        static void SaveLink173Checks(string root)
+        {
+            string parent = Path.Combine(root, "target173");
+            string slot = Saves.Slot(parent), folder = Saves.Offline(slot);
+            Directory.CreateDirectory(folder);
+            string main = Path.Combine(folder, "gt7save.bin"), legacy = Path.Combine(folder, "gt7s173.bin");
+            byte[] newer = SaveFixture(true);
+            File.WriteAllBytes(legacy, newer);
+            string link = LinkDirectory(root, "linked173", "target173");
+            try
+            {
+                string active = Saves.Slot(link);
+                Check(Saves.Inspect(active, forPlay: true) == Kind.Legacy173, "Linked migration not detected");
+                Saves.Media(active, link);
+                string backup = Saves.Change(link, Kind.Legacy173, null);
+                Saves.Guard(link, true, message => Check(false, message));
+                Check(!File.Exists(legacy) && File.ReadAllBytes(main).SequenceEqual(newer), "Linked migration failed");
+                string original = Saves.Snapshot(backup, active);
+                Check(File.ReadAllBytes(Path.Combine(Saves.Offline(original), "gt7s173.bin")).SequenceEqual(newer),
+                    "Linked migration lost the original");
+                Saves.Change(link, Kind.Current173, null, backup);
+                Check(!File.Exists(main) && File.ReadAllBytes(legacy).SequenceEqual(newer), "Linked rollback failed");
+                File.WriteAllBytes(main, SaveFixture(false));
+                File.Delete(legacy);
+                Reject(() => Saves.Guard(link, true), "Linked 1.71 save was accepted by 1.73");
+            }
+            finally { Directory.Delete(link); }
+
+            string storage = Path.GetDirectoryName(slot);
+            Directory.Move(slot, Path.Combine(storage, "other"));
+            string alias = LinkDirectory(storage, GameLayout.TitleId, "other");
+            try
+            {
+                Check(Saves.Inspect(slot, forPlay: true) == Kind.Old171, "Could not inspect linked slot");
+                File.WriteAllBytes(main, newer);
+                Saves.Guard(parent, true, message => Check(false, message));
+                File.Move(main, legacy);
+                Reject(() => Saves.Change(parent, Kind.Legacy173, null), "Replaced a linked title folder");
+            }
+            finally { Directory.Delete(alias); }
+            Directory.Move(Path.Combine(storage, "other"), slot);
+            Directory.Move(Path.Combine(slot, "_sd"), Path.Combine(slot, "data"));
+            string linkedData = LinkDirectory(slot, "_sd", "data");
+            try
+            {
+                Check(Saves.Inspect(slot, forPlay: true) == Kind.Legacy173, "Could not inspect linked save data");
+                Reject(() => Saves.Change(parent, Kind.Legacy173, null), "Migrated linked save data");
+            }
+            finally { Directory.Delete(linkedData); }
+            Directory.Move(Path.Combine(slot, "data"), Path.Combine(slot, "_sd"));
+            string nested = LinkDirectory(slot, "alias", "_sd");
+            try { Reject(() => Saves.Change(parent, Kind.Legacy173, null), "Migrated a nested link"); }
+            finally { Directory.Delete(nested); }
+            Directory.Move(Path.Combine(storage, "RyGT-Backups"), Path.Combine(storage, "kept"));
+            string redirected = LinkDirectory(storage, "RyGT-Backups", "kept");
+            try { Reject(() => Saves.Change(parent, Kind.Legacy173, null), "Wrote to a redirected backup"); }
+            finally { Directory.Delete(redirected); }
+            Check(!Directory.EnumerateDirectories(storage, GameLayout.TitleId + ".copy-*").Any(), "Rejected migration left a staged copy");
+            Check(!File.Exists(main) && File.ReadAllBytes(legacy).SequenceEqual(newer), "Rejected migration changed progress");
         }
 
         static void SaveImportChecks(string root)
@@ -711,6 +790,8 @@ namespace RyGT
                 Update173Checks(root);
                 Nightly173Checks(root);
                 SaveGuard171Checks(root);
+                SaveLink173Checks(root);
+                Console.WriteLine("PASS: GT7 linked saves, migration, rollback and unknown layout warnings");
                 SaveImportChecks(root);
                 ManagedSaveChecks(root);
                 Dump(baseDir);

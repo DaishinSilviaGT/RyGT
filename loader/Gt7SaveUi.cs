@@ -245,7 +245,7 @@ namespace RyGT
                         SaveImport173.Archive(slot), false);
                     if (folder == null) return;
                     string detail = await Task.Run(() => {
-                        string source = SaveImport173.Snapshot(folder);
+                        string source = SaveImport173.Snapshot(folder, slot);
                         return SaveImport173.Describe(SaveImport173.Inspect(source)) + "\n" + SaveImport173.Media(source, install);
                     });
                     if (!ConfirmSave(summary + "Restore the following snapshot?\n" + folder + "\n" + detail +
@@ -451,11 +451,21 @@ namespace RyGT
             return summary.ToString().Replace("\r\n", "\n").Replace("\n", "\r\n");
         }
 
+        // FEAT-GT7-312: keep an unfamiliar layout playable without offering a conversion.
+        void WarnUnknown173(string warning)
+        {
+            Log(warning);
+            if (IsHandleCreated)
+                Invoke(new Action(() => MessageBox.Show(this, warning, "GT7 saves",
+                    MessageBoxButtons.OK, MessageBoxIcon.Warning)));
+        }
+
         // Called on the preparation worker. WinForms dialogs run only on the owner thread.
         void PrepareSave173(string install, bool manual)
         {
             string slot = SaveImport173.Slot(install);
-            Kind kind = SaveImport173.Inspect(slot);
+            Kind kind = SaveImport173.Inspect(slot, forPlay: !manual);
+            if (kind == Kind.Unknown) return; // The final launch guard warns once.
             if (kind == Kind.Empty || kind == Kind.Current173)
             {
                 if (manual) Invoke(new Action(() => MessageBox.Show(this, SaveImport173.Describe(kind) +

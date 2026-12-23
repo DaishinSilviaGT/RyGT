@@ -550,7 +550,7 @@ namespace RyGT
         }
 
         // A 1.71 launch only needs positive evidence of a 1.73 save. The strict
-        // reader below remains mandatory for import and 1.73 setup.
+        // reader below remains mandatory for conversion and import.
         internal static bool Confirmed173(string path)
         {
             if (!File.Exists(path)) return false;
@@ -562,6 +562,17 @@ namespace RyGT
             catch (IOException) { return false; }
             catch (UnauthorizedAccessException) { return false; }
             catch (System.Security.SecurityException) { return false; }
+        }
+
+        // FEAT-GT7-312: Set up and Play follow links without modifying progress. An unfamiliar
+        // layout is inconclusive. Actual I/O and access errors still propagate.
+        internal static bool? ProbeForPlay(string path)
+        {
+            try
+            {
+                using (var stream = File.OpenRead(path)) return Is173(Records(stream));
+            }
+            catch (InvalidDataException) { return null; }
         }
 
         internal static bool Is173(string path)
