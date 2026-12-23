@@ -5042,7 +5042,7 @@ struct Sites {
     u32 pro_flags[3];    // PS4 Pro output, checkerboard, 4K targets
     u32 targets;         // the render targets' object
     u32 target_config;   // sets up the scene and screen targets
-    u32 target_check;    // cmp byte [pro_flags[0]], 0
+    u32 target_check;    // cmp byte [pro_flags[2]], 0
     std::array<u8, 7> target_check_code;
     u32 screen_constant; // mov rcx, (height << 32) | width
     u32 apply_config;    // GraphicsConfig's virtual, and its two vtable slots
