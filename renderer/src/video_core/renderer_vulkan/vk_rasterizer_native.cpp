@@ -1072,6 +1072,7 @@ void SetDisplaySlot(std::size_t index, VAddr address, const Libraries::VideoOut:
     auto& slot = g_display_slots[index];
     slot.extent = vk::Extent2D{view.width, view.height};
     slot.pitch = view.pitch_in_pixel;
+    slot.pq = view.pixel_format == Libraries::VideoOut::PixelFormat::A2R10G10B10Bt2020Pq;
     slot.address.store(address, std::memory_order_relaxed);
     auto count = std::max(index + 1, g_display_slot_count.load(std::memory_order_relaxed));
     while (count && !g_display_slots[count - 1].address.load(std::memory_order_relaxed)) {

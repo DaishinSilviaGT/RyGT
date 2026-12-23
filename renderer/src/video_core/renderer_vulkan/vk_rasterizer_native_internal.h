@@ -1365,6 +1365,7 @@ struct DisplaySlot {
     std::atomic<VAddr> address{};
     vk::Extent2D extent{};
     u32 pitch{};
+    bool pq{}; // FIX-GT7-303: protected by g_display_slots_mutex, like pitch.
 };
 inline std::array<DisplaySlot, Libraries::VideoOut::MaxDisplayBuffers> g_display_slots{};
 inline std::atomic<std::size_t> g_display_slot_count{};

@@ -32,6 +32,7 @@
 #include <iterator>
 #include <mutex>
 #include <optional>
+#include <span>
 #include <string>
 #include <string_view>
 #include <thread>
@@ -1720,7 +1721,18 @@ void InstallGt7ScriptDump(u8* base) {
 // The two defects that kept it off were not its own: the title screen's device loss was
 // FIX-GT7-187 (FillImage), and the scenery flicker showed without the signal too and went with
 // GT7's GPU occlusion culling (GAME-003).
-constexpr u64 kGt7OrgRace = 0x1e9a5d0;
+// FEAT-GT7-316: update 1.73 (eboot 0x1cb66c0) keeps the race's context P as it is; the module's
+// Impl holds R and the pause manager a little further on.
+struct Gt7RaceSite {
+    u64 org_race;
+    u32 holder; ///< Impl+holder: R
+    u32 pause;  ///< Impl+pause: GTFramework::PauseManager
+};
+constexpr Gt7RaceSite kGt7RaceSites[] = {
+    {0x1e9a5d0, 0x2558, 0x33620}, // 1.71
+    {0x1cb66c0, 0x2560, 0x33b18}, // 1.73
+};
+const Gt7RaceSite* g_gt7_race_site = &kGt7RaceSites[0];
 constexpr u8 kGt7OrgRaceStart[] = {0x55, 0x48, 0x89, 0xe5, 0x41, 0x57, 0x41, 0x56, 0x41,
                                    0x55, 0x41, 0x54, 0x53, 0x48, 0x83, 0xec, 0x18};
 using OrgRaceFn = void(PS4_SYSV_ABI*)(void*);
@@ -1742,6 +1754,8 @@ std::atomic<u64> g_gt7_org_race_ms{0};
 // are never "running" (only the countdown-to-finish time is). The renderer's play state follows
 // it (PERF-GTS-494); SHADGT_RACE_START_SIGNAL=0 leaves the play state to the frame-time measure.
 std::atomic<bool> g_race_running{false};
+std::atomic<bool> g_gt7_race_paused{false}; // FIX-GT7-281: offline pause with the race HUD.
+std::atomic<bool> g_gt7_replay_ready{false}; // FIX-GT7-292: loaded replay outside a live start.
 std::atomic<bool> g_race_signal{false}; ///< GAME-006: a hook reads the start bytes
 /// FIX-SGT-241: for how many of the race module's frames in a row the race has been running.
 std::atomic<u32> g_race_running_frames{0};
@@ -1786,6 +1800,8 @@ void StartRaceSignal() {
                                      "seconds: race not running\n");
             }
             if (last != 0 && GetTickCount64() - last > 5000) {
+                g_gt7_race_paused.store(false, std::memory_order_relaxed);
+                g_gt7_replay_ready.store(false, std::memory_order_relaxed);
                 g_replay_playing.store(false, std::memory_order_relaxed); // FIX-GTS-531
             }
         }
@@ -2007,7 +2023,7 @@ void NoteGt7Race(bool race, const char* why) {
 void PS4_SYSV_ABI Gt7OrgRaceHook(void* self) {
     // As the module reads it: Impl = [self+8], G = [[Impl+0x2558]+0x18].
     const u8* const impl = *reinterpret_cast<u8* const*>(static_cast<u8*>(self) + 8);
-    const u8* const holder = *reinterpret_cast<u8* const*>(impl + 0x2558);
+    const u8* const holder = *reinterpret_cast<u8* const*>(impl + g_gt7_race_site->holder);
     const u8* const gate = *reinterpret_cast<u8* const*>(holder + 0x18);
     const bool open = gate[0x74] != 0 && gate[0x77] == 0;
     g_gt7_org_race_ms.store(GetTickCount64(), std::memory_order_relaxed);
@@ -2041,13 +2057,19 @@ void PS4_SYSV_ABI Gt7OrgRaceHook(void* self) {
         // The field alone is checked: Impl spans more than one memory region (a check over
         // Impl..Impl+0x33628 failed in play and the pause was never read).
         static ReadCheck impl_check;
-        if (const u8* field = Readable(impl + 0x33620, 8, impl_check)) {
+        if (const u8* field = Readable(impl + g_gt7_race_site->pause, 8, impl_check)) {
             if (const u8* pm = Readable(*reinterpret_cast<u8* const*>(field), 0x28, pause_check)) {
                 t.paused = pm[0x18];
             }
         }
         const bool paused = t.paused > 0 && !online;
         const bool running = open && (t.requested != 0 || t.started != 0) && t.type != 3 && !paused;
+        g_gt7_race_paused.store(open && paused && t.type != 3 && (t.requested || t.started),
+                                std::memory_order_relaxed);
+        // FIX-GT7-292: the automatic result replay and the player both reach
+        // phase 3 with a loaded scene. The latter can retain the demo race type.
+        g_gt7_replay_ready.store(open && t.phase == 3 && t.ready == 1 && !t.requested && !t.started,
+                                 std::memory_order_relaxed);
         NoteRaceTrace("GT7", t, running);
         NoteRaceRunning(running, "GT7");
         if (open && (t.phase != 3 || t.ready != 0)) {
@@ -2059,10 +2081,23 @@ void PS4_SYSV_ABI Gt7OrgRaceHook(void* self) {
 }
 
 void InstallGt7RaceSignal(u8* base) {
-    u8* const entry = base + kGt7OrgRace + kTextRvaShift;
     constexpr size_t kMoved = sizeof(kGt7OrgRaceStart);
-    const bool gt7_entry = ReadableRange(entry, kMoved) &&
-                           std::memcmp(entry, kGt7OrgRaceStart, kMoved) == 0;
+    u8* entry = nullptr;
+    for (const Gt7RaceSite& site : kGt7RaceSites) {
+        // The prologue is a common one: the load of R (mov rax, [r14 + holder]) is checked too.
+        u8* const at = base + site.org_race + kTextRvaShift;
+        u8 load[7] = {0x49, 0x8b, 0x86};
+        std::memcpy(load + 3, &site.holder, 4);
+        const size_t load_at = site.org_race == kGt7RaceSites[0].org_race ? 0x6b : 0x6c;
+        if (ReadableRange(at, load_at + sizeof(load)) &&
+            std::memcmp(at, kGt7OrgRaceStart, kMoved) == 0 &&
+            std::memcmp(at + load_at, load, sizeof(load)) == 0) {
+            entry = at;
+            g_gt7_race_site = &site;
+            break;
+        }
+    }
+    const bool gt7_entry = entry != nullptr;
     const char* env = std::getenv("SHADGT_GT7_RACE_SIGNAL");
     if (env && env[0] == '0') {
         if (gt7_entry) {
@@ -2076,7 +2111,7 @@ void InstallGt7RaceSignal(u8* base) {
         char name[MAX_PATH]{};
         GetModuleFileNameA(nullptr, name, sizeof(name));
         if (std::string_view{name}.ends_with("GT7.exe") || std::string_view{name}.ends_with("Gran Turismo 7.exe")) { // FEAT-RT-082
-            std::fprintf(stderr, "[patch] GAME-002: org_race is not where version 1.71 has it, GT7 "
+            std::fprintf(stderr, "[patch] GAME-002: org_race is not where 1.71 or 1.73 has it, GT7 "
                                  "never raises the race flag\n");
         }
         return;
@@ -3094,7 +3129,7 @@ void InstallTriggerTelemetry(u8* base) {
     VirtualProtect(slot, sizeof(*slot), protection, &ignored);
 }
 
-// GT7 (CUSA24769 v1.71): the same Simulator Interface packet (magic, layout and the service's
+// GT7 (CUSA24769 v1.71, v1.73): the same Simulator Interface packet (magic, layout and the service's
 // +0x1dc offset as GT Sport's), from GT7's own SimulatorInterface::update; on while the launcher's
 // trigger strength slider is above 0%. xacidr4inx's trigger feedback, ported.
 TelemetryUpdateFn g_telemetry_update_gt7{};
@@ -3138,9 +3173,14 @@ void PS4_SYSV_ABI TelemetryUpdateHookGt7(void* service, void* context) {
     }
 }
 void InstallTriggerTelemetryGt7(u8* base) {
-    // Converter RVAs: the virtual slot, the update function, and its packet-magic store.
-    auto* slot = reinterpret_cast<TelemetryUpdateFn*>(base + 0x53efcb0);
-    auto original = reinterpret_cast<TelemetryUpdateFn>(base + 0x1d10f10);
+    // Converter RVAs: the virtual slot and the update function; its packet-magic store is at
+    // +0x43. FIX-GT7-296: v1.73 moved both, so the hook (and with it the DualSense telemetry
+    // haptics, adaptive triggers and in-race DLSS frame generation) never installed there.
+    struct Site {
+        u64 slot, update;
+    };
+    static constexpr Site kSites[] = {{0x53efcb0, 0x1d10f10},  // v1.71
+                                      {0x57ebb60, 0x1b2bd00}}; // v1.73
     const u8 magic[] = {0xc7, 0x87, 0xdc, 0x01, 0, 0, 0x30, 0x53, 0x37, 0x47};
     // FIX-GT7-030: this runs for every title: another executable may have no readable page there.
     const auto readable = [](const u8* address, size_t size) {
@@ -3152,11 +3192,20 @@ void InstallTriggerTelemetryGt7(u8* base) {
                (info.Protect & ReadAccess) != 0 && (info.Protect & PAGE_GUARD) == 0 &&
                address + size <= static_cast<const u8*>(info.BaseAddress) + info.RegionSize;
     };
-    if (!readable(base + 0x53efcb0, sizeof(*slot)) || *slot != original ||
-        !readable(base + 0x1d10f53, sizeof(magic)) ||
-        std::memcmp(base + 0x1d10f53, magic, sizeof(magic)) != 0) {
-        return;
+    TelemetryUpdateFn* slot = nullptr;
+    TelemetryUpdateFn original{};
+    for (const Site& site : kSites) {
+        auto* candidate = reinterpret_cast<TelemetryUpdateFn*>(base + site.slot);
+        auto update = reinterpret_cast<TelemetryUpdateFn>(base + site.update);
+        if (readable(base + site.slot, sizeof(*candidate)) && *candidate == update &&
+            readable(base + site.update + 0x43, sizeof(magic)) &&
+            std::memcmp(base + site.update + 0x43, magic, sizeof(magic)) == 0) {
+            slot = candidate;
+            original = update;
+            break;
+        }
     }
+    if (!slot) return;
     // FEAT-GTS-436: always installed, for the telemetry haptics and the adaptive triggers; the
     // launcher's sliders scale or silence each effect while the game runs, and
     // SHADGT_ADAPTIVE_TRIGGERS=0 still releases the triggers in the input bridge.
@@ -3854,6 +3903,29 @@ void InstallDebugSettingsTab(u8* base) {
     };
     patch(0x262ca0, {0xe8, 0x2f, 0xb7, 0x6e, 0x03}, "1.73 Settings debug tab (IsDebugSettingEnable)");
     patch(0x277d40, {0xe8, 0x7f, 0x7d, 0x68, 0x03}, "1.73 Settings debug tab (IsDebugSettingAvailable)");
+}
+
+// FEAT-GT7-311: GT7 1.73 starts straight to the menus. Two checks in the boot script's native code,
+// each applied only where the bytes match (1.71 and other builds are untouched):
+// - The opening-movie option (eboot 0x2da5630: mov rax, [rax+0x18]; mov al, [rax+0x1c];
+//   mov [rbx], al) decides both the PlayStation Studios clip and the opening movie. It now always
+//   reads off (xor eax, eax; mov [rbx], al; nop). The short SIE logo still shows while the game
+//   loads, and Options > opening movie shows Off.
+// - A new save's first-start Music Rally flag (eboot 0x2db9cac: and ebx, 0x20; shr ebx, 5) now
+//   reads as done (and ebx, 0), so a new save goes from the display settings and the start menu
+//   to the World Map. Finishing the rally only clears this flag, so the save stays valid; a save
+//   made with it reaches the Music Rally once if the switch is later turned off.
+// SHADGT_GT7_SKIP_INTRO=0: off.
+void InstallGt7SkipIntro(u8* base) {
+    if (const char* env = std::getenv("SHADGT_GT7_SKIP_INTRO"); env && env[0] == '0') {
+        return;
+    }
+    Apply(base, Patch{0x2db5630, {0x48, 0x8b, 0x40, 0x18, 0x8a, 0x40, 0x1c, 0x88, 0x03},
+                      {0x48, 0x8b, 0x40, 0x18, 0x31, 0xc0, 0x88, 0x03, 0x90},
+                      "FEAT-GT7-311 1.73 skip the opening movies"});
+    Apply(base, Patch{0x2dc9cac, {0x83, 0xe3, 0x20, 0xc1, 0xeb, 0x05, 0x89, 0xd8},
+                      {0x83, 0xe3, 0x00, 0xc1, 0xeb, 0x05, 0x89, 0xd8},
+                      "FEAT-GT7-311 1.73 skip the first-start Music Rally"});
 }
 
 // PERF-GT7-113: GT7's file cipher. The game decrypts what it reads (ChaCha20: 20 rounds, a 32-bit
@@ -4909,12 +4981,10 @@ namespace Gt7Mirror {
 // height) and gives it a camera made for 800:128, so it came out 1600 pixels wide at 3840x1080
 // and 170 lines high at 1920x1440 (the owner's captures of 2026-11-27, RTX 4070), stretched. Its
 // setting is five values the game initialises once (Ghidra, GT7 1.71: the view angle, the width,
-// the height, the centre and a scale, from 0x1463d5620) and reads every frame; they are set for
+// the height, the centre and a scale, from 0x1463d5620; 1.73: 0x14688c820) and reads every frame; they are set for
 // the scene's size at each change of layout (Gt7MirrorSize). Left alone when they are not the
 // values of that version. RYGT_GT7_MIRROR_16_9=0: off.
-constexpr u32 setting = 0x63d5620;
-
-void Apply(u8* game, u32 scene_width, u32 scene_height) {
+void Apply(u8* game, u32 setting, u32 scene_width, u32 scene_height) {
     struct Raw {
         float angle;
         s32 width, height, centre;
@@ -4966,9 +5036,77 @@ void Apply(u8* game, u32 scene_width, u32 scene_height) {
 namespace Gt7NativeMenu {
 // GT7 keeps three flip allocations until shutdown. Their pitch, addresses and allocation
 // size stay fixed. GraphicsConfig rebuilds the scene targets when the logical size changes.
-constexpr u32 scene_size = 0x595f610;
-constexpr u32 first_flip_size = 0x62ef29c;
-constexpr u32 projection_aspect = 0x3f5f510;
+// FEAT-GT7-316: where each update has them (RVAs in the converted executable).
+struct Sites {
+    u32 scene_size, first_flip_size, projection_aspect;
+    u32 pro_flags[3];    // PS4 Pro output, checkerboard, 4K targets
+    u32 targets;         // the render targets' object
+    u32 target_config;   // sets up the scene and screen targets
+    u32 target_check;    // cmp byte [pro_flags[0]], 0
+    std::array<u8, 7> target_check_code;
+    u32 screen_constant; // mov rcx, (height << 32) | width
+    u32 apply_config;    // GraphicsConfig's virtual, and its two vtable slots
+    u32 config_slots[2];
+    u32 extent;          // mov ebx, w; mov r15d, h; mov ecx, h; mov edx, w
+    u32 flip_extent;     // the DLSS layout's mov r8d, w; nop; mov r9d, h; nop
+    u32 hdr_flip_extent; // HDR's mov r8d, [scene_size]; mov r9d, [scene_size + 4]
+    u32 aspect_getter;   // vmovss xmm0, [projection_aspect]; ret
+    std::array<u8, 9> aspect_getter_code;
+    u32 race_camera, race_camera_field; // mov dword [rbx + field], 16:9
+    u32 view_setup;                     // mov dword [rdi + 0x34], 16:9
+    u32 mirror;                         // Gt7Mirror
+    // Rewards
+    u32 reward_load;                    // the call of SceneFace.loadCommandFile
+    std::array<u8, 5> reward_load_code;
+    u32 reward_queue;                   // mov rdi, [r14 + 0x238]
+    u32 reward_enqueue;                 // the call of reward_target
+    std::array<u8, 5> reward_enqueue_code;
+    u32 reward_target, reward_destroy;
+    std::array<u8, 7> reward_destroy_code; // lea rax, [vtable] at reward_destroy + 6
+    u32 reward_stage;                   // mov rax, [rsi + 0x10]
+    u32 reward_setter;
+};
+constexpr Sites kSites[] = {
+    {   // 1.71
+        .scene_size = 0x595f610, .first_flip_size = 0x62ef29c, .projection_aspect = 0x3f5f510,
+        .pro_flags = {0x62ef250, 0x62ef608, 0x62f5518}, .targets = 0x641c318,
+        .target_config = 0x27cac80, .target_check = 0x27cad27,
+        .target_check_code = {0x80, 0x3d, 0xea, 0xa7, 0xb2, 0x03, 0x00},
+        .screen_constant = 0x27cadc6, .apply_config = 0x1bcc520,
+        .config_slots = {0x539a7d8, 0x5461a28}, .extent = 0x17a7416, .flip_extent = 0x17a7aa5,
+        .hdr_flip_extent = 0x17931c1,
+        .aspect_getter = 0x1b4c3f0,
+        .aspect_getter_code = {0xc5, 0xfa, 0x10, 0x05, 0x18, 0x31, 0x41, 0x02, 0xc3},
+        .race_camera = 0x1e990eb, .race_camera_field = 0x9e894, .view_setup = 0x20b7938,
+        .mirror = 0x63d5620,
+        .reward_load = 0xbbfb78, .reward_load_code = {0xe8, 0x03, 0x00, 0x01, 0x00},
+        .reward_queue = 0xbcfbd1, .reward_enqueue = 0xbcfbec,
+        .reward_enqueue_code = {0xe8, 0x0f, 0x99, 0x5b, 0x01}, .reward_target = 0x2189500,
+        .reward_destroy = 0xbb7260,
+        .reward_destroy_code = {0x48, 0x8d, 0x05, 0xc3, 0x41, 0x57, 0x04},
+        .reward_stage = 0xbb7719, .reward_setter = 0x10e1240,
+    },
+    {   // 1.73
+        .scene_size = 0x5d63230, .first_flip_size = 0x67ac37c, .projection_aspect = 0x41cf640,
+        .pro_flags = {0x67ac330, 0x67ac6e8, 0x67b25f8}, .targets = 0x68d34a8,
+        .target_config = 0x2528c50, .target_check = 0x2528cf7,
+        .target_check_code = {0x80, 0x3d, 0xfa, 0x98, 0x28, 0x04, 0x00},
+        .screen_constant = 0x2528d96, .apply_config = 0x19e4cb0,
+        .config_slots = {0x5796688, 0x585c238}, .extent = 0x1640e86, .flip_extent = 0x1641515,
+        .hdr_flip_extent = 0x162c891,
+        .aspect_getter = 0x19bb330,
+        .aspect_getter_code = {0xc5, 0xfa, 0x10, 0x05, 0x08, 0x43, 0x81, 0x02, 0xc3},
+        .race_camera = 0x1cb47c5, .race_camera_field = 0x9ea84, .view_setup = 0x1ea72e8,
+        .mirror = 0x688c820,
+        .reward_load = 0xc32588, .reward_load_code = {0xe8, 0x43, 0xfb, 0x00, 0x00},
+        .reward_queue = 0xc42121, .reward_enqueue = 0xc4213c,
+        .reward_enqueue_code = {0xe8, 0xff, 0x87, 0x33, 0x01}, .reward_target = 0x1f7a940,
+        .reward_destroy = 0xc29c00,
+        .reward_destroy_code = {0x48, 0x8d, 0x05, 0x73, 0x7c, 0x90, 0x04},
+        .reward_stage = 0xc2a0b9, .reward_setter = 0x11a03b0,
+    },
+};
+const Sites* at = &kSites[0];
 u8* game;
 // The track's scene (wide_width x height), the menus' 16:9 panel (menu_width x menu_height) and
 // the display (output_width x output_height). FEAT-SGT-243: the display can be taller than 16:9
@@ -5064,18 +5202,22 @@ void Install(Native::NearCode& code, u8* base) {
     // SceneFace.loadCommandFile has already acquired a live stage in r14 and
     // resolved the path in rdx. Observe only its enqueue call, before the worker
     // can render any commands.
-    const auto matches = [&](u32 rva, std::initializer_list<u8> bytes) {
+    const auto matches = [&](u32 rva, std::span<const u8> bytes) {
         return ReadableRange(base + rva, bytes.size()) &&
-               std::memcmp(base + rva, bytes.begin(), bytes.size()) == 0;
+               std::memcmp(base + rva, bytes.data(), bytes.size()) == 0;
     };
-    constexpr u32 enqueue = 0xbcfbec, target = 0x2189500, destroy = 0xbb7260, setter = 0x10e1240;
-    if (!matches(0xbbfb78, {0xe8, 0x03, 0x00, 0x01, 0x00}) ||
-        !matches(0xbcfbd1, {0x49, 0x8b, 0xbe, 0x38, 0x02, 0x00, 0x00}) ||
-        !matches(enqueue, {0xe8, 0x0f, 0x99, 0x5b, 0x01}) ||
-        !matches(0xbb7719, {0x48, 0x8b, 0x46, 0x10}) ||
-        !matches(destroy + 6, {0x48, 0x8d, 0x05, 0xc3, 0x41, 0x57, 0x04}) ||
-        !matches(setter + 7,
-                 {0x8a, 0x09, 0x48, 0x8b, 0x00, 0x88, 0x88, 0x74, 0x02, 0x00, 0x00, 0xc3})) {
+    const u32 enqueue = at->reward_enqueue, target = at->reward_target,
+              destroy = at->reward_destroy, setter = at->reward_setter;
+    constexpr u8 queue_code[]{0x49, 0x8b, 0xbe, 0x38, 0x02, 0x00, 0x00};
+    constexpr u8 stage_code[]{0x48, 0x8b, 0x46, 0x10};
+    constexpr u8 setter_code[]{0x8a, 0x09, 0x48, 0x8b, 0x00, 0x88,
+                               0x88, 0x74, 0x02, 0x00, 0x00, 0xc3};
+    if (!matches(at->reward_load, at->reward_load_code) ||
+        !matches(at->reward_queue, queue_code) ||
+        !matches(enqueue, at->reward_enqueue_code) ||
+        !matches(at->reward_stage, stage_code) ||
+        !matches(destroy + 6, at->reward_destroy_code) ||
+        !matches(setter + 7, setter_code)) {
         std::fputs("[native] GT7 Rewards: unsupported scene binding\n", stderr);
         return;
     }
@@ -5104,7 +5246,8 @@ void Install(Native::NearCode& code, u8* base) {
     const s32 rel = static_cast<s32>(stub - (base + enqueue + 5));
     std::vector<u8> call{0xe8, 0, 0, 0, 0};
     std::memcpy(call.data() + 1, &rel, sizeof(rel));
-    if (Apply(base, {enqueue, {0xe8, 0x0f, 0x99, 0x5b, 0x01}, call, "GT7 Rewards stage load"})) {
+    const std::vector<u8> original_call(at->reward_enqueue_code.begin(), at->reward_enqueue_code.end());
+    if (Apply(base, {enqueue, original_call, call, "GT7 Rewards stage load"})) {
         std::fputs("[native] GT7 Rewards: scene tracking installed\n", stderr);
     }
 }
@@ -5194,10 +5337,10 @@ void PS4_SYSV_ABI ConfigureTargets() {
     const u32 extent = PackedExtent(width, scene_height);
     const bool wide = output_width > menu_width || output_height > menu_height;
     const float ratio = track ? float(output_width) / output_height : 16.f / 9.f;
-    auto* aspect = reinterpret_cast<float*>(game + projection_aspect);
+    auto* aspect = reinterpret_cast<float*>(game + at->projection_aspect);
     const bool changed = active_extent.load(std::memory_order_relaxed) != extent;
     bool applied = false;
-    // FIX-SGT-250: PS4 Pro mode on a 1080p TV sets only the first flag (0x62ef250 = 1) and keeps
+    // FIX-SGT-250: PS4 Pro mode on a 1080p TV sets only the first flag (pro_flags[0] = 1) and keeps
     // the base PS4's 1920x1080 flips and scene (DIAG-SGT-249, 2026-11-28), so the layout applies
     // there too. A 4K TV draws its checkerboard picture itself: still skipped.
     // (Ryty::GetProMode() answers Base for GT7: GT7's Pro mode is the runtime's, read here as
@@ -5207,17 +5350,18 @@ void PS4_SYSV_ABI ConfigureTargets() {
         const char* tv = std::getenv("SHADGT_NEO_TV");
         return neo && std::string_view{neo} == "1" && tv && std::string_view{tv} == "1080";
     }();
-    const bool base_targets = (!game[0x62ef250] || pro_1080) && !game[0x62ef608] && !game[0x62f5518];
+    const bool base_targets = (!game[at->pro_flags[0]] || pro_1080) &&
+                              !game[at->pro_flags[1]] && !game[at->pro_flags[2]];
     {
         // DIAG-SGT-249: what GT7's targets hold when the layout is wanted (PS4 Pro mode skips it:
         // base_targets is false there). Once per distinct state.
         static std::string last;
-        const auto* flips = reinterpret_cast<const u32*>(game + first_flip_size);
-        const auto* sc = reinterpret_cast<const u32*>(game + scene_size);
+        const auto* flips = reinterpret_cast<const u32*>(game + at->first_flip_size);
+        const auto* sc = reinterpret_cast<const u32*>(game + at->scene_size);
         char line[256];
         std::snprintf(line, sizeof(line),
                       "flags %02x %02x %02x, flips %ux%u %ux%u %ux%u, scene %ux%u, want %ux%u %s",
-                      game[0x62ef250], game[0x62ef608], game[0x62f5518], flips[0] & 0xffff,
+                      game[at->pro_flags[0]], game[at->pro_flags[1]], game[at->pro_flags[2]], flips[0] & 0xffff,
                       flips[0] >> 16, flips[16] & 0xffff, flips[16] >> 16, flips[32] & 0xffff,
                       flips[32] >> 16, sc[0], sc[1], width, scene_height, track ? "track" : "menu");
         if (last != line) {
@@ -5230,10 +5374,10 @@ void PS4_SYSV_ABI ConfigureTargets() {
         const u32 menu_flip = PackedExtent(menu_width, menu_height);
         bool ready = true;
         for (u32 i = 0; i < 3; ++i) {
-            const auto flip = *reinterpret_cast<u32*>(game + first_flip_size + i * 0x40);
+            const auto flip = *reinterpret_cast<u32*>(game + at->first_flip_size + i * 0x40);
             ready &= flip == race_flip || flip == menu_flip;
         }
-        auto* scene = reinterpret_cast<u32*>(game + scene_size);
+        auto* scene = reinterpret_cast<u32*>(game + at->scene_size);
         if (ready && ((scene[0] == wide_width && scene[1] == height) ||
                       (scene[0] == menu_width && scene[1] == menu_height))) {
             DWORD old{};
@@ -5243,7 +5387,7 @@ void PS4_SYSV_ABI ConfigureTargets() {
                     DWORD ignored{};
                     VirtualProtect(aspect, sizeof(float), old, &ignored);
                     for (u32 i = 0; i < 3; ++i)
-                        *reinterpret_cast<u32*>(game + first_flip_size + i * 0x40) = track ? race_flip : menu_flip;
+                        *reinterpret_cast<u32*>(game + at->first_flip_size + i * 0x40) = track ? race_flip : menu_flip;
                 }
                 scene[0] = width;
                 scene[1] = scene_height;
@@ -5254,10 +5398,10 @@ void PS4_SYSV_ABI ConfigureTargets() {
     configure_original();
     if (applied) {
         active_extent.store(extent, std::memory_order_release);
-        Gt7Mirror::Apply(game, width, scene_height); // FIX-SGT-242
+        Gt7Mirror::Apply(game, at->mirror, width, scene_height); // FIX-SGT-242
         if (changed) {
             // The dimensions GT7 accepted, after updating its descriptor under its own lock.
-            auto* targets = *reinterpret_cast<u8**>(game + 0x641c318);
+            auto* targets = *reinterpret_cast<u8**>(game + at->targets);
             const auto* screen = reinterpret_cast<const u32*>(targets + 0x21c);
             const auto* scene = reinterpret_cast<const u32*>(targets + 0x238);
             std::fprintf(stderr, "[native] GT7 frame layout: %s, screen %ux%u, scene %ux%u%s\n",
@@ -5273,7 +5417,7 @@ void PS4_SYSV_ABI ApplyGraphicsConfig(void* config, int force) {
     const bool track = TrackRequested();
     const u32 requested = track ? PackedExtent(wide_width, height) : PackedExtent(menu_width, menu_height);
     const float ratio = track ? float(output_width) / output_height : 16.f / 9.f;
-    auto* aspect = reinterpret_cast<float*>(game + projection_aspect);
+    auto* aspect = reinterpret_cast<float*>(game + at->projection_aspect);
     const bool shaped = output_width > menu_width || output_height > menu_height;
     // libScePad can initialize its projection constant once after the first menu frame.
     apply_original(config, force || active_extent.load(std::memory_order_acquire) != requested ||
@@ -5299,6 +5443,7 @@ void Install(u8* base) {
     const bool enabled = dlss ? !(native_menus && native_menus[0] == '0')
                               : !(opt && opt[0] == '0') && !(menus && menus[0] == '0');
     if (!enabled || !g_gt7_race_hook_installed.load()) return;
+    at = &kSites[g_gt7_race_site - kGt7RaceSites]; // FEAT-GT7-316: the update org_race was found in
     const char* dlaa = std::getenv("RYGT_NATIVE_DLAA");
     const auto& layout = Vulkan::RytyUpscale::DlssLayout();
     if (dlss && !layout.Wide() && dlaa && std::string_view(dlaa) == "1") {
@@ -5308,8 +5453,8 @@ void Install(u8* base) {
         Rewards::Install(near_code, base);
         return;
     }
-    constexpr u32 target_config = 0x27cac80, apply_config = 0x1bcc520;
-    constexpr u32 screen_constant = 0x27cadc6;
+    const u32 target_config = at->target_config, apply_config = at->apply_config;
+    const u32 screen_constant = at->screen_constant;
     // Read the launcher's scene extent and verify its matching flip allocation.
     if (!ReadableRange(base + screen_constant, 10) || base[screen_constant] != 0x48 ||
         base[screen_constant + 1] != 0xb9) return;
@@ -5320,14 +5465,13 @@ void Install(u8* base) {
         if (layout.scene.width ? (w != layout.scene.width || h != layout.scene.height)
                                : (w != 1920 || h != 1080)) return;
     } else {
-        // FEAT-SGT-243: a scene taller than 16:9 (1920x1200 on a 16:10 screen) is laid out the
-        // same way, its menus at the 16:9 of its width. RYGT_GT7_TALL_MENUS=0: wider scenes only,
-        // and the taller scene's finished menu picture is fitted to 16:9 instead.
+        // FIX-GT7-278: fit the finished menu on 16:10 instead of resizing the game's targets.
+        const float aspect = Vulkan::RytyDisplayAspect();
         const char* tall_menus = std::getenv("RYGT_GT7_TALL_MENUS");
         const bool taller = u64(w) * 9 < u64(h) * 16;
         if (h < 360 || h > 2160 || w > 7680 || w % 16 || !Gt7MenuLayout::Shaped(w, h) ||
-            (taller && tall_menus && tall_menus[0] == '0') || u64(w) * h > 3840 * 2160 ||
-            std::abs(Vulkan::RytyDisplayAspect() - float(w) / h) > .01f) return;
+            (taller && !Gt7MenuLayout::NativeTallMenus(aspect, tall_menus)) || u64(w) * h > 3840 * 2160 ||
+            std::abs(aspect - float(w) / h) > .01f) return;
     }
     const u32 display_w = !dlss ? w : layout.output.width ? layout.output.width : 3840;
     const u32 display_h = !dlss ? h : layout.output.height ? layout.output.height : 2160;
@@ -5341,47 +5485,72 @@ void Install(u8* base) {
     };
     const std::vector<u8> prologue{0x55, 0x48, 0x89, 0xe5, 0x41, 0x57};
     if (dlss && (display_w != w || display_h != h) &&
-        (!matches(0x17a7aa5, {0x41,0xb8}) || !matches(0x17a7aa7, Bytes(display_w)) ||
-         !matches(0x17a7aac, {0x41,0xb9}) || !matches(0x17a7aae, Bytes(display_h)) ||
-         !matches(0x17a7aab, {0x90}) || !matches(0x17a7ab2, {0x90}))) return;
-    if (!matches(target_config, prologue) || !matches(0x17a7417, Bytes(display_w)) ||
-        !matches(0x17a7427, Bytes(w)) || !matches(0x17a7422, Bytes(h)) ||
-        !matches(0x17a741d, Bytes(display_h)) ||
-        !matches(0x1b4c3f0, {0xc5,0xfa,0x10,0x05,0x18,0x31,0x41,0x02,0xc3}) ||
-        !matches(0x27cad27, {0x80,0x3d,0xea,0xa7,0xb2,0x03,0x00}) ||
-        !matches(0x27cadd0, {0x48,0x89,0x4d,0xb4}) ||
+        (!matches(at->flip_extent, {0x41,0xb8}) || !matches(at->flip_extent + 2, Bytes(display_w)) ||
+         !matches(at->flip_extent + 7, {0x41,0xb9}) || !matches(at->flip_extent + 9, Bytes(display_h)) ||
+         !matches(at->flip_extent + 6, {0x90}) || !matches(at->flip_extent + 13, {0x90}))) return;
+    const auto code_of = [](const auto& bytes) { return std::vector<u8>(bytes.begin(), bytes.end()); };
+    if (!matches(target_config, prologue) || !matches(at->extent + 1, Bytes(display_w)) ||
+        !matches(at->extent + 17, Bytes(w)) || !matches(at->extent + 12, Bytes(h)) ||
+        !matches(at->extent + 7, Bytes(display_h)) ||
+        !matches(at->aspect_getter, code_of(at->aspect_getter_code)) ||
+        !matches(at->target_check, code_of(at->target_check_code)) ||
+        !matches(screen_constant + 10, {0x48,0x89,0x4d,0xb4}) ||
         !matches(apply_config, {0x85,0xf6,0x75,0x0a,0x80,0xbf,0x66,0x01,0x00,0x00,0x00}) ||
-        !ReadableRange(base + first_flip_size, 0x84) || !ReadableRange(base + scene_size, 8)) return;
+        !ReadableRange(base + at->first_flip_size, 0x84) || !ReadableRange(base + at->scene_size, 8)) return;
 
     std::vector<Patch> patches;
     apply_original = reinterpret_cast<ApplyConfig>(base + apply_config);
     // GTRender::GraphicsConfig and PDIScene::BasicGraphicsConfig share this virtual.
-    for (const u32 slot : {0x539a7d8u, 0x5461a28u}) {
+    for (const u32 slot : at->config_slots) {
         patches.push_back({slot, Bytes(apply_original), Bytes(&ApplyGraphicsConfig), "GT7 graphics config"});
     }
     // While constructing the base display target, read the active scene width and height.
     // This replaces only the launch-time immediate. The game compares its descriptor under
     // its own lock, sets the dirty bit and rebuilds the scene and screen together.
     std::vector<u8> load{0x48,0x8b,0x0d,0,0,0,0,0x90,0x90,0x90};
-    const s32 delta = s32(scene_size) - s32(screen_constant + 7);
+    const s32 delta = s32(at->scene_size) - s32(screen_constant + 7);
     std::memcpy(load.data() + 3, &delta, 4);
     patches.push_back({screen_constant, {base + screen_constant, base + screen_constant + 10},
                        load, "GT7 active screen extent"});
 
+    // FIX-GT7-278: the optional native menu path changes scene_size to the 16:9 panel.
+    // HDR re-registers the same flip allocations, which must keep all the track rows.
+    if (display_h > panel_height && Gt7MenuLayout::Is16By10(Vulkan::RytyDisplayAspect())) {
+        for (const auto& [site, reg, size] : {
+                 std::tuple{at->hdr_flip_extent, u8{0xb8}, display_w},
+                 std::tuple{at->hdr_flip_extent + 7, u8{0xb9}, display_h},
+             }) {
+            const u32 field = at->scene_size + (reg == 0xb9 ? 4 : 0);
+            const s32 displacement = s32(field) - s32(site + 7);
+            std::vector<u8> original{0x44, 0x8b, u8(reg == 0xb9 ? 0x0d : 0x05)};
+            const auto relative = Bytes(displacement);
+            original.insert(original.end(), relative.begin(), relative.end());
+            std::vector<u8> fixed{0x41, reg};
+            const auto extent = Bytes(size);
+            fixed.insert(fixed.end(), extent.begin(), extent.end());
+            fixed.push_back(0x90);
+            patches.push_back({site, original, fixed, "GT7 HDR flip allocation extent"});
+        }
+    }
+
     if (dlss) {
         // The title's first frame may precede the first GraphicsConfig.apply.
-        patches.push_back({0x17a7427, Bytes(w), Bytes(panel), "GT7 initial menu width"});
-        patches.push_back({0x17a7422, Bytes(h), Bytes(panel_height), "GT7 initial menu height"});
+        patches.push_back({at->extent + 17, Bytes(w), Bytes(panel), "GT7 initial menu width"});
+        patches.push_back({at->extent + 12, Bytes(h), Bytes(panel_height), "GT7 initial menu height"});
     }
     // The two camera initializers normally embed the same 16:9 float that the game's
     // projection getter reads. Read the getter's data at both stores, including after
     // a change of session. xmm0 is overwritten at the following instruction at both sites.
     Native::NearCode near_code{base};
     if (wide) {
-        for (const u32 site : {0x1e990ebu, 0x20b7938u}) {
-            const bool race_camera = site == 0x1e990eb;
-            std::vector<u8> store = race_camera ? std::vector<u8>{0xc7,0x83,0x94,0xe8,0x09,0}
+        for (const u32 site : {at->race_camera, at->view_setup}) {
+            const bool race_camera = site == at->race_camera;
+            std::vector<u8> store = race_camera ? std::vector<u8>{0xc7,0x83}
                                                 : std::vector<u8>{0xc7,0x47,0x34};
+            if (race_camera) {
+                const auto field = Bytes(at->race_camera_field);
+                store.insert(store.end(), field.begin(), field.end());
+            }
             if (!matches(site, store)) return;
             float literal;
             std::memcpy(&literal, base + site + store.size(), sizeof(literal));
@@ -5391,12 +5560,12 @@ void Install(u8* base) {
             auto* memory = near_code.Alloc(64);
             if (!memory) return;
             const auto offset = memory - (base + site + 5);
-            const auto data_offset = (base + projection_aspect) - (memory + 8);
+            const auto data_offset = (base + at->projection_aspect) - (memory + 8);
             if (std::abs(static_cast<s64>(offset)) > INT32_MAX - 64 ||
                 std::abs(static_cast<s64>(data_offset)) > INT32_MAX - 64) return;
             Xbyak::CodeGenerator code(64, memory);
-            code.vmovss(code.xmm0, code.ptr[code.rip + (base + projection_aspect)]);
-            if (race_camera) code.vmovss(code.ptr[code.rbx + 0x9e894], code.xmm0);
+            code.vmovss(code.xmm0, code.ptr[code.rip + (base + at->projection_aspect)]);
+            if (race_camera) code.vmovss(code.ptr[code.rbx + at->race_camera_field], code.xmm0);
             else code.vmovss(code.ptr[code.rdi + 0x34], code.xmm0);
             code.jmp(base + site + store.size(), Xbyak::CodeGenerator::T_NEAR);
             FlushInstructionCache(GetCurrentProcess(), memory, code.getSize());
@@ -5705,6 +5874,7 @@ void RytyApplyGamePatches() {
     InstallFileShareDelete();
     InstallRetailBuild(reinterpret_cast<u8*>(GetModuleHandleA(nullptr)));
     InstallDebugSettingsTab(reinterpret_cast<u8*>(GetModuleHandleA(nullptr)));
+    InstallGt7SkipIntro(reinterpret_cast<u8*>(GetModuleHandleA(nullptr)));
     InstallExperimentalSceneViewport(reinterpret_cast<u8*>(GetModuleHandleA(nullptr)));
     InstallMenuSnapshotSessionGuard(reinterpret_cast<u8*>(GetModuleHandleA(nullptr)));
     InstallIdleKeyboardClose(reinterpret_cast<u8*>(GetModuleHandleA(nullptr)));
@@ -5778,6 +5948,13 @@ u64 RytyGt7ScreenExtent() {
 bool RytyGt7MenuActive() {
     using namespace Gt7NativeMenu;
     return active_extent.load(std::memory_order_acquire) == PackedExtent(menu_width, menu_height);
+}
+bool RytyGt7RacePaused() {
+    return g_gt7_race_paused.load(std::memory_order_relaxed);
+}
+bool RytyGt7ReplayReady() {
+    return g_gt7_replay_ready.load(std::memory_order_relaxed) &&
+           !Gt7NativeMenu::Rewards::active_stage.load(std::memory_order_acquire);
 }
 // GAME-006: the race runs (from its start countdown to its finish), and whether a hook reads it.
 bool RytyRaceRunning() {

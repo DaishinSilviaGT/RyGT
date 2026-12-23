@@ -1,6 +1,10 @@
 // REFACTOR-SGT-308: Rasterizer's dynamic state, markers and GPU thread queries, moved from vk_rasterizer.cpp.
 #include "video_core/renderer_vulkan/vk_rasterizer_internal.h"
 
+#ifdef RYTY_GPU
+#include "ryty_gpu/gt7_pause_backdrop.h"
+#endif
+
 namespace Vulkan {
 
 
@@ -69,7 +73,12 @@ void Rasterizer::UpdateChangedState(const GraphicsPipeline* pipeline, const bool
     }
     const auto* fragment = pipeline->GetStages()[static_cast<u32>(Shader::SwStage::Fragment)];
     const u64 fragment_hash = fragment ? fragment->pgm_hash : 0;
-    if (made.blend == now[Versions::Blend] && made.fragment_hash == fragment_hash) {
+    bool plain_blend = true;
+#ifdef RYTY_GPU
+    // GT7's pause picture: its blend constants depend on the pipeline and the target as well.
+    plain_blend = fragment_hash != Gt7PauseBackdrop::FragmentHash;
+#endif
+    if (plain_blend && made.blend == now[Versions::Blend] && made.fragment_hash == fragment_hash) {
         kept |= Blend; // but for what the pipeline and the draw's feedback give
         state.SetColorWriteMasks(pipeline->GetGraphicsKey().write_masks);
         state.SetAttachmentFeedbackLoopEnabled(ctx->attachment_feedback_loop);
@@ -472,8 +481,14 @@ void Rasterizer::UpdateColorBlendingState(const GraphicsPipeline* pipeline) cons
     dynamic_state.made_from.blend = 0; // FEAT-SGT-088
 #ifdef RYTY_GPU
     const auto* fragment = pipeline->GetStages()[static_cast<u32>(Shader::SwStage::Fragment)];
-    dynamic_state.SetBlendConstants(
-        RytyGhost::BlendConstantsForDraw(regs, fragment ? fragment->pgm_hash : 0));
+    const u64 fragment_hash = fragment ? fragment->pgm_hash : 0;
+    if (fragment_hash == Gt7PauseBackdrop::FragmentHash &&
+        (!regs.blend_control[0].enable || regs.color_buffers[0].info.blend_bypass) &&
+        pipeline->GetGraphicsKey().blend_controls[0] == Gt7PauseBackdrop::AttenuateColor()) {
+        dynamic_state.SetBlendConstants({1.0f, 1.0f, 1.0f, 1.0f});
+    } else {
+        dynamic_state.SetBlendConstants(RytyGhost::BlendConstantsForDraw(regs, fragment_hash));
+    }
 #else
     dynamic_state.SetBlendConstants(regs.blend_constants);
 #endif

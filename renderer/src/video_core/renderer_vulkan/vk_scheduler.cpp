@@ -684,6 +684,8 @@ void Scheduler::SubmitSessions(SubmitInfo& info, u64 signal_value) {
 
     {
         std::scoped_lock lk{submit_mutex};
+        // FIX-SGT-481: before the calls, so that one which never returns counts as a stuck GPU.
+        work_semaphore.NoteSubmitted(signal_value);
         ImGui::Core::TextureManager::Submit();
         auto submit_result = instance.GetGraphicsQueue().submit(submit_info, info.fence);
         if (submit_result == vk::Result::eErrorDeviceLost) {

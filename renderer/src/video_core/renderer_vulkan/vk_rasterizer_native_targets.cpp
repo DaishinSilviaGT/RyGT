@@ -2,10 +2,39 @@
 #include "common/read_once.h"
 #include "video_core/renderer_vulkan/vk_rasterizer_native_internal.h"
 
+#include "ryty_gpu/gt7_menu_layout.h"
+
 namespace Vulkan {
+
+u32 RytyGt7MenuHeight(u32 registered_width, u32 registered_height);
 
 namespace {
 
+
+// FIX-GT7-282: each native tall-menu flip uses the same VideoOut allocation height.
+// A slot can get its first draw after the menu resize and otherwise keep a short backing
+// while the other slots reuse full-height images. Keep the original draw extent in ResolveTargets.
+u32 Gt7TallFlipBackingHeight(const VideoCore::ImageInfo& info) {
+    static const bool tall_gt7 = Common::IsGt7() && Gt7MenuLayout::Is16By10(RytyDisplayAspect());
+    if (!tall_gt7 || info.pixel_format != vk::Format::eA2B10G10R10UnormPack32 ||
+        info.num_samples != 1 || info.resources.levels != 1 || info.resources.layers != 1 ||
+        info.array_mode == AmdGpu::ArrayMode::ArrayLinearGeneral ||
+        !IsDisplayAddress(info.guest_address) || RytyGt7NativeDlssMenu()) {
+        return info.size.height;
+    }
+    std::scoped_lock lock{g_display_slots_mutex};
+    const auto count = g_display_slot_count.load(std::memory_order_relaxed);
+    for (std::size_t index = 0; index < count; ++index) {
+        const auto& slot = g_display_slots[index];
+        if (slot.address.load(std::memory_order_relaxed) == info.guest_address &&
+            slot.extent.width == info.size.width && slot.pitch == info.pitch &&
+            slot.extent.height > info.size.height &&
+            RytyGt7MenuHeight(slot.extent.width, slot.extent.height) == info.size.height) {
+            return slot.extent.height;
+        }
+    }
+    return info.size.height;
+}
 
 void LogWide(const char* what) {
     static std::atomic<u32> logged{};
@@ -563,7 +592,21 @@ bool NativeRenderer::ResolveTargets(const AmdGpu::Regs& regs, const GraphicsPipe
             continue;
         }
         const VideoCore::TextureCache::ImageDesc desc{col_buf, r.liverpool->DrawCbExtent(cb)};
-        Native::ImageEntry* entry = registry->Find(desc.info, true, frame);
+        const u32 backing_height = Gt7TallFlipBackingHeight(desc.info);
+        Native::ImageEntry* entry = nullptr;
+        if (backing_height != desc.info.size.height) {
+            auto backing = desc.info;
+            backing.size.height = backing_height;
+            backing.UpdateSize();
+            entry = registry->Find(backing, true, frame);
+            if (entry && entry->made_frame == frame) {
+                // Retire any shorter target created before the first full-height draw.
+                registry->Find(desc.info, true, frame, false);
+            }
+        }
+        if (!entry) {
+            entry = registry->Find(desc.info, true, frame);
+        }
         if (!entry) {
             NATIVE_DIAGNOSTIC(++stats.null_images);
             continue;
